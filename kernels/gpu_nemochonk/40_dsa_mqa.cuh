@@ -3218,7 +3218,11 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_select_topk_radi
         const int cur_cnt = s_cnt;
         const int rem_ties = topk - cur_cnt;
         if (rem_ties > 0) {
-            if (s_tie_cnt <= rem_ties) {
+            // `s_ties` holds at most 512 entries while `s_tie_cnt` counts ALL ties seen, so the
+            // direct-copy fast path is only valid when every tie was buffered (`<= 512`) and they
+            // all fit in the remaining slots. Otherwise fall through to the pass-3 path, whose
+            // `s_tie_cnt <= 512` guard already handles the overflow by rescanning the pages.
+            if (s_tie_cnt <= 512 && s_tie_cnt <= rem_ties) {
                 for (int i = tid; i < s_tie_cnt; i += 256) dst[cur_cnt + i] = s_ties[i];
                 __syncthreads();
                 if (tid == 0) s_cnt = cur_cnt + s_tie_cnt;
