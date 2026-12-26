@@ -16,8 +16,11 @@
 #   --help         this text
 set -euo pipefail
 SDIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"          # deployed dir
-else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # repo root
+# Binary name is velo_inference (v0.8.7+); gb10_inference is still accepted for older deploys.
+if [ -x "$SDIR/velo_inference" ]; then cd "$SDIR"; BIN="./velo_inference"          # deployed dir
+elif [ -x "$SDIR/gb10_inference" ]; then cd "$SDIR"; BIN="./gb10_inference"        # legacy deployed dir
+elif [ -x "$SDIR/../target/release/velo_inference" ]; then cd "$SDIR/.."; BIN="./target/release/velo_inference"   # repo root
+else cd "$SDIR/.."; BIN="./target/release/gb10_inference"; fi                     # legacy repo root
 [ -x "$BIN" ] || { echo "ERROR: no binary at $BIN (build or stage it first)" >&2; exit 1; }
 
 PORT=29500

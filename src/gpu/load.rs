@@ -521,6 +521,48 @@ impl GpuModel {
         // say so explicitly instead of a downstream missing-tensor panic.
         let mut total_tensors = 0usize;
         let mut recognized = 0usize;
+        let skip_native_mtp = {
+            let cli_args: Vec<String> = std::env::args().collect();
+            let find_cli = |flag: &str| -> Option<String> {
+                cli_args
+                    .windows(2)
+                    .find(|w| w[0] == flag)
+                    .map(|w| w[1].clone())
+                    .or_else(|| {
+                        let pfx = format!("{flag}=");
+                        cli_args.iter().find_map(|a| a.strip_prefix(&pfx).map(|s| s.to_string()))
+                    })
+            };
+            let mtp_opt = crate::opt_or_arg(&cli_args, "--mtp").or_else(|| find_cli("--mtp"));
+            let spec_opt = find_cli("--spec-source");
+            let mtp_explicit_off = matches!(
+                mtp_opt.as_deref().map(|s| s.trim()),
+                Some("off" | "0" | "false" | "no")
+            );
+            let mtp_explicit_on = matches!(
+                mtp_opt.as_deref().map(|s| s.trim()),
+                Some("on" | "1" | "true" | "yes")
+            );
+            let spec_plain = matches!(
+                spec_opt.as_deref().map(|s| s.trim()),
+                Some("none" | "plain" | "off")
+            );
+            let is_server_cli = cli_args.iter().any(|a| a == "--server");
+            let draft_dir_opt = crate::draft_dir_env()
+                .or_else(|| find_cli("--draft-dir"))
+                .filter(|d| !d.trim().is_empty() && std::path::Path::new(d).join("config.json").is_file());
+            let spec_ext = matches!(
+                spec_opt.as_deref().map(|s| s.trim()),
+                Some("dwarp" | "dwarp-v1" | "dflash" | "dflash-v1" | "dflash1" | "dflash2" | "df2" | "dflash2-rq" | "df2rq" | "dflash2-auto" | "df2-auto" | "df2auto" | "dspark")
+            ) || (spec_opt.is_none() && draft_dir_opt.is_some());
+            let tight_discrete = !crate::memwatch::is_integrated_uma()
+                && crate::memwatch::device_mem_info()
+                    .map_or(false, |(_, tot)| tot > 0 && tot <= (24u64 << 30));
+            mtp_explicit_off
+                || spec_plain
+                || (is_server_cli && !mtp_explicit_on && spec_ext && draft_dir_opt.is_some() && tight_discrete)
+        };
+        let hy3_mtp_dot_prefix = format!("model.layers.{}.", cfg.num_layers);
         for sf_path in &safetensors_files {
             let hdr = shard_header(sf_path).map_err(|e| load_error("corrupted",
                 &format!("shard {} has a corrupt/truncated header: {e}", sf_path.display())))?;
@@ -551,6 +593,14 @@ impl GpuModel {
                         sf_path.display())));
                 }
                 if name.starts_with("model.visual.") || name.contains(".ple.ple_embedding.") {
+                    recognized += 1;
+                    continue;
+                }
+                if skip_native_mtp
+                    && (name.starts_with("mtp.")
+                        || (cfg.family == crate::qwen::Family::HyV3
+                            && name.starts_with(&hy3_mtp_dot_prefix)))
+                {
                     recognized += 1;
                     continue;
                 }
@@ -804,12 +854,27 @@ impl GpuModel {
                 }
                 (e, ex)
             };
-            let calc_discrete_vram = |ple_b: usize| -> u64 {
+            let tier_opts_preflight = crate::moe_tier::MoeTierOpts::from_cli().unwrap_or_default();
+            let tfq5_tierable = is_tfq5
+                && tier_opts_preflight.mode != crate::moe_tier::ExpertTierMode::Vram
+                && (sal.is_none()
+                    || (tier_opts_preflight.ep_enabled()
+                        && cfg.num_experts % (world.max(1) as usize) == 0));
+            let calc_discrete_vram_ex = |ple_b: usize, allow_moe_tier: bool| -> u64 {
                 let (w_div, mo_div) = if sal.is_some() {
                     let wd = world.max(2) as usize;
                     (wd, if presliced.is_empty() { wd } else { 1 })
                 } else {
                     (1, 1)
+                };
+                let tfq5_local = tfq5_bytes / w_div;
+                let tfq5_need = if allow_moe_tier && tfq5_tierable && cfg.num_layers > 0 {
+                    // Minimum tiered L1 (1 layer) + 1x Tideway prefill buffer = 2 layers of experts + ~2% pinned scales.
+                    let two_layers = (tfq5_local / cfg.num_layers.max(1)).saturating_mul(2);
+                    let meta_est = tfq5_local / 32;
+                    two_layers.saturating_add(meta_est).min(tfq5_local)
+                } else {
+                    tfq5_local
                 };
                 // Device-resident weights + 2 GiB minimum KV/scratch floor (exact KV pool fit is checked
                 // post-load in `BatchScheduler::check_boot_kv_fit`).
@@ -817,10 +882,13 @@ impl GpuModel {
                     + q8_bytes / mo_div
                     + q2_bytes / mo_div
                     + eff_bf16_moe_bytes / mo_div
-                    + tfq5_bytes / w_div
+                    + tfq5_need
                     + eff_bf16_bytes
                     + ple_b;
                 (dev_w as u64).saturating_add(2 << 30)
+            };
+            let calc_discrete_vram = |ple_b: usize| -> u64 {
+                calc_discrete_vram_ex(ple_b, true)
             };
             let (mut est, extra) = calc_est(ple_resident);
             if cfg.is_q4() && sal.is_none() && crate::boot_report::debug() {
@@ -842,35 +910,60 @@ impl GpuModel {
             let avail = host_avail;
             if !is_uma {
                 // Discrete GPU (RTX Blackwell): check ACTUAL GPU VRAM via `cuMemGetInfo_v2` for
-                // `--ple-offload auto`, preferring zero-copy Host DDR5 RAM when host RAM has >= 16 GiB
-                // headroom (across local ranks), otherwise SSD offload.
+                // `--ple-offload auto`, preferring zero-copy Host DDR5 RAM when host RAM comfortably
+                // fits both PLE and any expected MoE Host-RAM spill, otherwise SSD offload.
                 let vram_avail = crate::memwatch::device_available_bytes().unwrap_or(0);
                 if cfg.is_q4() && Self::ple_offload_auto() && ple_resident > 0 && vram_avail > 0 {
-                    let need_with_ple = calc_discrete_vram(ple_resident);
-                    let need_no_ple = calc_discrete_vram(0);
-                    if need_with_ple > vram_avail && need_no_ple <= vram_avail {
+                    let need_full_with_ple = calc_discrete_vram_ex(ple_resident, false);
+                    let need_min_no_ple = calc_discrete_vram_ex(0, true);
+                    if need_full_with_ple > vram_avail && need_min_no_ple <= vram_avail {
                         let local_ranks = if sal.is_some() { world.max(1) as u64 } else { 1 };
-                        let host_need = (ple_host_raw as u64).saturating_mul(local_ranks).saturating_add(16 << 30);
+                        let w_div = if sal.is_some() { world.max(2) as usize } else { 1 };
+                        let tfq5_local = (tfq5_bytes / w_div) as u64;
+                        // Estimate realistic post-nonmoe + runtime state/drafter VRAM so we reserve
+                        // Host RAM for tiered MoE before committing 10+ GiB to pinned Host-RAM PLE.
+                        let nonmoe_runtime_est = calc_discrete_vram_ex(0, false)
+                            .saturating_sub(tfq5_local)
+                            .saturating_add(3 << 30);
+                        let avail_for_moe_vram = vram_avail.saturating_sub(nonmoe_runtime_est);
+                        let est_moe_host_spill = if tfq5_tierable {
+                            tfq5_local.saturating_sub(avail_for_moe_vram)
+                        } else {
+                            0
+                        };
+                        let host_reserve = crate::moe_tier::default_host_ram_reserve_bytes().max(4 << 30);
+                        let embed_spill_est = if !cfg.tie_word_embeddings && sal.is_none() && world <= 1 {
+                            (cfg.vocab_size * cfg.hidden_size * 2) as u64
+                        } else {
+                            0
+                        };
+                        let host_need = (ple_host_raw as u64)
+                            .saturating_add(est_moe_host_spill)
+                            .saturating_add(embed_spill_est)
+                            .saturating_mul(local_ranks)
+                            .saturating_add(host_reserve);
+                        let need_disp_no_ple = calc_discrete_vram_ex(0, false).min(vram_avail);
                         if host_avail >= host_need && ple_host_raw > 0 {
                             ple_offload_mode = qwen4_exp::PleOffloadMode::Ram;
                             crate::boot_report::notice(&format!(
-                                "PLE n-gram table: auto-switching to Host-RAM offload (--ple-offload auto: VRAM footprint ~{:.1} GiB > {:.1} GiB free VRAM; \
-                                 placing {:.1} GiB PLE in Host DDR5 RAM ({:.1} GiB host RAM free) brings VRAM footprint to ~{:.1} GiB)",
-                                need_with_ple as f64 / (1u64 << 30) as f64,
+                                "PLE n-gram table: auto-switching to Host-RAM offload (--ple-offload auto: resident VRAM ~{:.1} GiB > {:.1} GiB free VRAM; \
+                                 placing {:.1} GiB PLE in Host DDR5 RAM ({:.1} GiB host RAM free, est MoE spill {:.1} GiB) brings min VRAM footprint to ~{:.1} GiB)",
+                                need_full_with_ple as f64 / (1u64 << 30) as f64,
                                 vram_avail as f64 / (1u64 << 30) as f64,
                                 ple_host_raw as f64 / (1u64 << 30) as f64,
                                 host_avail as f64 / (1u64 << 30) as f64,
-                                need_no_ple as f64 / (1u64 << 30) as f64,
+                                est_moe_host_spill as f64 / (1u64 << 30) as f64,
+                                need_disp_no_ple as f64 / (1u64 << 30) as f64,
                             ));
                         } else {
                             ple_offload_mode = qwen4_exp::PleOffloadMode::Ssd;
                             crate::boot_report::notice(&format!(
-                                "PLE n-gram table: auto-switching to SSD offload (--ple-offload auto: VRAM footprint ~{:.1} GiB > {:.1} GiB free VRAM; \
-                                 offloading {:.1} GiB PLE brings VRAM footprint to ~{:.1} GiB)",
-                                need_with_ple as f64 / (1u64 << 30) as f64,
+                                "PLE n-gram table: auto-switching to SSD offload (--ple-offload auto: resident VRAM ~{:.1} GiB > {:.1} GiB free VRAM; \
+                                 offloading {:.1} GiB PLE preserves Host RAM for MoE tiering & page cache, min VRAM ~{:.1} GiB)",
+                                need_full_with_ple as f64 / (1u64 << 30) as f64,
                                 vram_avail as f64 / (1u64 << 30) as f64,
                                 ple_resident as f64 / (1u64 << 30) as f64,
-                                need_no_ple as f64 / (1u64 << 30) as f64,
+                                need_min_no_ple as f64 / (1u64 << 30) as f64,
                             ));
                         }
                         est = calc_est(0).0;
@@ -1026,6 +1119,19 @@ impl GpuModel {
         };
         let head_name = if cfg.tie_word_embeddings { format!("{}.embed_tokens.weight", pref) }
                         else { "lm_head.weight".to_string() };
+        let embed_name = format!("{}.embed_tokens.weight", pref);
+        // Zero-copy `DEVICEMAP` Host-RAM offload for untied BF16 `embed_tokens.weight` on single-GPU
+        // low-VRAM (`<= 24 GiB`) discrete cards: `embed_gather_b` + `DWarp` only read `O(batch)` rows
+        // (`5 KiB/tok`), reclaiming `~970 MiB` GDDR7 VRAM directly for `MoeTierManager` L1 hot experts.
+        let embed_host_offload = !is_uma
+            && sal.is_none()
+            && world <= 1
+            && !cfg.tie_word_embeddings
+            && !dequant_at_load
+            && crate::memwatch::device_mem_info().is_some_and(|(_, tot)| tot <= (24u64 << 30))
+            && !crate::opts::on(crate::opt!("embed-vram"));
+        let embed_mapped_slot: std::sync::Mutex<Option<(Arc<crate::moe_tier::slab::MappedHostBuf>, usize, B)>> =
+            std::sync::Mutex::new(None);
         // FR-Spec draft head: the ROWS are precomputed here (data-independent); the subset build
         // needs the LM-head's bytes, which the streaming pipeline consumes — it is built AFTER the
         // shard loop (section 3b) from the reserved `draft_parts_*` copies or the bf16 map.
@@ -1512,6 +1618,7 @@ impl GpuModel {
                             hash_tab: dev.htod_sync_copy(&hash.device_table()).unwrap(),
                             hash,
                             table: PleTable::Device(dev.alloc_zeros::<u8>(init_rb).unwrap()),
+                            ssd_doorbell: None,
                             gs: dev.alloc_zeros::<f32>(1).unwrap(),
                             rows_per_shard: 1,
                             dim: phead_dim,
@@ -2995,6 +3102,39 @@ impl GpuModel {
                                 bf12_raw_bytes += src_slice.len() * 2;
                                 bf12_packed_bytes += p_bytes;
                                 gpu_bf12.insert(name, w12);
+                            } else if embed_host_offload && name == embed_name {
+                                let t = std::time::Instant::now();
+                                let nbytes = src_slice.len() * std::mem::size_of::<half::bf16>();
+                                let host_ok = crate::memwatch::mem_available_bytes()
+                                    .is_some_and(|av| av >= (nbytes as u64).saturating_add(4u64 << 30));
+                                let mut offloaded = false;
+                                if host_ok {
+                                    if let Ok(mut mbuf) = crate::moe_tier::slab::MappedHostBuf::alloc(&dev, nbytes) {
+                                        if let Ok(placeholder) = dev.alloc_zeros::<half::bf16>(1) {
+                                            if let Ok(dummy_drop) = dev.alloc_zeros::<half::bf16>(1) {
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(
+                                                        src_slice.as_ptr() as *const u8,
+                                                        mbuf.as_mut_ptr(),
+                                                        nbytes,
+                                                    );
+                                                }
+                                                crate::boot_report::notice(&format!(
+                                                    "Embedding table: zero-copy Host-RAM DEVICEMAP active ({:.2} GiB untied BF16 offloaded from GPU VRAM; O(batch) PCIe row gather)",
+                                                    nbytes as f64 / (1u64 << 30) as f64,
+                                                ));
+                                                *embed_mapped_slot.lock().unwrap() =
+                                                    Some((Arc::new(mbuf), src_slice.len(), dummy_drop));
+                                                gpu_bf16.insert(name.clone(), placeholder);
+                                                offloaded = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !offloaded {
+                                    gpu_bf16.insert(name, dev.htod_sync_copy(src_slice).unwrap());
+                                }
+                                t_up_shard += t.elapsed();
                             } else {
                                 let t = std::time::Instant::now();
                                 gpu_bf16.insert(name, dev.htod_sync_copy(src_slice).unwrap());
@@ -3247,8 +3387,16 @@ impl GpuModel {
                     Some(g) => Some(g.join()?),
                     None => None,
                 };
+                let est_moe_spill = if is_tfq5 && !is_uma {
+                    let w_div = if sal.is_some() { world.max(2) as usize } else { 1 };
+                    let tfq_loc = (crate::tfq5::total_tfq5_bytes(dir) / w_div) as u64;
+                    let v_av = crate::memwatch::device_available_bytes().unwrap_or(0);
+                    tfq_loc.saturating_sub(v_av.saturating_sub(3200u64 << 20))
+                } else {
+                    0
+                };
                 let ple = layers[pl].ple.as_mut().expect("qwen4_exp: PLE layer not assembled");
-                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir), pl, ple_offload_mode, use_bf12, pre)?;
+                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir), pl, ple_offload_mode, use_bf12, pre, est_moe_spill)?;
             }
         }
         // Asymmetric TFQ5 (`PWV5` v5 + `TFP5` v5) MoE loader: load LUT + preallocate graph-safe
@@ -3342,6 +3490,173 @@ impl GpuModel {
                 } else {
                     None
                 };
+                // On discrete GPUs, compute an accurate post-tier VRAM reserve covering:
+                // 1) per-layer TFQ5 pinned scales/su/sv + `Tfq5Scratch` + `moe_g`/`moe_g_pf`/`vmask`,
+                // 2) optional external drafter (`DWarp` / `DFlash2` / `DSpark`) + optional `moe_mtp.tffp5`,
+                // 3) `BatchScheduler` requested `--max-batch` (up to 32 lanes) GDN/QSA/PLE + KV pool, and
+                // 4) `default_boot_headroom_bytes` so `check_boot_kv_fit` never fails post-load!
+                let discrete_vram_reserve: Option<u64> = if !is_uma {
+                    let cli_args: Vec<String> = std::env::args().collect();
+                    let find_cli = |flag: &str| -> Option<String> {
+                        cli_args
+                            .windows(2)
+                            .find(|w| w[0] == flag)
+                            .map(|w| w[1].clone())
+                            .or_else(|| {
+                                let pfx = format!("{flag}=");
+                                cli_args.iter().find_map(|a| a.strip_prefix(&pfx).map(|s| s.to_string()))
+                            })
+                    };
+                    let is_srv = cli_args.iter().any(|a| a == "--server");
+                    let mb = find_cli("--max-batch")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(if is_srv { 8 } else { 1 })
+                        .clamp(1, crate::batch::SERVE_MAX_LANES);
+                    let mseq = crate::opt_or_arg(&cli_args, "--max-seq-len")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(4096)
+                        .min(cfg.max_position_embeddings.max(4096));
+                    let has_ext_drafter = crate::draft_dir_env()
+                        .or_else(|| find_cli("--draft-dir"))
+                        .is_some_and(|d| !d.trim().is_empty() && std::path::Path::new(&d).is_dir());
+
+                    // 1) Post-tier `load.rs` allocations: ~2% pinned scales/su/sv + Tfq5Scratch + grouped scratch + MTP MoE (if kept).
+                    let nbr_mi = cfg.moe_intermediate_size / 128;
+                    let nbc_h = cfg.hidden_size / 128;
+                    let e_loc = cfg.num_experts / w_u;
+                    let meta_per_layer = e_loc
+                        * (3 * nbr_mi * nbc_h + 3 * (cfg.hidden_size + cfg.moe_intermediate_size))
+                        * 2
+                        + e_loc * 3 * 8;
+                    let tfq_meta_b = (tier_paths.len() * meta_per_layer) as u64;
+                    let max_p_s = MAX_VERIFY * cfg.num_experts_per_tok.max(1);
+                    let sk_m = if device_sm_count() > 64 { 8usize } else { 4usize };
+                    let tfq_scratch_b = (max_p_s
+                        * (2 * cfg.hidden_size * 2
+                            + 2 * sk_m * cfg.moe_intermediate_size * 4
+                            + cfg.moe_intermediate_size * 2
+                            + cfg.hidden_size * 4)) as u64;
+                    let mtp_moe_b = if mtp.is_some() {
+                        std::fs::metadata(crate::tfq5::tfq5_mtp_path(dir))
+                            .map(|m| m.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let misc_load_b = (224u64 << 20).saturating_add(tfq_meta_b).saturating_add(tfq_scratch_b).saturating_add(mtp_moe_b);
+
+                    // 2) External drafter weights + 2-bit draft screen + draft CUDA graphs.
+                    let drafter_b = if has_ext_drafter { 896u64 << 20 } else { 0 };
+
+                    // 3) GDN + QSA + PLE + KV pool for `mb` lanes (including `--prefix-cache on` slots).
+                    let pfx_on = crate::tp::tp_config()
+                        .map(|c| c.prefix_cache)
+                        .unwrap_or_else(|| {
+                            matches!(
+                                crate::arg_value(&cli_args, "--prefix-cache").as_deref(),
+                                Some("on" | "true" | "1" | "yes")
+                            )
+                        });
+                    let pfx_slots = if is_srv && pfx_on {
+                        mb * (1 + crate::batch::ring_ckpt_k_for_batch(mb))
+                    } else {
+                        0
+                    };
+                    let s_base = mb + pfx_slots;
+                    let gmode = GdnStateMode::from_cli();
+                    let n_gdn = cfg.layer_types.iter().filter(|t| matches!(t, LayerType::LinearAttention)).count();
+                    let n_fa = cfg.layer_types.iter().filter(|t| matches!(t, LayerType::FullAttention)).count();
+                    let lin_nh = (cfg.lin_num_v_heads / w_u).max(1);
+                    let conv_dim = (cfg.lin_num_k_heads * cfg.lin_k_dim * 2 + cfg.lin_num_v_heads * cfg.lin_v_dim) / w_u;
+                    let gdn_ro = gmode == GdnStateMode::Fp32 && cfg.lin_k_dim == 128 && cfg.lin_v_dim % 32 == 0 && n_gdn > 0;
+                    let ckpt_band = if mb >= 2 { 64usize } else { 16usize };
+                    let n_conv_slots = s_base + ckpt_band;
+                    let n_s_slots = if gdn_ro { s_base } else { n_conv_slots };
+                    // Under Ruiz/Q8Ef, ~25% of GDN layers remain memory-length FP32-protected.
+                    let fp32_gdn = if gmode == GdnStateMode::Fp32 { n_gdn } else { n_gdn.div_ceil(4) };
+                    let comp_gdn = n_gdn.saturating_sub(fp32_gdn);
+                    let s_slot_fp32 = (lin_nh * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
+                    let s_slot_comp = (lin_nh * (cfg.lin_v_dim / 32) * gmode.tile_bytes(cfg.lin_k_dim)) as u64;
+                    let vmm_s_state = is_srv
+                        && w_u == 1
+                        && gdn_ro
+                        && s_slot_fp32 > 0
+                        && (s_slot_fp32 as usize).is_multiple_of(crate::kv_vmm::PAGE);
+                    let s_total_b = if vmm_s_state {
+                        0
+                    } else {
+                        (n_s_slots as u64)
+                            * ((fp32_gdn as u64) * s_slot_fp32 + (comp_gdn as u64) * s_slot_comp)
+                    };
+                    let mut gdn_b = s_total_b
+                        + (n_conv_slots as u64) * (n_gdn as u64) * ((conv_dim * cfg.conv_kernel * 4) as u64);
+                    if gdn_ro {
+                        let replay_cols = MAX_VERIFY;
+                        gdn_b += (n_gdn as u64)
+                            * ((replay_cols + GDN_JOURNAL_MAX_SLOTS * GDN_JOURNAL_CAP) as u64)
+                            * ((conv_dim * 2 + lin_nh * 8) as u64);
+                    }
+                    let qsa_aux_b = if cfg.indexer_budget > 0 && mseq > cfg.indexer_budget {
+                        (n_fa * mb * (QSA_RAW_RING + QSA_CKPT_TAIL_CAP) * cfg.indexer_head_dim * 2) as u64
+                    } else {
+                        0
+                    };
+                    let decode_and_ple_b = (mb * cfg.vocab_size * 4) as u64
+                        + if cfg.is_q4() && cfg.ple_layer.is_some() {
+                            ((n_conv_slots + 1) * cfg.ple_conv_state_len() * cfg.resid_width() * 4) as u64
+                        } else {
+                            0
+                        };
+                    let (_, _, _, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, _) = Self::kv_modes_from_opts();
+                    let nkv = (cfg.num_kv_heads / w_u).max(1);
+                    let row_kv_b = if kv_nvfp4 {
+                        cfg.head_dim + cfg.head_dim / 8
+                    } else if kv_k8v4 {
+                        (cfg.head_dim / 16) * 32
+                    } else if kv_k8v8 {
+                        (cfg.head_dim / 16) * 40
+                    } else {
+                        cfg.head_dim * 4
+                    };
+                    let eager_kv_b = if kv_sealkv {
+                        (n_fa * mb * nkv * (SEALKV_SINK_CAP + SEALKV_TAIL_CAP) * cfg.head_dim * 4) as u64
+                            + (n_fa * mb * (mseq / 16).max(1) * nkv * (cfg.head_dim / 128) * SEALKV_K4V2_BLK_BYTES) as u64
+                    } else {
+                        (n_fa * mb * nkv * mseq * row_kv_b) as u64
+                    };
+                    let explicit_pool_b = crate::kv_vmm::pool_bytes_from_opts().map(|b| b as u64);
+                    let kv_b = match explicit_pool_b {
+                        Some(pb) => pb + if kv_sealkv {
+                            (n_fa * mb * nkv * (SEALKV_SINK_CAP + SEALKV_TAIL_CAP) * cfg.head_dim * 4) as u64
+                        } else {
+                            0
+                        },
+                        None if is_srv && w_u == 1 => {
+                            // Unified lazy KV + GDN s_state VMM pool target on discrete TP=1
+                            // (640 MiB default; 832 MiB when `--prefix-cache on` adds lazy aux GDN slots).
+                            let auto_pool = if pfx_slots > 0 { 832u64 << 20 } else { 640u64 << 20 };
+                            eager_kv_b.saturating_add(if vmm_s_state { (s_base as u64) * (n_gdn as u64) * s_slot_fp32 } else { 0 }).min(auto_pool)
+                        }
+                        None => eager_kv_b,
+                    };
+                    let boot_hr = crate::memwatch::default_boot_headroom_bytes(w_u <= 1);
+                    // Matches `lifecycle.rs` post-KV slack (`Pool` 256 MiB cap + `DWarp` `delta_raw`
+                    // prime scratch + selective decode/sample CUDA graphs; `DWarp` `slot_rings`/
+                    // `prompt_rings` live in `DEVICEMAP` Host RAM on `<= 20 GiB` GPUs at `0 B` VRAM!).
+                    let margin_b = 704u64 << 20;
+                    let total_res = misc_load_b
+                        .saturating_add(drafter_b)
+                        .saturating_add(gdn_b)
+                        .saturating_add(qsa_aux_b)
+                        .saturating_add(decode_and_ple_b)
+                        .saturating_add(kv_b)
+                        .saturating_add(boot_hr)
+                        .saturating_add(margin_b);
+                    let def_res = crate::moe_tier::default_vram_reserve_bytes(false, crate::memwatch::device_mem_info().map_or(16 << 30, |(_, t)| t));
+                    Some(total_res.max(def_res))
+                } else {
+                    None
+                };
                 if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
                     &dev,
                     vmm_arena.as_ref(),
@@ -3349,7 +3664,7 @@ impl GpuModel {
                     cfg.hidden_size,
                     cfg.moe_intermediate_size,
                     cfg.num_experts_per_tok,
-                    None,
+                    discrete_vram_reserve,
                     ep_range,
                     &tier_opts,
                 )? {
@@ -3389,6 +3704,20 @@ impl GpuModel {
                             moe.e_span = m.e_local as i32;
                             moe.mi_local = m.moe_ni;
                             layout_summary = (w_u, 1, m.e_local, m.moe_ni);
+                            let gt_wo_d = dev.htod_sync_copy(&m.gt_word_offs)?;
+                            let up_wo_d = dev.htod_sync_copy(&m.up_word_offs)?;
+                            let dn_wo_d = dev.htod_sync_copy(&m.dn_word_offs)?;
+                            let gt_wo_ptr = if m.gt_word_offs.is_empty() {
+                                0
+                            } else {
+                                *gt_wo_d.device_ptr() as u64
+                            };
+                            mgr.bind_layer_word_offs(
+                                m.tier_pos,
+                                gt_wo_ptr,
+                                *up_wo_d.device_ptr() as u64,
+                                *dn_wo_d.device_ptr() as u64,
+                            );
                             moe.tfq5 = Some(GpuTfq5Moe {
                                 e_local: m.e_local,
                                 hidden: m.hidden,
@@ -3396,9 +3725,9 @@ impl GpuModel {
                                 gt_rx2: dev.htod_sync_copy(&m.gt_rx2)?,
                                 up_rx2: dev.htod_sync_copy(&m.up_rx2)?,
                                 dn_rx2: dev.htod_sync_copy(&m.dn_rx2)?,
-                                gt_word_offs: dev.htod_sync_copy(&m.gt_word_offs)?,
-                                up_word_offs: dev.htod_sync_copy(&m.up_word_offs)?,
-                                dn_word_offs: dev.htod_sync_copy(&m.dn_word_offs)?,
+                                gt_word_offs: gt_wo_d,
+                                up_word_offs: up_wo_d,
+                                dn_word_offs: dn_wo_d,
                                 gt_rx2_host: m.gt_rx2,
                                 up_rx2_host: m.up_rx2,
                                 dn_rx2_host: m.dn_rx2,
@@ -3969,7 +4298,14 @@ impl GpuModel {
             }
         }
         crate::uma_mem::trim(&dev);
-        let model = Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, mtp_draft_cur: std::sync::OnceLock::new(), mtp_draft_graphs: std::sync::OnceLock::new(), mtp_reprime_graphs: std::sync::OnceLock::new(), gdn_slot_tables, gdn_fp32_mask, gdn_forest_replay: std::sync::OnceLock::new(), sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), dma_ring: std::sync::OnceLock::new(), host_kv_stager: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), in_concurrent_decode: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head, draft_ids, lm_head_2bit: std::sync::OnceLock::new(), use_2bit_draft_head, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, sealkv_trans_kv, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), tfq5_lut, tfq5_lut_e4m3, tfq5_lut_e2m1, tfq5_lut_e2m1_inv_gain, tfq5_scratch, tfq5_global_bpw, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters, vmm_arena, moe_tier, hidraft_trunk: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rotated_h1024, rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) };
+        let (embed, embed_host_backing) = match embed_mapped_slot.into_inner().unwrap() {
+            Some((mbuf, len, dummy_drop)) => {
+                let upgraded = unsafe { dev.upgrade_device_ptr::<half::bf16>(mbuf.dev_ptr(), len) };
+                (W::Bf16(upgraded), Some((mbuf, dummy_drop)))
+            }
+            None => (embed, None),
+        };
+        let model = Self { dev, blas, stream, cfg: cfg.clone(), embed, embed_host_backing, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, mtp_draft_cur: std::sync::OnceLock::new(), mtp_draft_graphs: std::sync::OnceLock::new(), mtp_reprime_graphs: std::sync::OnceLock::new(), gdn_slot_tables, gdn_fp32_mask, gdn_forest_replay: std::sync::OnceLock::new(), sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), dma_ring: std::sync::OnceLock::new(), host_kv_stager: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), in_concurrent_decode: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head, draft_ids, lm_head_2bit: std::sync::OnceLock::new(), use_2bit_draft_head, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, sealkv_trans_kv, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), tfq5_lut, tfq5_lut_e4m3, tfq5_lut_e2m1, tfq5_lut_e2m1_inv_gain, tfq5_scratch, tfq5_global_bpw, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters, vmm_arena, moe_tier, hidraft_trunk: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rotated_h1024, rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) };
         if use_2bit_draft_head && model.mtp.is_some() {
             if let Some(h2) = model.lm_head_2bit() {
                 let mb = (h2.w2.len() * 4 + h2.s2.len() * 4) as f64 / (1024.0 * 1024.0);

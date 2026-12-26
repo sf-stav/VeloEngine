@@ -138,7 +138,7 @@ pub(crate) use self::construct::*;
 pub use self::dsv4_moe::*;
 use self::e9::*;
 use self::gemm_policy::*;
-pub use self::gemm_policy::is_high_sm_gpu;
+pub use self::gemm_policy::{is_discrete_blackwell_gpu, is_high_sm_gpu};
 pub(crate) use self::gemm_policy::df2_fp4_nsplit;
 pub use self::gptq_gpu::*;
 pub use self::graphs::*;
@@ -397,6 +397,10 @@ pub struct GpuModel {
     stream: cudarc::driver::CudaStream,
     cfg: Config,
     embed: W,
+    /// Optional zero-copy `DEVICEMAP` Host-RAM backing for untied BF16 `embed_tokens.weight` on
+    /// low-VRAM discrete GPUs (`<= 24 GiB`), paired with a 2-byte dummy `CudaSlice` swapped in by
+    /// `Drop` so `cudarc` never calls `cuMemFree` on the `cuMemHostAlloc(DEVICEMAP)` pointer.
+    pub(crate) embed_host_backing: Option<(Arc<crate::moe_tier::slab::MappedHostBuf>, B)>,
     lm_head: Option<W>,  // None = tied (use embed)
     /// TP=2 vocab-parallel: set by `tp_shard_weights` when `lm_head` was col-sharded to this rank's
     /// half of the vocab rows [rank*v/2, +v/2). `logits_batch` then computes only this half and
@@ -935,6 +939,7 @@ pub(super) struct GdnForestReplay {
     pub(super) commit_meta_dev: cudarc::driver::CudaSlice<i32>,
     pub(super) commit_meta_host: std::sync::Mutex<Vec<i32>>,
     pub(super) n_gdn: usize,
+    pub(super) verify_col_cap: usize,
     pub(super) qkv_layer_stride: usize,
     pub(super) bg_layer_stride: usize,
     pub(super) j_qkv_layer_stride: usize,
@@ -1729,8 +1734,8 @@ pub struct GpuHc {
 /// exact 0-ULP bit-identical to BF16), or ModelOpt FP8-E4M3 shards (device or SSD).
 pub enum PleTable {
     Device(cudarc::driver::CudaSlice<u8>),
-    HostRam(crate::ple::PleHostBuf),
-    Ssd(crate::ple::PleSsd),
+    HostRam(std::sync::Arc<crate::ple::PleHostBuf>),
+    Ssd(std::sync::Arc<crate::ple::PleSsd>),
     Bf16Device(cudarc::driver::CudaSlice<u8>),
     Bf12Device {
         buf: cudarc::driver::CudaSlice<u8>,
@@ -1739,11 +1744,11 @@ pub enum PleTable {
         e_base: u32,
         bucket_rows: usize,
     },
-    Bf16HostRam(crate::ple::PleHostBuf),
-    Bf16Ssd(crate::ple::PleBf16Ssd),
+    Bf16HostRam(std::sync::Arc<crate::ple::PleHostBuf>),
+    Bf16Ssd(std::sync::Arc<crate::ple::PleBf16Ssd>),
     Fp8Device { data: cudarc::driver::CudaSlice<u8>, scale: f32 },
-    Fp8HostRam { buf: crate::ple::PleHostBuf, scale: f32 },
-    Fp8Ssd { ssd: crate::ple::PleBf16Ssd, scale: f32 },
+    Fp8HostRam { buf: std::sync::Arc<crate::ple::PleHostBuf>, scale: f32 },
+    Fp8Ssd { ssd: std::sync::Arc<crate::ple::PleBf16Ssd>, scale: f32 },
 }
 
 /// qwen4_exp PLE layer (Qwen4ExpTextPLELayer): hashed n-gram rows → key/value projections → a
@@ -1759,6 +1764,7 @@ pub struct GpuPle {
     pub hash: crate::ple::PleHash,
     pub hash_tab: cudarc::driver::CudaSlice<i64>,
     pub table: PleTable,
+    pub ssd_doorbell: Option<crate::ple::PleDoorbellWorker>,
     pub gs: S,              // [num_shards] reciprocal global scales (NVFP4 only)
     pub rows_per_shard: usize,
     pub dim: usize,         // per-head row dim (160 Flash-Next, 128 Qwen4-35B-A3B)
@@ -1811,6 +1817,16 @@ thread_local! { static F9X_ATTN: std::cell::Cell<usize> = const { std::cell::Cel
 // Used by the MoE forward (`moe_batch.rs`) and the IGS tap (`w4a4.rs`); same reasoning as above.
 impl GpuModel {
     #[inline] fn igs_armed(&self) -> bool { self.igs_tap.lock().unwrap().is_some() }
+}
+
+impl Drop for GpuModel {
+    fn drop(&mut self) {
+        if let Some((_backing, dummy)) = self.embed_host_backing.take() {
+            let _ = self.dev.synchronize();
+            let upgraded = std::mem::replace(&mut self.embed, W::Bf16(dummy));
+            std::mem::forget(upgraded);
+        }
+    }
 }
 
 // Capture-suppression guard: lives here because `xchain.rs` (defines the sink) and `graphs.rs` (captures) both use it.

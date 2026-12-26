@@ -13,9 +13,53 @@ use anyhow::{anyhow, ensure, Context, Result};
 use base64::Engine as _;
 use regex::Regex;
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+static NEXT_TEKKEN_TAG: AtomicU64 = AtomicU64::new(1);
+const BPE_TLS_SLOTS: usize = 8192; // 8192 * 64 B = 512 KiB per thread
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TlsBpeEntry {
+    tag: u64,
+    piece_len: u8,
+    out_len: u8,
+    piece: [u8; 22],
+    toks: [u32; 8],
+}
+
+impl Default for TlsBpeEntry {
+    fn default() -> Self {
+        Self {
+            tag: 0,
+            piece_len: 0,
+            out_len: 0,
+            piece: [0u8; 22],
+            toks: [0u32; 8],
+        }
+    }
+}
+
+thread_local! {
+    static TLS_BPE_CACHE: RefCell<Box<[TlsBpeEntry; BPE_TLS_SLOTS]>> =
+        RefCell::new(Box::new([TlsBpeEntry::default(); BPE_TLS_SLOTS]));
+}
+
+#[inline]
+fn hash_piece_slot(tag: u64, pb: &[u8]) -> usize {
+    let mut h = 0xcbf29ce484222325u64 ^ tag;
+    for &b in pb {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccdu64);
+    (h as usize) & (BPE_TLS_SLOTS - 1)
+}
 
 /// Named special token IDs in Tekken v15 (`tekken.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +375,12 @@ pub struct TekkenTokenizer {
     bpe_bytes: Vec<Vec<u8>>,
     /// Exact byte-slice -> BPE rank (`0..inner_vocab_size`).
     ranks: HashMap<Vec<u8>, u32>,
+    /// Flat 1-byte piece rank lookup (`0..=255`).
+    byte1: [u32; 256],
+    /// Flat 64K 2-byte pair rank lookup (`(a << 8) | b`, `u32::MAX` if absent).
+    pair2: Box<[u32; 65_536]>,
+    /// Unique instance tag for thread-local `512 KiB` BPE piece cache isolation.
+    cache_tag: u64,
     /// Lazy cached vocabulary byte trie for `crate::json_schema` constrained decoding.
     vocab_cache: OnceLock<std::sync::Arc<crate::json_schema::VocabTable>>,
 }
@@ -415,12 +465,23 @@ impl TekkenTokenizer {
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut bpe_bytes = vec![Vec::new(); inner_vocab];
         let mut ranks = HashMap::with_capacity(inner_vocab + inner_vocab / 4);
+        let mut byte1 = [0u32; 256];
+        for (i, slot) in byte1.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+        let mut pair2 = Box::new([u32::MAX; 65_536]);
         for entry in raw.vocab.iter().take(inner_vocab) {
             let r = entry.rank as usize;
             ensure!(r < inner_vocab, "tekken vocab rank {r} >= inner_vocab {inner_vocab}");
             let bytes = b64
                 .decode(entry.token_bytes.as_bytes())
                 .with_context(|| format!("base64 decode tekken rank {r}"))?;
+            if bytes.len() == 1 {
+                byte1[bytes[0] as usize] = entry.rank;
+            } else if bytes.len() == 2 {
+                let idx = ((bytes[0] as usize) << 8) | (bytes[1] as usize);
+                pair2[idx] = entry.rank;
+            }
             ranks.insert(bytes.clone(), entry.rank);
             bpe_bytes[r] = bytes;
         }
@@ -446,6 +507,9 @@ impl TekkenTokenizer {
             specials,
             bpe_bytes,
             ranks,
+            byte1,
+            pair2,
+            cache_tag: NEXT_TEKKEN_TAG.fetch_add(1, Ordering::Relaxed),
             vocab_cache: OnceLock::new(),
         })
     }
@@ -501,15 +565,10 @@ impl TekkenTokenizer {
         let out_ptr = crate::host_pool::SendMutPtr(per_piece.as_mut_ptr());
         crate::host_pool::parallel_for(pieces.len(), 64, |lo, hi| {
             let out_p = &out_ptr;
-            let off = self.num_special_tokens;
             for i in lo..hi {
                 let pb = pieces[i].as_bytes();
                 let dst = unsafe { &mut *out_p.0.add(i) };
-                if let Some(&rank) = self.ranks.get(pb) {
-                    dst.push(rank + off);
-                } else {
-                    self.bpe_encode_piece(pb, dst);
-                }
+                self.encode_piece_fast(pb, dst);
             }
         });
         let total: usize = per_piece.iter().map(Vec::len).sum();
@@ -522,16 +581,77 @@ impl TekkenTokenizer {
 
     fn encode_ordinary_seq(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::with_capacity((text.len() / 3).max(8));
-        let off = self.num_special_tokens;
         for piece in split_tekken_pieces(text) {
-            let pb = piece.as_bytes();
-            if let Some(&rank) = self.ranks.get(pb) {
-                out.push(rank + off);
-            } else {
-                self.bpe_encode_piece(pb, &mut out);
-            }
+            self.encode_piece_fast(piece.as_bytes(), &mut out);
         }
         out
+    }
+
+    /// Flat L1/L2 lookup (`byte1`, `pair2`) + `512 KiB` per-thread exact-match BPE piece cache.
+    #[inline]
+    fn encode_piece_fast(&self, pb: &[u8], out: &mut Vec<u32>) {
+        let off = self.num_special_tokens;
+        match pb.len() {
+            0 => return,
+            1 => {
+                out.push(self.byte1[pb[0] as usize] + off);
+                return;
+            }
+            2 => {
+                let pr = self.pair2[((pb[0] as usize) << 8) | (pb[1] as usize)];
+                if pr != u32::MAX {
+                    out.push(pr + off);
+                } else {
+                    out.push(self.byte1[pb[0] as usize] + off);
+                    out.push(self.byte1[pb[1] as usize] + off);
+                }
+                return;
+            }
+            n if n <= 22 => {
+                let slot_idx = hash_piece_slot(self.cache_tag, pb);
+                let hit = TLS_BPE_CACHE.with(|cell| {
+                    let cache = cell.borrow();
+                    let ent = &cache[slot_idx];
+                    if ent.tag == self.cache_tag
+                        && ent.piece_len as usize == n
+                        && &ent.piece[..n] == pb
+                    {
+                        out.extend_from_slice(&ent.toks[..ent.out_len as usize]);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if hit {
+                    return;
+                }
+                let start = out.len();
+                if let Some(&rank) = self.ranks.get(pb) {
+                    out.push(rank + off);
+                } else {
+                    self.bpe_encode_piece(pb, out);
+                }
+                let emitted = &out[start..];
+                if emitted.len() <= 8 {
+                    TLS_BPE_CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        let ent = &mut cache[slot_idx];
+                        ent.tag = self.cache_tag;
+                        ent.piece_len = n as u8;
+                        ent.out_len = emitted.len() as u8;
+                        ent.piece[..n].copy_from_slice(pb);
+                        ent.toks[..emitted.len()].copy_from_slice(emitted);
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(&rank) = self.ranks.get(pb) {
+            out.push(rank + off);
+        } else {
+            self.bpe_encode_piece(pb, out);
+        }
     }
 
     /// Standard `tiktoken` minimum-rank leftmost-tie-break byte-pair merge.
@@ -542,11 +662,7 @@ impl TekkenTokenizer {
         }
         let off = self.num_special_tokens;
         if n == 1 {
-            if let Some(&r) = self.ranks.get(piece) {
-                out.push(r + off);
-            } else {
-                out.push(piece[0] as u32 + off);
-            }
+            out.push(self.byte1[piece[0] as usize] + off);
             return;
         }
 
@@ -554,10 +670,7 @@ impl TekkenTokenizer {
         let mut parts: Vec<(usize, u32)> = Vec::with_capacity(n + 1);
         for i in 0..n {
             let pair_rank = if i + 1 < n {
-                self.ranks
-                    .get(&piece[i..i + 2])
-                    .copied()
-                    .unwrap_or(u32::MAX)
+                self.pair2[((piece[i] as usize) << 8) | (piece[i + 1] as usize)]
             } else {
                 u32::MAX
             };
@@ -860,5 +973,68 @@ mod tests {
         let big = unit.repeat(300); // > 24 KiB, > 256 pieces
         assert!(big.len() >= 16_384);
         assert_eq!(tok.encode_ordinary(&big), tok.encode_ordinary_seq(&big));
+        table_and_tls_cache_match_reference(&tok);
+    }
+
+    fn table_and_tls_cache_match_reference(tok: &TekkenTokenizer) {
+        let sample = "function solve_bpe(xs: &[u8]) { return \"a b c 123456 café 🚀\"; }";
+        let cold = tok.encode_ordinary_seq(sample);
+        // Second call exercises hot 512 KiB TLS cache; verify 100% bit-exact vs uncached BPE:
+        let warm = tok.encode_ordinary_seq(sample);
+        assert_eq!(cold, warm);
+        let mut reference = Vec::new();
+        for piece in split_tekken_pieces(sample) {
+            let pb = piece.as_bytes();
+            if let Some(&r) = tok.ranks.get(pb) {
+                reference.push(r + tok.num_special_tokens);
+            } else {
+                tok.bpe_encode_piece(pb, &mut reference);
+            }
+        }
+        assert_eq!(warm, reference);
+    }
+
+    #[test]
+    fn synthetic_table_tekken_and_tls_cache_parity() {
+        let mut bpe_bytes = Vec::with_capacity(260);
+        let mut ranks = HashMap::new();
+        let mut byte1 = [0u32; 256];
+        for b in 0..=255u8 {
+            bpe_bytes.push(vec![b]);
+            ranks.insert(vec![b], b as u32);
+            byte1[b as usize] = b as u32;
+        }
+        let mut pair2 = Box::new([u32::MAX; 65_536]);
+        let merges: &[&[u8]] = &[b"fo", b"oo", b"foo", b"ba", b"bar", b"foobar"];
+        for (i, &m) in merges.iter().enumerate() {
+            let r = 256 + i as u32;
+            bpe_bytes.push(m.to_vec());
+            ranks.insert(m.to_vec(), r);
+            if m.len() == 2 {
+                pair2[((m[0] as usize) << 8) | (m[1] as usize)] = r;
+            }
+        }
+        let tok = TekkenTokenizer {
+            version: "v15".into(),
+            vocab_size: 266,
+            num_special_tokens: 4,
+            special_ids: TekkenSpecialIds::default(),
+            image_cfg: TekkenImageConfig::default(),
+            model_settings: TekkenModelSettingsSpec::default(),
+            specials: Vec::new(),
+            bpe_bytes,
+            ranks,
+            byte1,
+            pair2,
+            cache_tag: NEXT_TEKKEN_TAG.fetch_add(1, Ordering::Relaxed),
+            vocab_cache: OnceLock::new(),
+        };
+        assert_eq!(tok.encode_ordinary("foobar foo a b fo"), tok.encode_ordinary_seq("foobar foo a b fo"));
+        let mut r1 = Vec::new();
+        tok.bpe_encode_piece(b"foobar!", &mut r1);
+        let r2 = tok.encode_ordinary("foobar!");
+        let r3 = tok.encode_ordinary("foobar!");
+        assert_eq!(r1, r2);
+        assert_eq!(r2, r3);
     }
 }

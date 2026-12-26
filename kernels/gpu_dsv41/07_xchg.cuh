@@ -271,7 +271,19 @@ extern "C" __global__ void d41x_xc_stage(tp_dev_ctx* c, const void* src, unsigne
         const unsigned n16 = nbytes >> 4;
         uint4* dst = (uint4*)slot;
         const uint4* s4 = (const uint4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = s4[i];
+        const unsigned stride = gridDim.x * blockDim.x;
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3u * stride < n16; i += 4u * stride) {
+            const uint4 q0 = s4[i];
+            const uint4 q1 = s4[i + stride];
+            const uint4 q2 = s4[i + 2u * stride];
+            const uint4 q3 = s4[i + 3u * stride];
+            dst[i] = q0;
+            dst[i + stride] = q1;
+            dst[i + 2u * stride] = q2;
+            dst[i + 3u * stride] = q3;
+        }
+        for (; i < n16; i += stride) dst[i] = s4[i];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1248,7 +1260,19 @@ extern "C" __global__ void d41x_xcd_stage(tp_dev_ctx* c1, tp_dev_ctx* c2, const 
         const unsigned n16 = nbytes >> 4;
         uint4* dst = (uint4*)slot;
         const uint4* s4 = (const uint4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = s4[i];
+        const unsigned stride = gridDim.x * blockDim.x;
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3u * stride < n16; i += 4u * stride) {
+            const uint4 q0 = s4[i];
+            const uint4 q1 = s4[i + stride];
+            const uint4 q2 = s4[i + 2u * stride];
+            const uint4 q3 = s4[i + 3u * stride];
+            dst[i] = q0;
+            dst[i + stride] = q1;
+            dst[i + 2u * stride] = q2;
+            dst[i + 3u * stride] = q3;
+        }
+        for (; i < n16; i += stride) dst[i] = s4[i];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1626,8 +1650,19 @@ extern "C" __global__ void d41x_xc_stage_b16(tp_dev_ctx* c, const float* src, un
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
         const float4* s4 = (const float4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
-            dst[i] = d41x_f4_to_b16x4(s4[i]);
+        const unsigned stride = gridDim.x * blockDim.x;
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3u * stride < n4; i += 4u * stride) {
+            const float4 q0 = s4[i];
+            const float4 q1 = s4[i + stride];
+            const float4 q2 = s4[i + 2u * stride];
+            const float4 q3 = s4[i + 3u * stride];
+            dst[i] = d41x_f4_to_b16x4(q0);
+            dst[i + stride] = d41x_f4_to_b16x4(q1);
+            dst[i + 2u * stride] = d41x_f4_to_b16x4(q2);
+            dst[i + 3u * stride] = d41x_f4_to_b16x4(q3);
+        }
+        for (; i < n4; i += stride) dst[i] = d41x_f4_to_b16x4(s4[i]);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1815,8 +1850,19 @@ extern "C" __global__ void d41x_xc4d_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, c
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
         const float4* s4 = (const float4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
-            dst[i] = d41x_f4_to_b16x4(s4[i]);
+        const unsigned stride = gridDim.x * blockDim.x;
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3u * stride < n4; i += 4u * stride) {
+            const float4 q0 = s4[i];
+            const float4 q1 = s4[i + stride];
+            const float4 q2 = s4[i + 2u * stride];
+            const float4 q3 = s4[i + 3u * stride];
+            dst[i] = d41x_f4_to_b16x4(q0);
+            dst[i + stride] = d41x_f4_to_b16x4(q1);
+            dst[i + 2u * stride] = d41x_f4_to_b16x4(q2);
+            dst[i + 3u * stride] = d41x_f4_to_b16x4(q3);
+        }
+        for (; i < n4; i += stride) dst[i] = d41x_f4_to_b16x4(s4[i]);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1916,8 +1962,19 @@ extern "C" __global__ void d41x_xcd_stage_b16(tp_dev_ctx* c1, tp_dev_ctx* c2, co
         const unsigned n4 = nfloats >> 2;
         uint2* dst = (uint2*)slot;
         const float4* s4 = (const float4*)src;
-        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
-            dst[i] = d41x_f4_to_b16x4(s4[i]);
+        const unsigned stride = gridDim.x * blockDim.x;
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3u * stride < n4; i += 4u * stride) {
+            const float4 q0 = s4[i];
+            const float4 q1 = s4[i + stride];
+            const float4 q2 = s4[i + 2u * stride];
+            const float4 q3 = s4[i + 3u * stride];
+            dst[i] = d41x_f4_to_b16x4(q0);
+            dst[i + stride] = d41x_f4_to_b16x4(q1);
+            dst[i + 2u * stride] = d41x_f4_to_b16x4(q2);
+            dst[i + 3u * stride] = d41x_f4_to_b16x4(q3);
+        }
+        for (; i < n4; i += stride) dst[i] = d41x_f4_to_b16x4(s4[i]);
     }
     __syncthreads();
     if (threadIdx.x == 0) {

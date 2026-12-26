@@ -38,10 +38,10 @@ pub(super) fn gemm_fp4_nsplit(outn: usize, inn: usize) -> usize {
     }
     if !splitk_gemm_enabled() { return 1; }
     let sms = device_sm_count();
-    if sms > GB10_SMS && !crate::numerics::numerics_bitwise() {
-        // High-SM discrete Blackwell GPUs (84..188+ SMs): split whenever tile count underfills
-        // resident slots and K is wide enough to keep every warp busy. Pure function of
-        // (outn, inn, sms) — never of batch N (0.0000000 batch invariant).
+    if is_discrete_blackwell_gpu() {
+        // Discrete Blackwell GPUs (including 36-SM RTX 5060 Ti up to 188-SM RTX PRO 6000): split
+        // whenever tile count underfills resident slots and K is wide enough to keep warps busy.
+        // Pure function of (outn, inn, sms) — never of batch N (0.0000000 batch invariant).
         let target_tiles = sms * MMA_FP4_BLOCKS_PER_SM;
         if ntm < sms * 4 && inn >= 2048 {
             let min_k = if ntm < sms * 2 { 1024 } else { 2048 };
@@ -99,9 +99,8 @@ pub(super) fn gemm_bf12_nsplit(ntiles: usize, inn: usize) -> usize {
 pub(super) fn gemm_i8g128_nsplit(outn: usize, inn: usize) -> usize {
     let ntm = outn / 16;
     if ntm == 0 || inn < 2048 || inn % 128 != 0 { return 1; }
-    if crate::numerics::numerics_bitwise() || splitk_gemm_disabled() { return 1; }
+    if !is_discrete_blackwell_gpu() || splitk_gemm_disabled() { return 1; }
     let sms = device_sm_count();
-    if sms <= GB10_SMS { return 1; }
     if ntm >= sms * 2 { return 1; }
     let max_s_by_k = inn / 1024; // keep >= 1 whole 128-K group per warp across 8 warps
     let max_s_by_buf = splitk_partials_slots() / ntm.max(1);
@@ -129,9 +128,8 @@ pub(super) fn gemm_i8g128_nsplit(outn: usize, inn: usize) -> usize {
 pub(super) fn gemm_fp8_nsplit(outn: usize, inn: usize) -> usize {
     let ntm = outn / 16;
     if ntm == 0 || inn < 512 || inn % 256 != 0 { return 1; }
-    if crate::numerics::numerics_bitwise() || splitk_gemm_disabled() { return 1; }
+    if !is_discrete_blackwell_gpu() || splitk_gemm_disabled() { return 1; }
     let sms = device_sm_count();
-    if sms <= GB10_SMS { return 1; }
     if ntm >= sms * 2 { return 1; }
     let max_s_by_k = (inn / 256).min(SPLITK_MAX_S); // >= 1 k32-block per warp across 8 warps
     let max_s_by_buf = splitk_partials_slots() / ntm.max(1);
@@ -192,12 +190,20 @@ pub fn is_high_sm_gpu() -> bool {
     device_sm_count() > GB10_SMS && !crate::numerics::numerics_bitwise()
 }
 
-/// High-SM split-K factor for `Df2Round` NVFP4 projections (`gemm_mma_fp4_splitk[_n32|_n64]_b`).
+/// True on ANY discrete Blackwell GPU (`!is_integrated_uma()`, including 36-SM RTX 5060 Ti up to
+/// 188-SM RTX PRO 6000) when bitwise-frozen mode is off. Keeps 48-SM integrated GB10 UMA unchanged.
+#[inline]
+pub fn is_discrete_blackwell_gpu() -> bool {
+    (!crate::memwatch::is_integrated_uma() || device_sm_count() > GB10_SMS)
+        && !crate::numerics::numerics_bitwise()
+}
+
+/// Split-K factor for `Df2Round` NVFP4 projections (`gemm_mma_fp4_splitk[_n32|_n64]_b`).
 /// Pure function of `(m, k, sms)` — never of `n_cols` — preserving 0-ULP batch invariance across
-/// `n_cols = 1..=64` while saturating 84..188-SM discrete GPUs on `k/v_proj` (16 tiles) and
+/// `n_cols = 1..=64` while saturating 36..188-SM discrete GPUs on `k/v_proj` (16 tiles) and
 /// `q/o/down_proj` (128 tiles). Fits strictly inside `DF2_SPLITK_MAX_SLOTS = 1024` tiles (4 MiB).
 pub(crate) fn df2_fp4_nsplit(m: usize, k: usize) -> usize {
-    if !is_high_sm_gpu() || splitk_gemm_disabled() { return 1; }
+    if !is_discrete_blackwell_gpu() || splitk_gemm_disabled() { return 1; }
     let ntm = m / 16;
     if ntm == 0 || k < 1024 || k % 32 != 0 { return 1; }
     let sms = device_sm_count();
@@ -236,7 +242,7 @@ fn splitk_gemm_enabled() -> bool {
     if splitk_gemm_disabled() { return false; }
     crate::opts::var(crate::opt!("splitk-gemm")).is_ok()
         || crate::tp::tp_config().map(|c| c.splitk_gemm).unwrap_or(false)
-        || device_sm_count() > GB10_SMS
+        || is_discrete_blackwell_gpu()
 }
 
 /// MXFP4-native design §1/§3.3 stay-list: tensors that run the bf16 chain even in native mode —

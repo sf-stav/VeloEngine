@@ -113,6 +113,35 @@ impl BatchScheduler {
         self.gpu.kv_pool_lazy(&self.state)
     }
 
+    /// Auxiliary (`>= max_batch`) GDN `s_state` slot indices owned by physical lane `phys`
+    /// (`prompt_ckpt_slot + phys` and `ring_ckpt_slot + phys * ring_ckpt_k .. +ring_ckpt_k`).
+    pub(super) fn slot_aux_gdn_indices(&self, phys: usize) -> Vec<usize> {
+        if !self.prefix_cache || phys >= self.max_batch {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(1 + self.ring_ckpt_k);
+        out.push(self.prompt_ckpt_slot + phys);
+        let base = self.ring_ckpt_slot + phys * self.ring_ckpt_k;
+        for j in 0..self.ring_ckpt_k {
+            out.push(base + j);
+        }
+        out
+    }
+
+    /// Ensure auxiliary (`prompt_ckpt_slot` / `ring_ckpt_slot`) GDN `s_state` slot `aux_slot` has
+    /// physical 2 MiB pages mapped in `KvPool`, evicting idle lanes into `PrefixPool` if needed.
+    pub(super) fn kv_pool_ensure_aux_gdn(&mut self, keep: &[usize], aux_slot: usize) -> bool {
+        if self.gpu.kv_pool_ensure_aux_gdn_slot(&self.state, aux_slot) {
+            return true;
+        }
+        while self.kv_pool_evict_idle(keep, None) {
+            if self.gpu.kv_pool_ensure_aux_gdn_slot(&self.state, aux_slot) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Best `(slot, reuse)` the FREE slots already offer (ring/ckpt/live), respecting both
     /// `--prefix-grid-reuse` and `--numerics bitwise` grid rules identically to `admit()`.
     /// Used both as the bar an active-lane fork must clear and to predict the exact reuse
@@ -197,6 +226,7 @@ impl BatchScheduler {
             // Under --numerics bitwise, only allow grid-aligned checkpoints.
             let ckpt_len = self.slot_ckpt_seq[src].len();
             if ckpt_len > 0 && ckpt_len < plen && reuse_len_ok(bw, ckpt_len, bw_g)
+                && self.gpu.kv_pool_gdn_slot_mapped(&self.state, self.prompt_ckpt_slot + src)
                 && common_prefix_len(&self.slot_ckpt_seq[src], &req.prompt) == ckpt_len
                 && images_compatible(&self.slot_ckpt_images[src], req_imgs, ckpt_len)
             {
@@ -209,6 +239,7 @@ impl BatchScheduler {
             // Under --numerics bitwise, skip fork-live (decoded GDN state != prefill arithmetic).
             let live_len = self.slot_cache[src].len();
             if !bw && live_len > 0 && live_len < plen && live_lcp == live_len
+                && self.gpu.kv_pool_gdn_slot_mapped(&self.state, src)
                 && images_compatible(&self.slot_cache_images[src], req_imgs, live_len)
             {
                 cands.push(ActiveFork {
@@ -219,12 +250,14 @@ impl BatchScheduler {
             // Ring checkpoints inside the common prefix.
             if live_lcp > 0 {
                 for (j, &rlen) in self.slot_ring_len[src].iter().enumerate() {
+                    let gdn_slot = self.ring_ckpt_slot + src * self.ring_ckpt_k + j;
                     if rlen > 0 && rlen <= live_lcp && rlen < plen && reuse_len_ok(bw, rlen, bw_g)
+                        && self.gpu.kv_pool_gdn_slot_mapped(&self.state, gdn_slot)
                         && images_compatible(&self.slot_cache_images[src], req_imgs, rlen)
                     {
                         cands.push(ActiveFork {
                             src, reuse: rlen,
-                            gdn_slot: self.ring_ckpt_slot + src * self.ring_ckpt_k + j,
+                            gdn_slot,
                             kind: "fork-ring", images: self.slot_cache_images[src].clone(),
                         });
                     }
@@ -308,6 +341,10 @@ impl BatchScheduler {
         if let Err(e) = res {
             crate::reprintln!("[kv-vmm] evict idle slot {victim} (deep={deep}): truncate failed ({e:#})");
             return false;
+        }
+        let aux_slots = self.slot_aux_gdn_indices(victim);
+        if !aux_slots.is_empty() {
+            self.gpu.kv_pool_drop_aux_gdn_slots(&self.state, &aux_slots);
         }
         // Invalidate only after the pages are back: a failed truncate keeps the record
         // and the extent accounted, instead of leaking them.

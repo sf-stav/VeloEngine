@@ -702,12 +702,16 @@ impl Hy4Engine {
             } else {
                 0
             };
+            let kv0 = state.layers.first().map_or(0u64, |l| l.kv_ptr());
             let key = (
                 1u8,
                 m,
                 split_k,
                 state.slot_idx,
-                (u64::from(has_eng_data)) | (u64::from(use_sel_any) << 1) | ((g_grid as u64) << 2),
+                (u64::from(has_eng_data))
+                    | (u64::from(use_sel_any) << 1)
+                    | ((g_grid as u64) << 2)
+                    ^ kv0.rotate_left(17),
             );
             let mut graphs = std::mem::replace(&mut self.graphs, Hy4Graphs::new(false));
             let res = graphs.run_or_capture(self.kernels.stream, key, || body(self, sc, state));
@@ -2457,22 +2461,32 @@ impl Hy4Engine {
                 let out_c = dp(&sc.moe_mid_1536) + (r0 * hm * 2) as u64;
                 k.launch("glm53_tfq5_moe_plan_dec", (1, 1, 1), (256, 1, 1), 0, KArgs::new().v(ids_c).v(dp(&sc.moe_sorted_pairs)).v(dp(&sc.moe_tile_loc)).v(dp(&sc.moe_tile_start)).v(dp(&sc.moe_tile_len)).v(dp(&sc.moe_ntiles)).v(tp_c as i32).v(e0_eff).v(e1_eff).v(mt_c as i32))?;
                 if let Some((tier_pos, mgr)) = tier_ctx {
-                    k.launch(
-                        "glm53_tfq5_tier_doorbell",
-                        (1, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(mgr.doorbell_dev_ptr())
-                            .v(dp(&sc.moe_tile_loc))
-                            .v(dp(&sc.moe_ntiles))
-                            .v(dp(&moe.w1_word_offs))
-                            .v(dp(&moe.w3_word_offs))
-                            .v(dp(&moe.w2_word_offs))
-                            .v(tier_pos as u32)
-                            .v((moe.e1 - moe.e0) as u32),
+                    if mgr.uses_doorbell() {
+                        k.launch(
+                            "glm53_tfq5_tier_doorbell",
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(mgr.doorbell_dev_ptr())
+                                .v(dp(&sc.moe_tile_loc))
+                                .v(dp(&sc.moe_ntiles))
+                                .v(dp(&moe.w1_word_offs))
+                                .v(dp(&moe.w3_word_offs))
+                                .v(dp(&moe.w2_word_offs))
+                                .v(tier_pos as u32)
+                                .v((moe.e1 - moe.e0) as u32),
+                        )?;
+                        mgr.drain_if_eager(k.stream)?;
+                    }
+                    mgr.launch_paged_observe_on_stream(
+                        k.stream,
+                        tier_pos,
+                        moe.e1 - moe.e0,
+                        dp(&sc.moe_tile_loc),
+                        dp(&sc.moe_ntiles),
+                        dp(&moe.w3_word_offs),
                     )?;
-                    mgr.drain_if_eager(k.stream)?;
                 }
                 let gt = mt_c.min(if cm <= 2 { 16 } else { 48 });
                 k.launch("glm53_tfq5_moe_prep_w13", ((hm / 128) as u32, gt as u32, 2), (256, 1, 1), 0, KArgs::new().v(in_c).v(dp(&moe.w1_su)).v(dp(&moe.w3_su)).v(dp(&sc.moe_sorted_pairs)).v(dp(&sc.moe_tile_loc)).v(dp(&sc.moe_tile_start)).v(dp(&sc.moe_tile_len)).v(dp(&sc.moe_ntiles)).v(dp(&sc.moe_a1)).v(dp(&sc.moe_a3)).v(dp(&sc.moe_in_sc1)).v(dp(&sc.moe_in_sc3)).v(topk as i32).v(hm as i32))?;

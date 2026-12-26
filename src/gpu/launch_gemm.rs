@@ -1276,7 +1276,7 @@ impl GpuModel {
         if use_tc_bf16 {
             blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256, 1, 1), 0,
                 (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
-        } else if is_high_sm_gpu()
+        } else if is_discrete_blackwell_gpu()
             && outn >= 32 && outn <= 512 && inn >= 1024 && inn % 8 == 0
         {
             blaunch!(self, "gemm_bf16_vec_hi_b", (outn as u32, batch.div_ceil(8) as u32, 1), (256, 1, 1), 0,

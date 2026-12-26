@@ -81,16 +81,23 @@ impl GpuModel {
         if self.cfg.gdn_gate_sigmoid { "rmsnorm_gated_sig_b" } else { "rmsnorm_gated_b" }
     }
 
-    /// CUDA-graph decode is impossible when the PLE table requires a host round-trip inside the
-    /// forward (SSD or unpinned pageable Host RAM). Device-resident AND pinned `DEVICEMAP` Host-RAM
-    /// PLE tables execute 100% on GPU and capture CUDA graphs natively!
+    /// CUDA-graph decode & speculative verify are supported whenever every PLE layer executes on
+    /// GPU (Device, pinned `DEVICEMAP` Host-RAM, or SSD/pageable backed by `PleDoorbellWorker`).
     pub fn decode_graphs_supported(&self) -> bool {
-        !self.layers.iter().any(|l| match l.ple.as_ref().map(|p| &p.table) {
-            Some(PleTable::Ssd(_)) | Some(PleTable::Bf16Ssd(_)) | Some(PleTable::Fp8Ssd { .. }) => true,
-            Some(PleTable::HostRam(b)) | Some(PleTable::Bf16HostRam(b)) | Some(PleTable::Fp8HostRam { buf: b, .. }) => {
-                !b.is_pinned_devicemap()
+        !self.layers.iter().any(|l| {
+            let Some(p) = l.ple.as_ref() else {
+                return false;
+            };
+            if p.ssd_doorbell.is_some() {
+                return false;
             }
-            _ => false,
+            match &p.table {
+                PleTable::Ssd(_) | PleTable::Bf16Ssd(_) | PleTable::Fp8Ssd { .. } => true,
+                PleTable::HostRam(b)
+                | PleTable::Bf16HostRam(b)
+                | PleTable::Fp8HostRam { buf: b, .. } => !b.is_pinned_devicemap(),
+                _ => false,
+            }
         })
     }
 
@@ -280,10 +287,41 @@ impl GpuModel {
         offload: PleOffloadMode,
         use_bf12: bool,
         pre: Option<PlePreload>,
+        est_moe_host_spill_bytes: u64,
     ) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let heads = ple.hash.ngram_heads();
         let try_pin = !crate::memwatch::is_integrated_uma();
+        let resolve_gpu_cache_rows = |rec_bytes: usize, total_rows: usize| -> usize {
+            if !try_pin || rec_bytes < 4 || rec_bytes % 4 != 0 {
+                return 0;
+            }
+            if let Ok(v) = crate::opts::var(crate::opt!("ple-gpu-cache-rows")) {
+                if let Ok(n) = v.parse::<usize>() {
+                    return n;
+                }
+            }
+            let entry_u32 = (2 + (rec_bytes / 4) + 1) & !1;
+            let entry_bytes = (entry_u32 * 4) as u64;
+            let host_avail = crate::memwatch::mem_available_bytes().unwrap_or(0);
+            let host_reserve = crate::moe_tier::default_host_ram_reserve_bytes().max(3u64 << 30);
+            let spare = host_avail
+                .saturating_sub(est_moe_host_spill_bytes)
+                .saturating_sub(host_reserve);
+            let max_cap_rows: u64 = if est_moe_host_spill_bytes >= (4u64 << 30) {
+                1u64 << 22 // 4M rows (~320 MiB for 72B NVFP4) — preserves Host RAM for SplitColdLayers!
+            } else if spare >= (12u64 << 30) {
+                1u64 << 25 // 32M rows (~2.50 GiB)
+            } else {
+                1u64 << 24 // 16M rows (~1.25 GiB)
+            };
+            let budget_rows = (spare / 2) / entry_bytes.max(1);
+            let target = budget_rows.min(max_cap_rows).min(total_rows as u64);
+            if target < 65_536 {
+                return 0;
+            }
+            1usize << (63 - target.leading_zeros())
+        };
         if model_dir.join("ple_ngram_nvfp4.json").is_file() {
             // A boot with sufficient UMA headroom starts this read on a background thread while
             // the trunk loads (`preload_ple_table`); otherwise it runs here in parallel.
@@ -301,16 +339,42 @@ impl GpuModel {
             let total = meta.total_rows * meta.record_bytes;
             match offload {
                 PleOffloadMode::Ssd => {
-                    let ssd = crate::ple::PleSsd::open(meta)?;
-                    crate::reprintln!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk) — rows are read per forward",
+                    let ssd = std::sync::Arc::new(crate::ple::PleSsd::open(meta)?);
+                    let gpu_cache_rows = resolve_gpu_cache_rows(ple.rec_bytes, ssd.meta.total_rows);
+                    ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn_with_gpu_cache(
+                        dev,
+                        ple.rec_bytes,
+                        crate::ple::PleDoorbellSource::Nvfp4Ssd(std::sync::Arc::clone(&ssd)),
+                        gpu_cache_rows,
+                    )
+                    .ok();
+                    let gr_desc = match ple.ssd_doorbell.as_ref().and_then(|d| d.gpu_cache_info()) {
+                        Some((rows, bytes)) => format!(
+                            ", mapped doorbell + {rows}-row ({:.2} GiB) GPU-direct DEVICEMAP cache -> full CUDA graphs",
+                            bytes as f64 / (1u64 << 30) as f64
+                        ),
+                        None if ple.ssd_doorbell.is_some() => ", mapped doorbell -> full CUDA graphs".to_string(),
+                        None => String::new(),
+                    };
+                    crate::reprintln!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk{gr_desc}) — rows are read per forward",
                              ssd.backing_path.display(), ssd.meta.total_rows, ssd.meta.dim, ssd.meta.record_bytes,
                              (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                     ple.table = PleTable::Ssd(ssd);
                 }
                 PleOffloadMode::Ram => {
-                    let ram = crate::ple::PleHostBuf::load_nvfp4(Some(dev.as_ref()), &meta, try_pin)?;
+                    let ram = std::sync::Arc::new(crate::ple::PleHostBuf::load_nvfp4(Some(dev.as_ref()), &meta, try_pin)?);
+                    if !ram.is_pinned_devicemap() {
+                        ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn(
+                            dev,
+                            ple.rec_bytes,
+                            crate::ple::PleDoorbellSource::Nvfp4Host(std::sync::Arc::clone(&ram)),
+                        )
+                        .ok();
+                    }
                     let mode_s = if ram.is_pinned_devicemap() {
                         "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+                    } else if ple.ssd_doorbell.is_some() {
+                        "pageable Host RAM + mapped doorbell, full CUDA graphs, 0 B VRAM"
                     } else {
                         "pageable Host RAM, zero disk I/O, 0 B VRAM"
                     };
@@ -356,9 +420,19 @@ impl GpuModel {
                 }
                 PleOffloadMode::Ram | PleOffloadMode::Ssd => {
                     let pin = offload == PleOffloadMode::Ram && try_pin;
-                    let ram = crate::ple::PleHostBuf::load_nvfp4_sharded(Some(dev.as_ref()), &meta, pin)?;
+                    let ram = std::sync::Arc::new(crate::ple::PleHostBuf::load_nvfp4_sharded(Some(dev.as_ref()), &meta, pin)?);
+                    if !ram.is_pinned_devicemap() {
+                        ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn(
+                            dev,
+                            ple.rec_bytes,
+                            crate::ple::PleDoorbellSource::Nvfp4Host(std::sync::Arc::clone(&ram)),
+                        )
+                        .ok();
+                    }
                     let mode_s = if ram.is_pinned_devicemap() {
                         "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+                    } else if ple.ssd_doorbell.is_some() {
+                        "pageable Host RAM + mapped doorbell, full CUDA graphs, 0 B VRAM"
                     } else {
                         "pageable Host RAM, zero disk I/O, 0 B VRAM"
                     };
@@ -387,17 +461,37 @@ impl GpuModel {
         ple.rec_bytes = meta.record_bytes;
         ple.stage = dev.alloc_zeros::<u8>(4)?; // unused on BF16/FP8 direct-to-emb path
         if offload == PleOffloadMode::Ssd {
-            let ssd = crate::ple::PleBf16Ssd::open(meta)?;
+            let ssd = std::sync::Arc::new(crate::ple::PleBf16Ssd::open(meta)?);
             let loc = match ssd.staged_path() {
                 Some(p) => format!("local NVMe cache {}", p.display()),
                 None => format!("{} shards", ssd.meta.shards.len()),
             };
             if is_fp8 {
+                let out_rb = ple.dim * 2;
+                let gpu_cache_rows = resolve_gpu_cache_rows(out_rb, ssd.meta.total_rows);
+                ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn_with_gpu_cache(
+                    dev,
+                    out_rb,
+                    crate::ple::PleDoorbellSource::Fp8Ssd {
+                        ssd: std::sync::Arc::clone(&ssd),
+                        scale: fp8_scale,
+                    },
+                    gpu_cache_rows,
+                )
+                .ok();
                 crate::reprintln!("PLE n-gram table: SSD-resident FP8 ({loc}, {} rows, dim={}, scale={:.6}, {:.2} GB on disk) — rows are read per forward",
                          ssd.meta.total_rows, ssd.meta.dim, fp8_scale,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Fp8Ssd { ssd, scale: fp8_scale };
             } else {
+                let gpu_cache_rows = resolve_gpu_cache_rows(ple.rec_bytes, ssd.meta.total_rows);
+                ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn_with_gpu_cache(
+                    dev,
+                    ple.rec_bytes,
+                    crate::ple::PleDoorbellSource::Bf16Ssd(std::sync::Arc::clone(&ssd)),
+                    gpu_cache_rows,
+                )
+                .ok();
                 crate::reprintln!("PLE n-gram table: SSD-resident raw BF16 ({loc}, {} rows, dim={}, {:.2} GB on disk) — rows are read per forward",
                          ssd.meta.total_rows, ssd.meta.dim,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
@@ -405,9 +499,26 @@ impl GpuModel {
             }
         } else if offload == PleOffloadMode::Ram {
             let total = meta.total_rows * meta.record_bytes;
-            let ram = crate::ple::PleHostBuf::load_bf16_or_fp8(Some(dev.as_ref()), &meta, try_pin)?;
+            let ram = std::sync::Arc::new(crate::ple::PleHostBuf::load_bf16_or_fp8(Some(dev.as_ref()), &meta, try_pin)?);
+            if !ram.is_pinned_devicemap() {
+                ple.ssd_doorbell = crate::ple::PleDoorbellWorker::spawn(
+                    dev,
+                    ple.dim * 2,
+                    if is_fp8 {
+                        crate::ple::PleDoorbellSource::Fp8Host {
+                            buf: std::sync::Arc::clone(&ram),
+                            scale: fp8_scale,
+                        }
+                    } else {
+                        crate::ple::PleDoorbellSource::Bf16Host(std::sync::Arc::clone(&ram))
+                    },
+                )
+                .ok();
+            }
             let mode_s = if ram.is_pinned_devicemap() {
                 "zero-copy DEVICEMAP, full CUDA graphs, 0 B VRAM"
+            } else if ple.ssd_doorbell.is_some() {
+                "pageable Host RAM + mapped doorbell, full CUDA graphs, 0 B VRAM"
             } else {
                 "pageable Host RAM, zero disk I/O, 0 B VRAM"
             };
@@ -1112,6 +1223,11 @@ impl GpuModel {
                 if let Some(dptr) = ram.dev_ptr() {
                     blaunch!(self, "ple_gather_rows_b", grid(nrec * rec_u32), (256,1,1), 0,
                         (d(&ple.stage), dptr, d(&ple.ids), nrec as i32, rec_u32 as i32));
+                } else if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&ple.stage), d(&ple.ids), nrec as i32, ple.rec_bytes as i32));
+                    db.drain_if_eager(self.stream.stream);
                 } else {
                     self.sync_stream();
                     let mut ids = vec![0i64; nrec];
@@ -1125,12 +1241,19 @@ impl GpuModel {
                      ple.rows_per_shard as i32, heads as i32, n as i32, ple.dim as i32, ple.rec_bytes as i32));
             }
             PleTable::Ssd(ssd) => {
-                self.sync_stream();
-                let mut ids = vec![0i64; nrec];
-                unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple ids dtoh"); }
-                let mut host = vec![0u8; nrec * ple.rec_bytes];
-                ssd.gather(&ids, &mut host).expect("PLE SSD gather");
-                unsafe { cudarc::driver::result::memcpy_htod_sync(*ple.stage.device_ptr(), &host).expect("ple stage htod"); }
+                if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&ple.stage), d(&ple.ids), nrec as i32, ple.rec_bytes as i32));
+                    db.drain_if_eager(self.stream.stream);
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    ssd.gather(&ids, &mut host).expect("PLE SSD gather");
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*ple.stage.device_ptr(), &host).expect("ple stage htod"); }
+                }
                 blaunch!(self, "ple_dequant_rows_b", grid(nrec * nblk), (256,1,1), 0,
                     (d(&emb), d(&ple.stage), d(&ple.ids), d(&ple.gs),
                      ple.rows_per_shard as i32, heads as i32, n as i32, ple.dim as i32, ple.rec_bytes as i32));
@@ -1153,6 +1276,11 @@ impl GpuModel {
                     let bf16_u32 = ple.dim / 2;
                     blaunch!(self, "ple_gather_rows_b", grid(nrec * bf16_u32), (256,1,1), 0,
                         (d(&emb), dptr, d(&ple.ids), nrec as i32, bf16_u32 as i32));
+                } else if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&emb), d(&ple.ids), nrec as i32, (ple.dim * 2) as i32));
+                    db.drain_if_eager(self.stream.stream);
                 } else {
                     self.sync_stream();
                     let mut ids = vec![0i64; nrec];
@@ -1163,12 +1291,19 @@ impl GpuModel {
                 }
             }
             PleTable::Bf16Ssd(ssd) => {
-                self.sync_stream();
-                let mut ids = vec![0i64; nrec];
-                unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple bf16 ids dtoh"); }
-                let mut host = vec![0u8; nrec * ple.rec_bytes];
-                ssd.gather(&ids, &mut host).expect("PLE BF16 SSD gather");
-                unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &host).expect("ple bf16 emb htod"); }
+                if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&emb), d(&ple.ids), nrec as i32, (ple.dim * 2) as i32));
+                    db.drain_if_eager(self.stream.stream);
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple bf16 ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    ssd.gather(&ids, &mut host).expect("PLE BF16 SSD gather");
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &host).expect("ple bf16 emb htod"); }
+                }
             }
             PleTable::Fp8Device { data, scale } => {
                 blaunch!(self, "ple_gather_fp8_b", grid(nrec * ple.dim), (256,1,1), 0,
@@ -1178,6 +1313,11 @@ impl GpuModel {
                 if let Some(dptr) = buf.dev_ptr() {
                     blaunch!(self, "ple_gather_fp8_b", grid(nrec * ple.dim), (256,1,1), 0,
                         (d(&emb), dptr, d(&ple.ids), fbits(*scale), nrec as i32, ple.dim as i32));
+                } else if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&emb), d(&ple.ids), nrec as i32, (ple.dim * 2) as i32));
+                    db.drain_if_eager(self.stream.stream);
                 } else {
                     self.sync_stream();
                     let mut ids = vec![0i64; nrec];
@@ -1190,14 +1330,21 @@ impl GpuModel {
                 }
             }
             PleTable::Fp8Ssd { ssd, scale } => {
-                self.sync_stream();
-                let mut ids = vec![0i64; nrec];
-                unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple fp8 ids dtoh"); }
-                let mut host = vec![0u8; nrec * ple.rec_bytes];
-                ssd.gather(&ids, &mut host).expect("PLE FP8 SSD gather");
-                let s = *scale;
-                let bf: Vec<half::bf16> = host.iter().map(|&b| half::bf16::from_f32(crate::quant::e4m3_to_f32(b) * s)).collect();
-                unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &bf).expect("ple fp8 emb htod"); }
+                if nrec <= crate::ple::PLE_DOORBELL_MAX_RECS && ple.ssd_doorbell.is_some() {
+                    let db = ple.ssd_doorbell.as_ref().unwrap();
+                    blaunch!(self, "ple_ssd_doorbell_b", (1, 1, 1), (256, 1, 1), 0,
+                        (db.dev_ptr(), d(&emb), d(&ple.ids), nrec as i32, (ple.dim * 2) as i32));
+                    db.drain_if_eager(self.stream.stream);
+                } else {
+                    self.sync_stream();
+                    let mut ids = vec![0i64; nrec];
+                    unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut ids, *ple.ids.device_ptr()).expect("ple fp8 ids dtoh"); }
+                    let mut host = vec![0u8; nrec * ple.rec_bytes];
+                    ssd.gather(&ids, &mut host).expect("PLE FP8 SSD gather");
+                    let s = *scale;
+                    let bf: Vec<half::bf16> = host.iter().map(|&b| half::bf16::from_f32(crate::quant::e4m3_to_f32(b) * s)).collect();
+                    unsafe { cudarc::driver::result::memcpy_htod_sync(*emb.device_ptr(), &bf).expect("ple fp8 emb htod"); }
+                }
             }
         }
         if let Some(dir) = &ple_trace {

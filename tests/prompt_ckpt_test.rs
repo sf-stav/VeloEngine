@@ -41,7 +41,7 @@ fn prompt_checkpoint_round_trip_is_bit_exact() {
 
     let kv_stride = 2048usize;
     // slot 0 = the lane; slot 1 = the checkpoint. (No KV for slot 1 — the snapshot never needs it.)
-    let mut state = gpu.new_batch_state(1, 2, kv_stride);
+    let mut state = gpu.new_batch_state(1, 2, kv_stride).expect("alloc batch state");
     gpu.dev().synchronize().unwrap();
 
     // An arbitrary but deterministic token sequence, split at C exactly as admit() splits at the

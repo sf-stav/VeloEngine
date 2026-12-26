@@ -31,6 +31,7 @@ pub mod doorbell;
 pub mod lookahead;
 pub mod manager;
 pub mod opts;
+pub mod pager;
 pub mod prefill_pipe;
 pub mod s3fifo;
 pub mod slab;
@@ -48,7 +49,9 @@ pub use doorbell::{DoorbellStats, TierDoorbell, MAX_DOORBELL_EXPERTS};
 pub use lookahead::{ExpertLookaheadMode, RoutingProfile};
 pub use manager::{MoeTierLayerMeta, MoeTierManager, MoeTierStatsSnapshot};
 pub use opts::{
-    check_tier_fit, ExpertTierMode, MoeTierOpts, TierBudgetInputs, TierPlan, TierTopology,
+    check_tier_fit, default_host_ram_reserve_bytes, default_host_ram_reserve_bytes_for,
+    default_vram_reserve_bytes, ExpertTierMode, MoeTierOpts, TierBudgetInputs, TierPlan,
+    TierTopology,
 };
 pub use prefill_pipe::{PrefillLayerGrant, TidewayPrefillPipe};
 pub use s3fifo::{CacheLookup, EvictResult, S3FifoCache, S3FifoStats};

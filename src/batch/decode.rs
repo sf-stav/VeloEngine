@@ -1026,7 +1026,8 @@ impl BatchScheduler {
                 let mut pos = vec![0i32; mb];
                 let mut slot_ids: Vec<i32> = (0..s)
                     .map(|k| self.lanes[batch_idx[k]].as_ref().unwrap().phys as i32).collect();
-                slot_ids.resize(mb, 0);
+                let pad_slot = slot_ids.first().copied().unwrap_or(0);
+                slot_ids.resize(mb, pad_slot);
                 let mut keys = vec![0u64; mb];
                 let mut rep_pen = vec![1.0f32; mb];
                 let mut presence_pen = vec![0.0f32; mb];
@@ -1164,9 +1165,13 @@ impl BatchScheduler {
                 self.resident_dirty = true;
             }
             // ---- non-resident path (stream-ordered async H2D, zero NULL-stream spin) ----
+            let pad_slot = batch_idx
+                .first()
+                .and_then(|&i| self.lanes[i].as_ref())
+                .map_or(0, |l| l.phys as i32);
             self.bufs.tokens_host[..mb].fill(0);
             self.bufs.pos_host[..mb].fill(0);
-            self.bufs.slot_ids_host[..mb].fill(0);
+            self.bufs.slot_ids_host[..mb].fill(pad_slot);
             self.bufs.rep_pen_host[..mb].fill(1.0);
             self.bufs.presence_host[..mb].fill(0.0);
             self.bufs.frequency_host[..mb].fill(0.0);

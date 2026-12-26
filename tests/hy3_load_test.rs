@@ -39,8 +39,8 @@ fn hy3_loads_and_forwards() {
 
     let kv_stride = 64;
     let mut pool = Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, kv_stride);
-    let mut bufs = gpu.new_decode_buffers(1);
+    let mut state = gpu.new_batch_state(1, 1, kv_stride).expect("alloc batch state");
+    let mut bufs = gpu.new_decode_buffers(1).expect("alloc decode bufs");
     let h = cfg.hidden_size;
     let prompt: Vec<u32> = vec![1, 7, 42, 100, 200, 255];
 
@@ -83,7 +83,7 @@ fn hy3_tiled_prefill_forward() {
     let (gpu, cfg) = GpuModel::load_from_dir(&dir).expect("gpu load");
     let kv_stride = 512;
     let mut pool = Pool::new(gpu.dev().clone());
-    let mut state = gpu.new_batch_state(1, 1, kv_stride);
+    let mut state = gpu.new_batch_state(1, 1, kv_stride).expect("alloc batch state");
     // 160 deterministic tokens in-vocab (vocab 256).
     let toks: Vec<u32> = (0..160u32).map(|i| (i * 37 + 11) % 256).collect();
     let a = gpu.window_argmax(&mut pool, &mut state, &toks, kv_stride);

@@ -637,6 +637,9 @@ pub struct SavedSlotRing {
     /// Host-RAM Tier-2 backing (`0 B` GPU VRAM): flat pinned Host-RAM slab holding
     /// `[k_ring[0..nl], v_ring[0..nl], optional delta_ring]` contiguously.
     pub(super) host_slab: Option<crate::moe_tier::slab::PinnedHostBuf>,
+    /// Zero-copy `DEVICEMAP` Host-RAM backing (`0 B` GPU VRAM + direct GPU UVA `dev_ptr` for
+    /// multi-lane `draft_round_packed_batch` + `write_kv_packed_b` on `<= 20 GiB` discrete GPUs!).
+    pub(super) mapped_slab: Option<crate::moe_tier::slab::MappedHostBuf>,
     pub(super) host_kv_bytes: usize,
     pub(super) host_dr_bytes: usize,
     pub(super) ring_len: usize,
@@ -646,9 +649,12 @@ impl SavedSlotRing {
     /// Committed prefix frontier (`nprev`) stored in this snapshot.
     pub fn ring_len(&self) -> usize { self.ring_len }
     /// True iff this DWarp ring snapshot is stored in Host-RAM Tier-2 (`0 B` GPU VRAM).
-    pub fn is_host(&self) -> bool { self.host_slab.is_some() }
+    pub fn is_host(&self) -> bool { self.host_slab.is_some() || self.mapped_slab.is_some() }
     /// Total bytes owned by this DWarp ring snapshot (GPU VRAM or Host-RAM Tier-2).
     pub fn bytes(&self) -> u64 {
+        if let Some(m) = &self.mapped_slab {
+            return m.len() as u64;
+        }
         if let Some(slab) = &self.host_slab {
             return slab.len() as u64;
         }
@@ -656,6 +662,33 @@ impl SavedSlotRing {
         let kv: u64 = self.k_ring.iter().chain(self.v_ring.iter()).map(|s| (s.len() * 2) as u64).sum();
         let dr: u64 = self.delta_ring.as_ref().map_or(0, |s| (s.len() * 2) as u64);
         kv + dr
+    }
+    #[inline]
+    pub(super) fn k_dev_ptr(&self, li: usize, _nl: usize) -> u64 {
+        if let Some(m) = &self.mapped_slab {
+            m.dev_ptr() + (li * self.host_kv_bytes) as u64
+        } else {
+            use cudarc::driver::DevicePtr;
+            *self.k_ring[li].device_ptr() as u64
+        }
+    }
+    #[inline]
+    pub(super) fn v_dev_ptr(&self, li: usize, nl: usize) -> u64 {
+        if let Some(m) = &self.mapped_slab {
+            m.dev_ptr() + ((nl + li) * self.host_kv_bytes) as u64
+        } else {
+            use cudarc::driver::DevicePtr;
+            *self.v_ring[li].device_ptr() as u64
+        }
+    }
+    #[inline]
+    pub(super) fn delta_dev_ptr(&self, nl: usize) -> Option<u64> {
+        if let Some(m) = &self.mapped_slab {
+            (self.host_dr_bytes > 0).then(|| m.dev_ptr() + (2 * nl * self.host_kv_bytes) as u64)
+        } else {
+            use cudarc::driver::DevicePtr;
+            self.delta_ring.as_ref().map(|s| *s.device_ptr() as u64)
+        }
     }
 }
 

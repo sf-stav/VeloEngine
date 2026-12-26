@@ -36,8 +36,13 @@ mod tests {
         (cos, mx)
     }
 
+    // `Hy4Kernels::global` owns one process-wide `CUstream`, `aux_stream`, event pair, cuBLAS pair,
+    // and strip scratch; serialize the `hy4` GPU tests under multi-threaded `cargo test`.
+    static HY4_TEST_GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn gpu_vs_cpu_oracle_parity_synth() {
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = CudaDevice::new(0) else { return };
         let tmp = std::env::temp_dir().join(format!("hy4_gpu_cpu_parity_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -224,6 +229,7 @@ mod tests {
         engine.forward_tokens(&mut vst0, &mut sc, Some(&vmm_pool), &prompt, None, None, None, &ervm, &epvm, true, true, false).expect("vmm fwd");
         vst1.alias_fork_from(&vst0, Some(&vmm_pool), vst0.seq_len, engine.stream()).expect("vmm fork");
         vst1.rollback(Some(&vmm_pool), 4, engine.stream()).expect("vmm rollback");
+        engine.kernels.sync().expect("vmm sync");
         assert_eq!(vst1.seq_len, 4);
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -233,6 +239,7 @@ mod tests {
     #[test]
     fn topk64_sample_and_dfly_graph_parity_synth() {
         use super::spec::{verify_and_sample_rows, DflySpeculator, RowSampleCfg};
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hy4_topk64_graph_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let Ok(cfg) = write_synthetic_hy4_pack(&dir, true, false) else {
@@ -289,6 +296,7 @@ mod tests {
     fn mla_absorb_and_project_o_gate_parity() {
         use crate::hy4::gpu::{dp, dtoh_subslice, Hy4Kernels, KArgs};
         use half::bf16;
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = CudaDevice::new(0) else {
             return;
         };
@@ -374,6 +382,7 @@ mod tests {
     fn mla_prefill_tc_parity() {
         use crate::hy4::gpu::{dp, dtoh_subslice, Hy4Kernels, KArgs};
         use half::bf16;
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = CudaDevice::new(0) else {
             return;
         };
@@ -667,6 +676,7 @@ mod tests {
     fn vit_tc_attn_and_dfly_splitk_and_tp_sample_parity() {
         use crate::hy4::gpu::{dp, dtoh_subslice, Hy4Kernels, KArgs, MappedBuf};
         use half::bf16;
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = CudaDevice::new(0) else {
             return;
         };
@@ -848,6 +858,7 @@ mod tests {
 
     #[test]
     fn batched_decode_multi_slot_graph_parity_synth() {
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hy4_batch_dec_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let Ok(cfg) = write_synthetic_hy4_pack(&dir, true, false) else {
@@ -1088,6 +1099,7 @@ mod tests {
 
     #[test]
     fn hy4_tree_verify_and_packed_multilane_exact_parity_synth() {
+        let _hy4_gpu_guard = HY4_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hy4_dwarp_tree_pack_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let Ok(cfg) = write_synthetic_hy4_pack(&dir, true, false) else {

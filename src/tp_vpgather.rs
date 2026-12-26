@@ -262,7 +262,8 @@ mod tests {
         let cases: [(&str, &str, &str, &str, usize, u64); 5] = [
             // vp_gather_rows: len/hash re-pinned for d6ac6c4, which changed ONLY the world-2 `ensure!` message text (no logic).
             ("vp_gather_rows", xtp, "    pub(super) fn vp_gather_rows(", "\n    }\n", 2401, 0x43f198b746bfb54e),
-            ("xq_vp_gather_k1", cu, "extern \"C\" __global__ void __launch_bounds__(256) xq_vp_gather_k1(", "\n}\n", 2290, 0x0dc64682830e60da),
+            // xq_vp_gather_k1: hash re-pinned for 4a50a9b6e (`c->epoch = e` -> `tp_ctx_set_epoch(c, e)` host-shadow mirror for VRAM tp_dev_ctx; W=2 wire & schedule logic unchanged).
+            ("xq_vp_gather_k1", cu, "extern \"C\" __global__ void __launch_bounds__(256) xq_vp_gather_k1(", "\n}\n", 2290, 0x62c38f9ceac353b3),
             ("xq_vp_gather_k2", cu, "extern \"C\" __global__ void __launch_bounds__(256) xq_vp_gather_k2(", "\n}\n", 1091, 0xc9bc24fe24c374c0),
             ("xtp_k1_gate_mb", cu, "__device__ __forceinline__ int xtp_k1_gate_mb(", "\n}\n", 968, 0xd2be2b4fdff7280c),
             ("xtp_k2_gate_mb", cu, "__device__ __forceinline__ int xtp_k2_gate_mb(", "\n}\n", 1015, 0x58a7d4a384957301),

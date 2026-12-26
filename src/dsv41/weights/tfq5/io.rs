@@ -872,6 +872,7 @@ pub fn from_tfq5_tier(
     let w1_offs = up_bytes(bytemuck::cast_slice(&meta.gt_word_offs), &mut bufs)?;
     let w3_offs = up_bytes(bytemuck::cast_slice(&meta.up_word_offs), &mut bufs)?;
     let w2_offs = up_bytes(bytemuck::cast_slice(&meta.dn_word_offs), &mut bufs)?;
+    mgr.bind_layer_word_offs(meta.tier_pos, w1_offs, w3_offs, w2_offs);
     let w1_rx2 = up_bytes(&meta.gt_rx2, &mut bufs)?;
     let w3_rx2 = up_bytes(&meta.up_rx2, &mut bufs)?;
     let w2_rx2 = up_bytes(&meta.dn_rx2, &mut bufs)?;

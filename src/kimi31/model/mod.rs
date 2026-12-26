@@ -7485,22 +7485,32 @@ impl GpuModel {
                             .v(max_tiles as i32),
                     )?;
                     if let Some((tier_pos, mgr)) = tier_ctx {
-                        self.k.launch(
-                            "k31_tfq5_tier_doorbell",
-                            (1, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            KArgs::new()
-                                .v(mgr.doorbell_dev_ptr())
-                                .v(dp(&self.scratch.moe_tile_loc))
-                                .v(dp(&self.scratch.moe_ntiles))
-                                .v(dp(w1_word_offs))
-                                .v(dp(w3_word_offs))
-                                .v(dp(w2_word_offs))
-                                .v(tier_pos as u32)
-                                .v(n_loc as u32),
+                        if mgr.uses_doorbell() {
+                            self.k.launch(
+                                "k31_tfq5_tier_doorbell",
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(mgr.doorbell_dev_ptr())
+                                    .v(dp(&self.scratch.moe_tile_loc))
+                                    .v(dp(&self.scratch.moe_ntiles))
+                                    .v(dp(w1_word_offs))
+                                    .v(dp(w3_word_offs))
+                                    .v(dp(w2_word_offs))
+                                    .v(tier_pos as u32)
+                                    .v(n_loc as u32),
+                            )?;
+                            mgr.drain_if_eager(self.k.stream)?;
+                        }
+                        mgr.launch_paged_observe_on_stream(
+                            self.k.stream,
+                            tier_pos,
+                            n_loc,
+                            dp(&self.scratch.moe_tile_loc),
+                            dp(&self.scratch.moe_ntiles),
+                            dp(w3_word_offs),
                         )?;
-                        mgr.drain_if_eager(self.k.stream)?;
                     }
                     self.k.launch(
                         "k31_tfq5_moe_prep_w13",

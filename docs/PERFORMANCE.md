@@ -1,10 +1,11 @@
 <!-- Public copy of the measured performance ledger (snapshot 2026-12-01, v0.9.0 family
-     coverage added 2026-12-25). Full per-topology tables for every supported model family. -->
+     coverage added 2026-12-25, NemoChonk v0.9.1 updates added 2026-12-26). Full
+     per-topology tables for every supported model family. -->
 
 # VeloEngine — Latest Verified Performance Numbers by Model & Topology
 
-**Snapshot Date:** 2026-12-01 *(families added 2026-12-25)*  
-**Target Codebase Baseline:** `master` @ `caa439ef` (`gb10_inference v0.8.1`, self-contained static binary with embedded `sm_121a` PTX)  
+**Snapshot Date:** 2026-12-01 *(families added 2026-12-25; NemoChonk `v0.9.1` updates added 2026-12-26)*  
+**Target Codebase Baseline:** `master` @ `caa439ef` (`gb10_inference v0.8.1`), plus `v0.9.0` family additions and `v0.9.1` (`1a7f172b6`) NemoChonk updates  
 **Purpose:** Single source of truth for updating the public `README.md` performance tables across all supported model families (`v0.9.0`, 22 model rows in `README.md`, including `GLM-5.3`, `Tencent Hy4-flash`, `Mistral NemoChonk`, `Meta Muse-Glimmer`, `Qwen4-35B-A3B`, `MiniCPM5`, `RecursiveSI Flint-v1.1`, `Amazon Ergo`, `Kimi-K3.1-Pro`) and all tensor-parallel (`TP=1, 2, 3, 4, 6, 8`) and Elastic Pool (`DP × TP`) topologies.
 
 > [!NOTE]
@@ -45,7 +46,7 @@ Best measured **default / lossless** performance per supported model family on N
 | **GLM-5.3-Flash** | `VeloQ1-2.25bpw` (`97.6 GiB`) / `EXL3` / `BF16` + `DFlash2-LiteTree` | **TP=8** | `41.8` (`TP=1` `T=0.6`) · `107.2` (`TP=4` `T=0.6`) / **`150.7`** (`T=0.6`) · **`117.5`** (`T=1.0`) · **`155.0`** (`T=0.0`) | — | `256K` Sieve FP8 FlashMLA · `8.4 s` warm boot | — | TP=1, 2, 3, 4, 6, 8 |
 | **GLM-5.3** *(744B-A40B non-Flash)* | `EXL3-K4-MC` (`~367 GiB`) / Stock `BF16` + `DFlash2` | — | — | — | — | — | TP=4, 6, 8 |
 | **Tencent Hy4-flash** | `VeloQ1-3.35bpw-Quality` (`70.6 GiB`) / `2.00bpw-Speed` (`47.0 GiB`) + bundled 5L `DFly2` `DWarp` | **TP=2** | `39.1` (`TP=1` `T=0.7`) / **`63.5`** (`TP=2` `T=0.7`) | — | `320K` ctx + 4L External Engram (`1.77 s` 1024p ViT) | `c=4`: `70.5` · `c=8`: **`76.0`** (`TP=2`) | TP=1, 2, 3, 4, 6, 8 |
-| **Mistral NemoChonk-Nano-95B** | `MXFP4` (`59.0 GiB`) + `DWarp-v25` | **TP=1 / TP=4** | `59.9` C / `51.3` long-DSA (`TP=1` `T=1.0`) · **`136.9`** (`TP=4` `T=1.0`, `16K`) | — | hybrid GDP-J3 + DSA + Latent-MoE + 30L Pixtral ViT | `c=32`: **`640.9`** (`TP=4`) · `576.7` (`TP=2`) · `331.2` (`TP=1`) | TP=1, 2, 4, 8 |
+| **Mistral NemoChonk-Nano-95B** | `MXFP4` (`59.0 GiB`) + `DWarp-v25` | **TP=1 / TP=4** | `59.9` C / `51.3` long-DSA (`TP=1` `T=1.0`) · **`136.9`** (`TP=4` `T=1.0`, `16K`) | `37.5` / `33.5` (`TP=1`) · **`84.3` / `73.8`** (`TP=4`, `T=0/1.0`) | hybrid GDP-J3 + DSA + Latent-MoE + 30L Pixtral ViT (`2,470` `TP=1` TC PF) | `c=32`: **`640.9`** (`TP=4`) · `576.7` (`TP=2`) · `331.2` (`TP=1`) | TP=1, 2, 4, 8 |
 | **Mistral NemoChonk-Flash-422B** | `Flash-422B-A24B` `Pruned-MXFP4` (`206.5 GiB`) | — | — | — | — | — | TP=2..8 |
 | **Meta Muse-Glimmer-1.5-30B** | `NVFP4` (`17 GiB`) / `BF16` (`BF12`) + Official 5L `DFlash2` Assistant + 50L Image/Video ViT | **TP=2** | `103.2–110.4` Math · `60.5–74.7` C (`TP=1`) / **`180.0–184.5`** Math · **`118.1`** C (`TP=2`) | — | `256K`–`1M` ctx + image & video ViT (`12.0 s` boot) | `c=8`: **`241–250`** (`TP=2`) | TP=1, 2, 3, 4, 6, 8 + RTX |
 | **Qwen4-35B-A3B** | `VeloQ2-4.00bpw` / `VeloQ1-2.26bpw` / `Asym-TFQ5` / `FP8` / `BF16` + `DWarp-v2-VeloQ2-PQD` | **TP=4 / TP=8** | `110.4–167.0` (`TP=1`) · `232.9` (`TP=2` `c=4`) · `259.2` (`TP=4`) / **`275–299.9`** (`TP=8` `T=1.0`) · **`280.5`** (`T=0.0`) | — | `250K` PF `97.7 s` (`2,522 /s`, NIAH PASS) · `1M` SealKV | `c=8`: **`490.6`** (`589.4` peak) | TP=1, 2, 3, 4, 6, 8 + RTX |
@@ -418,14 +419,25 @@ Covers **Qwen3.6-35B-A3B**, **Qwen3.5-0.8B through 122B-A10B**, and compatible Q
 - **Drafter:** [`doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25`](https://huggingface.co/doth4580/NemoChonk-Nano-95B-A7B-DWarp-v25) (`1.30 GiB`, `OPQSpec NVFP4` `0.58 GiB` VRAM or `BF16`/`BF12`).
 - **Architecture:** hybrid `GDP-J3 + DSA + Latent-MoE` + `30`-layer Pixtral vision (`vid_pool=2x` on rank 0).
 
-| Topology | Solo Decode | `c=32` Aggregate |
-| :---: | ---: | ---: |
-| **TP=1** | `59.9` Code · `51.3` long-DSA (`T=1.0`) | **`331.2`** (`T=1.0`) / `352.3` (`T=0.0`, `BF12` drafter) · `273` (`OPQSpec NVFP4`) |
-| **TP=2** | — | **`576.7`** |
-| **TP=4** | **`136.9`** (`16K`, `T=1.0`) | **`640.9`** (`T=1.0`) |
+### 15.1 `v0.9.0` Baseline (`ed5b4c11`, `2026-12-25`)
+
+| Topology | Code / Long-DSA Decode | Prose Decode (`T=0.0 / T=1.0`) | `c=4 / 8 / 16` Code (`T=1.0`) | `c=32` Aggregate |
+| :---: | ---: | ---: | ---: | ---: |
+| **TP=1** | `59.9` Code · `51.3` long-DSA (`T=1.0`) · `53.7` `c1` (`T=0.0` `NVFP4`) | `38.3` / `33.3` (`NVFP4`) · `37.0` / `31.8` (`BF12`) | `97.4` / `136.2` / `194.5` (`BF12`) | **`331.2`** (`T=1.0`) / `352.3` (`T=0.0`, `BF12`) · `273.1` (`NVFP4`) |
+| **TP=2** | `78.8` (`T=1.0`) / `88.0` (`T=0.0`) · `128.9` (`32K` `T=1.0`) | `58.9` / `52.1` | `157.7` / `222.8` / `346.7` | **`576.7`** (`T=1.0`) / `592.6` (`T=0.0`) |
+| **TP=4** | `107.9` (`T=1.0`) / `127.2` (`T=0.0`) · **`136.9`** (`16K` `T=1.0`) | **`84.3` / `73.8`** | `228.9` / `301.7` / `442.0` | **`640.9`** (`T=1.0`) / `636.3` (`T=0.0`) |
+
+### 15.2 `v0.9.1` Single-Box Roofline, Default Memory Footprint & Stability (`feat/nemochonk-lossless-frontier` / `1a7f172b6`, `2026-12-26`)
+
+| Measurement (GB10 `TP=1`, `bf12` Default, `--dense-w2-col`/`--moe-w2-col`/`--moe-w1-bp` Opt-In Off) | Measured Result |
+|---|---|
+| **Staged Weight VRAM (`live_nano_roofline_profile`, `1× GB10`)** | **`54.04 GiB`** *(reclaims `-23.11 GiB` vs `77.15 GiB` with duplicate col-sparse buffers loaded)* |
+| **Graphed Trunk / LM-Head / MTP (`live_nano_roofline_profile`, `1× GB10`)** | Trunk `m=1`: **`34.60 ms`** (`28.91 tok/s` plain, was `51.41 ms`) · `m=4`: **`43.27 ms`** (was `94.90 ms`) · `MTP m=1`: **`1.35 ms`** (`4.06 ms` `x3`, was `2.38 ms`) · TC Prefill: `1,912` (`m=512`) / **`2,470 tok/s`** (`m=2048`) |
+| **`1024`-Token `DWarp-v25` `bf12` vs `bf16` (`1× GB10`, `2026-12-26`)** | `bf12` (`0.92 GiB`): **`59.66`** (`C T=0`) / **`57.22`** (`C T=1.0`) / **`37.50`** (`Prose T=0`) / **`33.46 tok/s`** (`Prose T=1.0`); `bf16`: `58.18` / `52.90` / `37.09` / `30.02 tok/s` |
+| **Long-Context & Multi-Lane `MTP` Stability (`1a7f172b6`, `1× GB10`)** | `8K` (`9,999`) -> `28K` (`33,785, cached=8,190`) -> `55K` (`67,445, cached=8,190`) -> `110K` (`130,751`) + `c=8` `MTP` `T=1.0` (**`144.7 tok/s`** agg, `768` tok); `0` errors under `compute-sanitizer --tool memcheck` (`13/13` GPU suites, incl. `#81`/`#82` `s_ties > 512`) |
 
 **RTX PRO 6000 (96 GB, `x86_64-sm120f`, **PREVIEW - BETA**):** `Nano-95B` + `DWarp-v25` was measured live — see `docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md` §2.4 (`1_FULL_TEST` 14 turns through `166K` prompt tokens; `c=32: 1,467 tok/s`, `c=16: 1,070`, `c=8: 985`, `c=4: 775`; `192K` prefill `13,274 ptok/s`). Topology was not recorded in that session, so it is not attributed to `TP=1` or `TP=2` here.
-- **NemoChonk-Flash-422B-A24B:** supported on `TP=2..8`; **no live E2E benchmark published yet** — cells are `—`.
+- **NemoChonk-Flash-422B-A24B:** supported on `TP=2..8`. Pre-fix `v0.9.0` (`ed5b4c11`, `2026-12-26`) `TP=8` `1_FULL_TEST` completed Turns 1–10 (`83.2`–`92.7 tok/s` wall-inclusive on initial Code turns, `62.8`–`67.3 tok/s` Philosophy/Story/Reasoning, `27.8K` Turn 10 at `cached=8192`) before hitting the `55.5K` Rank-2 bug resolved in `v0.9.1` (`1a7f172b6`). Clean full post-`1a7f172b6` cluster sweeps remain pending — headline table cells stay `—`.
 
 ---
 
@@ -595,7 +607,7 @@ Use these notes when deciding footnotes or follow-up benchmark runs before/after
    - **Qwen3.8-27B Official FP8:** `TP=1, TP=2, TP=4`
    - **GLM-5.3-Flash:** `TP=2, TP=3, TP=6` · **GLM-5.3 non-Flash (`744B-A40B`):** all topologies (`TP=4, 6, 8` supported, no live E2E benchmark published yet)
    - **Tencent Hy4-flash:** `TP=3, TP=4, TP=6, TP=8` (measured `TP=1` and `TP=2` only)
-   - **Mistral NemoChonk-Nano-95B:** `TP=8` · **NemoChonk-Flash-422B-A24B:** all (`TP=2..8` supported, no live E2E benchmark published yet)
+   - **Mistral NemoChonk-Nano-95B:** `TP=8` (plus full post-`v0.9.1` `1a7f172b6` cluster sweeps across `TP=1..8` & opt-in `--dense-w2-col`/`--moe-w2-col`/`--moe-w1-bp`) · **NemoChonk-Flash-422B-A24B:** full post-`v0.9.1` `1a7f172b6` sweeps (`TP=2..8` supported; headline cells stay `—` until a complete post-fix suite finishes)
    - **Meta Muse-Glimmer-1.5-30B:** `TP=3, TP=4, TP=6, TP=8` (measured `TP=1` and `TP=2`)
    - **Qwen4-35B-A3B:** all `TP=1..8` measured for `Asym-TFQ5`; `VeloQ2-4.00bpw` per-topology sweep outstanding
    - **MiniCPM5-15B-A2.5B:** `TP=2, TP=4, TP=6` single-lane cells (elastic-pool cells exist)
@@ -607,4 +619,7 @@ Use these notes when deciding footnotes or follow-up benchmark runs before/after
    - Sections 13–21 and their headline-matrix rows were added on 2026-12-25 from **measured results already published in the `v0.9.0` setup guides and `README.md`** (`docs/usage-guides/*_SETUP.md`), not from a new benchmark run.
    - Provenance for those cells is the guide each came from; the `v0.8.1` harness keys above do **not** apply to them, and commit/date provenance is therefore omitted rather than invented.
    - `Mistral NemoChonk-Nano-95B` on RTX PRO 6000 is documented in `docs/RTX_BLACKWELL_PERFORMANCE_PREVIEW.md` §2.4.
-   - Two supported models have **no live benchmark at all yet** and carry `—` throughout: `GLM-5.3` non-Flash (`744B-A40B`) and `Mistral NemoChonk-Flash-422B-A24B`.
+   - Two supported models still carry `—` in the headline matrix: `GLM-5.3` non-Flash (`744B-A40B`) and `Mistral NemoChonk-Flash-422B-A24B`.
+5. **`v0.9.1` NemoChonk Updates (added 2026-12-26):**
+   - Section 15.1 adds the `v0.9.0` Prose (`Story`) and `c=1..16` measurements from the `DWarp-v25` completion report (`c17e3643d`/`ed5b4c11`, `2026-12-25`).
+   - Section 15.2 records directly measured `TP=1` roofline, `54.04 GiB` default staged weight footprint, `bf12` vs `bf16` `1024`-tok prompts, and `8K → 110K` + `c=8` / `compute-sanitizer` verification on `feat/nemochonk-lossless-frontier` / `1a7f172b6` (`2026-12-26`). Full multi-node `1_FULL_TEST` + `c=32` sweeps on `1a7f172b6` remain pending.

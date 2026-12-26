@@ -526,21 +526,43 @@ impl NemoChonkXport {
         row_len: usize,
         blocks: &[(usize, usize)],
     ) -> Result<usize> {
+        let wire_b = self.sp_reduce_scatter_bf16_begin(dev, caller_stream, base, row_len, blocks)?;
+        self.sp_reduce_scatter_bf16_finish(caller_stream)?;
+        Ok(wire_b)
+    }
+
+    /// `ST-TP-007`/`ST-TP-008`: Enqueue sequence-parallel BF16 reduce-scatter on `xport`'s async RDMA
+    /// stream without blocking `caller_stream` so compute kernels can overlap until `sp_reduce_scatter_bf16_finish`.
+    pub fn sp_reduce_scatter_bf16_begin(
+        &self,
+        dev: &Arc<CudaDevice>,
+        caller_stream: sys::CUstream,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+    ) -> Result<usize> {
         if self.world <= 1 || blocks.is_empty() {
             return Ok(0);
         }
         match &self.kind {
             Kind::Solo => Ok(0),
-            Kind::Rdma { rdma, stream, ev_in, ev_out } => {
+            Kind::Rdma { rdma, stream, ev_in, .. } => {
                 unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
                     .map_err(|e| anyhow!("nemochonk ctx bind: {e}"))?;
                 stream_order(caller_stream, stream.stream, ev_in)?;
                 let wire_b = rdma.sp_reduce_scatter_bf16(stream, base, row_len, blocks)?;
-                stream_order(stream.stream, caller_stream, ev_out)?;
                 NC_REDUCES.fetch_add(1, Ordering::Relaxed);
                 NC_BYTES.fetch_add(wire_b as u64, Ordering::Relaxed);
                 Ok(wire_b)
             }
+        }
+    }
+
+    /// Synchronize `caller_stream` with the asynchronous SP reduce-scatter launched by `sp_reduce_scatter_bf16_begin`.
+    pub fn sp_reduce_scatter_bf16_finish(&self, caller_stream: sys::CUstream) -> Result<()> {
+        match &self.kind {
+            Kind::Solo => Ok(()),
+            Kind::Rdma { stream, ev_out, .. } => stream_order(stream.stream, caller_stream, ev_out),
         }
     }
 

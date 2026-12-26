@@ -111,8 +111,21 @@ impl RoutingProfile {
         experts_per_layer: usize,
         ep_e0: usize,
     ) -> Vec<(usize, usize)> {
-        let mut scored: Vec<(f64, usize, usize)> =
-            Vec::with_capacity(layer_indices.len().saturating_mul(experts_per_layer));
+        self.ranked_hot_experts_with_mass(layer_indices, experts_per_layer, ep_e0, 0).0
+    }
+
+    /// Rank all local `(tier_pos, local_expert_idx)` pairs and also return the fraction of total
+    /// routing probability mass `[0.0, 1.0]` captured by the top `hot_count` entries.
+    pub fn ranked_hot_experts_with_mass(
+        &self,
+        layer_indices: &[usize],
+        experts_per_layer: usize,
+        ep_e0: usize,
+        hot_count: usize,
+    ) -> (Vec<(usize, usize)>, f64) {
+        let total_n = layer_indices.len().saturating_mul(experts_per_layer);
+        let mut scored: Vec<(f64, usize, usize)> = Vec::with_capacity(total_n);
+        let mut total_mass = 0.0f64;
         for (tier_pos, &layer_idx) in layer_indices.iter().enumerate() {
             let freqs = self.by_layer.get(&layer_idx);
             for e in 0..experts_per_layer {
@@ -120,6 +133,7 @@ impl RoutingProfile {
                     .and_then(|v| v.get(ep_e0 + e).copied())
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(0.0);
+                total_mass += score;
                 scored.push((score, tier_pos, e));
             }
         }
@@ -129,7 +143,16 @@ impl RoutingProfile {
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        scored.into_iter().map(|(_, tp, e)| (tp, e)).collect()
+        let take_n = hot_count.min(scored.len());
+        let hot_mass: f64 = scored[..take_n].iter().map(|x| x.0).sum();
+        let frac = if total_mass > 0.0 {
+            (hot_mass / total_mass).clamp(0.0, 1.0)
+        } else if total_n > 0 {
+            (take_n as f64) / (total_n as f64)
+        } else {
+            1.0
+        };
+        (scored.into_iter().map(|(_, tp, e)| (tp, e)).collect(), frac)
     }
 }
 

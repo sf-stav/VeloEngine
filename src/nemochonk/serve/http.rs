@@ -1023,7 +1023,8 @@ async fn chat_completions(
         .flatten();
 
     if stream {
-        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(128);
+        let backlog_cap = crate::server::stream_backlog_events().max(128);
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(backlog_cap);
         tokio::spawn(async move {
             let mut parser = NemoChonkStreamParser::with_tool_policy(
                 starts_in_reasoning,
@@ -1730,7 +1731,8 @@ async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Respo
     let mut req_metrics = crate::metrics::Req::start(prompt_len);
 
     if stream {
-        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(128);
+        let backlog_cap = crate::server::stream_backlog_events().max(128);
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(backlog_cap);
         tokio::spawn(async move {
             let mut dec = TekkenStreamDecoder::new();
             let mut stop_m = StopMatcher::new(stops);

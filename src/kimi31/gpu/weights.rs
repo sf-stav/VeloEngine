@@ -439,25 +439,35 @@ impl Kimi31Weights {
             )? {
                 for meta in metas {
                     if let MlpWeights::LatentMoe(ref mut mw) = layers[meta.layer_idx].mlp {
+                        use cudarc::driver::DevicePtr;
+                        let w1_word_offs = dev.htod_sync_copy(&meta.gt_word_offs)?;
+                        let w3_word_offs = dev.htod_sync_copy(&meta.up_word_offs)?;
+                        let w2_word_offs = dev.htod_sync_copy(&meta.dn_word_offs)?;
+                        mgr.bind_layer_word_offs(
+                            meta.tier_pos,
+                            *w1_word_offs.device_ptr(),
+                            *w3_word_offs.device_ptr(),
+                            *w2_word_offs.device_ptr(),
+                        );
                         mw.experts = RoutedExpertsBank::Tfq5 {
                             i_local: cfg.moe_intermediate_size,
                             e0: meta.ep_e0,
                             e1: meta.ep_e0 + meta.e_local,
                             tier_layer: Some(meta.tier_pos),
                             w1_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
-                            w1_word_offs: dev.htod_sync_copy(&meta.gt_word_offs)?,
+                            w1_word_offs,
                             w1_rx2: dev.htod_sync_copy(&meta.gt_rx2)?,
                             w1_scales: dev.htod_sync_copy(&meta.gt_sc)?,
                             w1_su: dev.htod_sync_copy(&meta.gt_su)?,
                             w1_sv: dev.htod_sync_copy(&meta.gt_sv)?,
                             w3_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
-                            w3_word_offs: dev.htod_sync_copy(&meta.up_word_offs)?,
+                            w3_word_offs,
                             w3_rx2: dev.htod_sync_copy(&meta.up_rx2)?,
                             w3_scales: dev.htod_sync_copy(&meta.up_sc)?,
                             w3_su: dev.htod_sync_copy(&meta.up_su)?,
                             w3_sv: dev.htod_sync_copy(&meta.up_sv)?,
                             w2_w_slab: WeightBuf::upload(dev, None, &[0u32])?,
-                            w2_word_offs: dev.htod_sync_copy(&meta.dn_word_offs)?,
+                            w2_word_offs,
                             w2_rx2: dev.htod_sync_copy(&meta.dn_rx2)?,
                             w2_scales: dev.htod_sync_copy(&meta.dn_sc)?,
                             w2_su: dev.htod_sync_copy(&meta.dn_su)?,

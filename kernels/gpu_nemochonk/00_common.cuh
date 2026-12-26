@@ -10,7 +10,10 @@
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); \
 } while (0)
 
-#define NC_MAX_VERIFY 32
+#define NC_PDL_LAUNCH() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define NC_PDL_WAIT()   asm volatile("griddepcontrol.wait;" ::: "memory")
+
+#define NC_MAX_VERIFY 64
 #define NC_MAX_SPEC_LANES 32
 #define NC_MX_MAXR 320  // up to 32 rows x top-10 routes in grouped decode/verify
 
@@ -60,28 +63,74 @@ __device__ __forceinline__ unsigned long long nc_l2_ef() {
     return pol;
 }
 
-__device__ __forceinline__ uint4 nc_ldw4_ef(const void* p) {
+__device__ __forceinline__ uint4 nc_ldw4_256b_pol(const void* p, unsigned long long pol) {
     uint4 r;
-    const unsigned long long pol = nc_l2_ef();
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
     return r;
 }
 
-__device__ __forceinline__ uint2 nc_ldw2_ef(const void* p) {
+__device__ __forceinline__ uint2 nc_ldw2_256b_pol(const void* p, unsigned long long pol) {
     uint2 r;
-    const unsigned long long pol = nc_l2_ef();
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
                  : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
     return r;
 }
 
-__device__ __forceinline__ uint32_t nc_ldw1_ef(const void* p) {
+__device__ __forceinline__ uint32_t nc_ldw1_256b_pol(const void* p, unsigned long long pol) {
     uint32_t r;
-    const unsigned long long pol = nc_l2_ef();
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
                  : "=r"(r) : "l"(p), "l"(pol));
     return r;
+}
+
+__device__ __forceinline__ uint4 nc_ldw4_64b_pol(const void* p, unsigned long long pol) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::64B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
+    return r;
+}
+
+__device__ __forceinline__ uint2 nc_ldw2_64b_pol(const void* p, unsigned long long pol) {
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::64B.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t nc_ldw1_64b_pol(const void* p, unsigned long long pol) {
+    uint32_t r;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::64B.u32 %0, [%1], %2;"
+                 : "=r"(r) : "l"(p), "l"(pol));
+    return r;
+}
+
+__device__ __forceinline__ uint4 nc_ldw4_ef(const void* p) {
+    return nc_ldw4_256b_pol(p, nc_l2_ef());
+}
+
+__device__ __forceinline__ uint2 nc_ldw2_ef(const void* p) {
+    return nc_ldw2_256b_pol(p, nc_l2_ef());
+}
+
+__device__ __forceinline__ uint32_t nc_ldw1_ef(const void* p) {
+    return nc_ldw1_256b_pol(p, nc_l2_ef());
+}
+
+__device__ __forceinline__ uint4 nc_ldcs4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ void nc_stcs4(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ void nc_l2_discard_128b(void* p) {
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(p) : "memory");
 }
 
 __device__ __forceinline__ uint32_t nc_ldw1_l1(const void* p) {
@@ -164,7 +213,7 @@ __device__ __forceinline__ float nc_e8m0_to_f32(unsigned e) {
     return __int_as_float((int)(e << 23));
 }
 
-// ---- 1. RMSNorm BF16 (FP32 variance -> FP32 multiply -> BF16) ---------------
+// ---- 1. RMSNorm BF16 (vectorized uint4 single-pass for (D & 7) == 0 && D <= 8192) ---
 // grid: (M, 1), block: 256
 extern "C" __global__ __launch_bounds__(256) void nemochonk_rmsnorm_bf16(
         const __nv_bfloat16* __restrict__ src,
@@ -177,6 +226,54 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_rmsnorm_bf16(
     const int tid = threadIdx.x;
     const __nv_bfloat16* x = src + (size_t)row * D;
     __nv_bfloat16* y = out + (size_t)row * D;
+
+    if ((D & 7) == 0 && D <= 8192) {
+        uint4 x_c[4];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const int col = (ch * 256 + tid) * 8;
+            if (col < D) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(x + col);
+                x_c[ch] = v4;
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&v4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __bfloat1622float2(xp[i]);
+                    sq = fmaf(f.x, f.x, sq);
+                    sq = fmaf(f.y, f.y, sq);
+                }
+            }
+        }
+        __shared__ float s_w[8];
+        const float ws = nc_warp_sum(sq);
+        if ((tid & 31) == 0) s_w[tid >> 5] = ws;
+        __syncthreads();
+        float tot = (tid < 8) ? s_w[tid] : 0.0f;
+        tot = nc_warp_sum(tot);
+        if (tid == 0) s_w[0] = rsqrtf(tot / (float)D + eps);
+        __syncthreads();
+        const float inv = s_w[0];
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const int col = (ch * 256 + tid) * 8;
+            if (col < D) {
+                const uint4 w4 = *reinterpret_cast<const uint4*>(weight + col);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&x_c[ch]);
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w4);
+                uint4 o4;
+                __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&o4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 fx = __bfloat1622float2(xp[i]);
+                    const float2 fw = __bfloat1622float2(wp[i]);
+                    op[i] = __floats2bfloat162_rn(fx.x * inv * fw.x, fx.y * inv * fw.y);
+                }
+                *reinterpret_cast<uint4*>(y + col) = o4;
+            }
+        }
+        return;
+    }
 
     float sq = 0.0f;
     for (int i = tid; i < D; i += 256) {
@@ -199,7 +296,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_rmsnorm_bf16(
     }
 }
 
-// ---- 2. LayerNorm BF16 (with weight + bias, for DSA indexer q_input_norm / k_norm) ---
+// ---- 2. LayerNorm BF16 (vectorized uint4 single-pass for (D & 7) == 0 && D <= 8192) ---
 // grid: (M, 1), block: 256
 extern "C" __global__ __launch_bounds__(256) void nemochonk_layernorm_bf16(
         const __nv_bfloat16* __restrict__ src,
@@ -213,6 +310,83 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_layernorm_bf16(
     const int tid = threadIdx.x;
     const __nv_bfloat16* x = src + (size_t)row * D;
     __nv_bfloat16* y = out + (size_t)row * D;
+
+    if ((D & 7) == 0 && D <= 8192) {
+        uint4 x_c[4];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const int col = (ch * 256 + tid) * 8;
+            if (col < D) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(x + col);
+                x_c[ch] = v4;
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&v4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __bfloat1622float2(xp[i]);
+                    sum += f.x + f.y;
+                }
+            }
+        }
+        __shared__ float s_w[8];
+        const float ws = nc_warp_sum(sum);
+        if ((tid & 31) == 0) s_w[tid >> 5] = ws;
+        __syncthreads();
+        float tot = (tid < 8) ? s_w[tid] : 0.0f;
+        tot = nc_warp_sum(tot);
+        if (tid == 0) s_w[0] = tot / (float)D;
+        __syncthreads();
+        const float mean = s_w[0];
+
+        float var = 0.0f;
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const int col = (ch * 256 + tid) * 8;
+            if (col < D) {
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&x_c[ch]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __bfloat1622float2(xp[i]);
+                    const float d0 = f.x - mean, d1 = f.y - mean;
+                    var = fmaf(d0, d0, var);
+                    var = fmaf(d1, d1, var);
+                }
+            }
+        }
+        const float wv = nc_warp_sum(var);
+        if ((tid & 31) == 0) s_w[tid >> 5] = wv;
+        __syncthreads();
+        float vtot = (tid < 8) ? s_w[tid] : 0.0f;
+        vtot = nc_warp_sum(vtot);
+        if (tid == 0) s_w[0] = rsqrtf(vtot / (float)D + eps);
+        __syncthreads();
+        const float inv = s_w[0];
+
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const int col = (ch * 256 + tid) * 8;
+            if (col < D) {
+                const uint4 w4 = *reinterpret_cast<const uint4*>(weight + col);
+                const uint4 b4 = *reinterpret_cast<const uint4*>(bias + col);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&x_c[ch]);
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w4);
+                const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&b4);
+                uint4 o4;
+                __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&o4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 fx = __bfloat1622float2(xp[i]);
+                    const float2 fw = __bfloat1622float2(wp[i]);
+                    const float2 fb = __bfloat1622float2(bp[i]);
+                    op[i] = __floats2bfloat162_rn(
+                        fmaf((fx.x - mean) * inv, fw.x, fb.x),
+                        fmaf((fx.y - mean) * inv, fw.y, fb.y));
+                }
+                *reinterpret_cast<uint4*>(y + col) = o4;
+            }
+        }
+        return;
+    }
 
     float sum = 0.0f;
     for (int i = tid; i < D; i += 256) sum += __bfloat162float(x[i]);
@@ -247,13 +421,30 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_layernorm_bf16(
     }
 }
 
-// ---- 3. Clamped Squared-ReLU in-place/out-of-place BF16 ---------------------
+// ---- 3. Clamped Squared-ReLU in-place/out-of-place BF16 (uint4 fast path when N % 8 == 0) ---
 // grid: (ceil(N/256), 1), block: 256
 extern "C" __global__ __launch_bounds__(256) void nemochonk_clamped_relu2_bf16(
         const __nv_bfloat16* __restrict__ src,
         __nv_bfloat16* __restrict__ dst,
         int N, float clamp_c) {
     NC_PDL_ENTRY();
+    const int base = (blockIdx.x * 256 + threadIdx.x) * 8;
+    if ((N & 7) == 0) {
+        if (base >= N) return;
+        const uint4 v4 = *reinterpret_cast<const uint4*>(src + base);
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&v4);
+        uint4 o4;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&o4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(xp[i]);
+            op[i] = __floats2bfloat162_rn(
+                nc_clamped_relu2(f.x, clamp_c),
+                nc_clamped_relu2(f.y, clamp_c));
+        }
+        *reinterpret_cast<uint4*>(dst + base) = o4;
+        return;
+    }
     const int idx = blockIdx.x * 256 + threadIdx.x;
     if (idx >= N) return;
     dst[idx] = __float2bfloat16_rn(nc_clamped_relu2(__bfloat162float(src[idx]), clamp_c));
@@ -1068,15 +1259,10 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_topk64_f32(
 // grid: (1, 1), block: 256
 // Fast unordered Top-K shortlist extraction supporting single AND batched rows.
 // grid: (B, 1, 1), block: 256
-extern "C" __global__ __launch_bounds__(256) void nemochonk_topk256_shortlist_f32(
+__device__ __forceinline__ void nc_topk256_shortlist_body(
         const float* __restrict__ logits,
         int* __restrict__ out_local_ids,
-        int V, int K) {
-    NC_PDL_ENTRY();
-    const int row = blockIdx.x;
-    logits += (size_t)row * V;
-    out_local_ids += (size_t)row * K;
-    const int tid = threadIdx.x;
+        int V, int K, int tid) {
     const int target_k = (V < K) ? V : K;
 
     __shared__ uint32_t hist[2048];
@@ -1222,7 +1408,85 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_topk256_shortlist_f3
     }
 }
 
-// Sort Stage-2 exact re-ranked candidates (`n_cand <= 512`) into top `K <= 64` (val desc, id asc),
+extern "C" __global__ __launch_bounds__(256) void nemochonk_topk256_shortlist_f32(
+        const float* __restrict__ logits,
+        int* __restrict__ out_local_ids,
+        int V, int K) {
+    NC_PDL_ENTRY();
+    const int row = blockIdx.x;
+    nc_topk256_shortlist_body(
+        logits + (size_t)row * V, out_local_ids + (size_t)row * K, V, K, threadIdx.x);
+}
+
+extern "C" __global__ __launch_bounds__(256) void nemochonk_topk256_shortlist_strided_f32(
+        const float* __restrict__ logits,
+        int* __restrict__ out_local_ids,
+        int V, int K, int out_stride) {
+    NC_PDL_ENTRY();
+    const int row = blockIdx.x;
+    nc_topk256_shortlist_body(
+        logits + (size_t)row * V, out_local_ids + (size_t)row * out_stride, V, K, threadIdx.x);
+}
+
+// FR-Spec row translation + deduplicated DynOOV-64 tail injection (`M` rows, `rows_per_slot` = 1 or l_per).
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void nemochonk_fr_map_inject_oov(
+        int* __restrict__ cand_ids,
+        const int* __restrict__ local_out_rows,
+        const int* __restrict__ oov_rows,
+        int M, int n_base, int out_stride, int n_dh_valid, int rows_per_slot, int vn) {
+    NC_PDL_ENTRY();
+    const int r = (int)blockIdx.x;
+    if (r >= M) return;
+    const int tid = (int)threadIdx.x;
+    int* row_c = cand_ids + (size_t)r * out_stride;
+
+    __shared__ int s_cands[768];
+    __shared__ int s_oov[64];
+    __shared__ uint32_t s_seen[2];
+
+    if (tid < 2) s_seen[tid] = 0u;
+    const int nb = (n_base <= 768) ? n_base : 768;
+    for (int i = tid; i < nb; i += 256) {
+        int lid = -1;
+        if (n_dh_valid > 0) {
+            const int c = row_c[i];
+            if (local_out_rows != nullptr) {
+                lid = (c >= 0 && c < n_dh_valid) ? __ldg(&local_out_rows[c]) : -1;
+            } else {
+                lid = c;
+            }
+        }
+        s_cands[i] = lid;
+        row_c[i] = lid;
+    }
+    if (tid < 64) {
+        const int slot = (rows_per_slot > 1) ? (r / rows_per_slot) : r;
+        const int oid = (oov_rows != nullptr) ? __ldg(&oov_rows[(size_t)slot * 64 + tid]) : -1;
+        s_oov[tid] = (oid >= 0 && oid < vn) ? oid : -1;
+    }
+    __syncthreads();
+
+    if (oov_rows != nullptr) {
+        for (int i = tid; i < nb; i += 256) {
+            const int cv = s_cands[i];
+            if (cv >= 0) {
+                #pragma unroll
+                for (int j = 0; j < 64; ++j) {
+                    if (s_oov[j] == cv) atomicOr(&s_seen[j >> 5], 1u << (j & 31));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64 && nb + tid < out_stride) {
+        const uint32_t dup = (s_seen[tid >> 5] >> (tid & 31)) & 1u;
+        row_c[nb + tid] = dup ? -1 : s_oov[tid];
+    }
+}
+
+// Sort Stage-2 exact re-ranked candidates (`n_cand <= 576`) into top `K <= 64` (val desc, id asc),
 // writing `out_ids`/`out_vals` AND optional zero-bounce GPU `ar_pack_dst` for 1-RTT AllGather!
 // grid: (B, 1, 1), block: 256 (supports BOTH `B == 1` and batched `B >= 2`!)
 extern "C" __global__ __launch_bounds__(256) void nemochonk_sort_rerank_top64_f32(
@@ -1241,14 +1505,14 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_sort_rerank_top64_f3
     if (out_ids)  out_ids  += (size_t)row * kk;
     if (out_vals) out_vals += (size_t)row * kk;
     if (ar_pack_dst) ar_pack_dst += (size_t)row * 2 * kk;
-    __shared__ float c_val[512];
-    __shared__ int c_id[512];
+    __shared__ float c_val[576];
+    __shared__ int c_id[576];
     __shared__ float sv[8];
     __shared__ int si[8];
     __shared__ int sp[8];
 
-    const int n_lim = (n_cand < 512) ? n_cand : 512;
-    for (int i = tid; i < 512; i += 256) {
+    const int n_lim = (n_cand < 576) ? n_cand : 576;
+    for (int i = tid; i < 576; i += 256) {
         if (i < n_lim) {
             const int id = cand_local_ids[i];
             c_id[i] = id;
@@ -1828,8 +2092,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_draft_pick_batch_f32
         const float* __restrict__ freq_pens,     // nullable [B]
         const float* __restrict__ pres_pens,     // nullable [B]
         const uint64_t* __restrict__ hist_ptrs,  // nullable [B] -> [vocab_sz] i32 (TP=1 exact lookup)
-        const int32_t* __restrict__ round_toks,  // nullable [B, depth_stride]
-        const int* __restrict__ round_tok_cnts,  // nullable [B]
+        int32_t* __restrict__ round_toks,        // nullable [B, depth_stride]
+        int* __restrict__ round_tok_cnts,        // nullable [B]
         int depth_stride,
         uint64_t* __restrict__ rng_states,       // [B] (updated in-place)
         int32_t* __restrict__ out_toks,          // [B]
@@ -1929,6 +2193,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_draft_pick_batch_f32
             if (out_q_probs) out_q_probs[(size_t)b * 64] = 1.0f;
             if (out_q_cnt) out_q_cnt[b] = 1;
             if (next_tok_ids) next_tok_ids[b] = (int32_t)chosen;
+            if (round_toks && round_tok_cnts) {
+                const int np = round_tok_cnts[b];
+                if (np >= 0 && np < depth_stride) {
+                    round_toks[(size_t)b * depth_stride + np] = (int32_t)chosen;
+                    round_tok_cnts[b] = np + 1;
+                }
+            }
             return;
         }
 
@@ -1951,6 +2222,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_draft_pick_batch_f32
             if (out_q_probs) out_q_probs[(size_t)b * 64] = 1.0f;
             if (out_q_cnt) out_q_cnt[b] = 1;
             if (next_tok_ids) next_tok_ids[b] = (int32_t)chosen;
+            if (round_toks && round_tok_cnts) {
+                const int np = round_tok_cnts[b];
+                if (np >= 0 && np < depth_stride) {
+                    round_toks[(size_t)b * depth_stride + np] = (int32_t)chosen;
+                    round_tok_cnts[b] = np + 1;
+                }
+            }
             return;
         }
         const float inv_s = 1.0f / sum;
@@ -2006,6 +2284,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_draft_pick_batch_f32
             }
         }
         if (next_tok_ids) next_tok_ids[b] = (int32_t)chosen;
+        if (round_toks && round_tok_cnts) {
+            const int np = round_tok_cnts[b];
+            if (np >= 0 && np < depth_stride) {
+                round_toks[(size_t)b * depth_stride + np] = (int32_t)chosen;
+                round_tok_cnts[b] = np + 1;
+            }
+        }
     }
 }
 
@@ -2556,7 +2841,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_tops_norm_rows_f3
         uint32_t* __restrict__ out_p_ids,        // [M_tot, NC_VP_P_OUT_CAP]
         float* __restrict__ out_p_vals,          // [M_tot, NC_VP_P_OUT_CAP]
         int* __restrict__ out_p_cnt,             // [M_tot]
-        int* __restrict__ out_row_overflow)      // [M_tot]
+        int* __restrict__ out_row_overflow,      // [M_tot]
+        int relax_top_k)
 {
     NC_PDL_ENTRY();
     const int row = blockIdx.x;
@@ -2567,7 +2853,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_tops_norm_rows_f3
     __shared__ uint32_t sm_id[NC_VP_MERGE_CAP];
     __shared__ float sm_prob[NC_VP_P_OUT_CAP];
     __shared__ float sm_max_l;
-    __shared__ int sm_best_id;
     __shared__ float sm_gcut;
     __shared__ double sm_gse;
     __shared__ int sm_cnt;
@@ -2579,13 +2864,11 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_tops_norm_rows_f3
 
     if (tid == 0) {
         float gmax = -INFINITY;
-        int gbest = 0x7FFFFFFF;
         float gcut = -INFINITY;
         for (int rk = 0; rk < world; ++rk) {
             const float* rp = rank_packs + (size_t)rk * rank_stride_f32 + (size_t)row * tops_stride;
             const float mv = rp[0];
-            const int bi = __float_as_int(rp[1]);
-            if (mv > gmax || (mv == gmax && bi < gbest)) { gmax = mv; gbest = bi; }
+            if (mv > gmax) gmax = mv;
             if (rp[4] > gcut) gcut = rp[4];
         }
         double gse = 0.0;
@@ -2602,7 +2885,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_tops_norm_rows_f3
             }
         }
         sm_max_l = gmax;
-        sm_best_id = (gbest == 0x7FFFFFFF) ? 0 : gbest;
         sm_gcut = gcut;
         sm_gse = gse;
         sm_cnt = 0;
@@ -2670,9 +2952,19 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_tops_norm_rows_f3
         const float min_p = row_min_ps[row];
         const double max_d = (double)sm_max_l;
         if (temp <= 0.0f) {
-            sm_prob[0] = 1.0f;
-            sm_cnt = 1;
-            sm_ovf = 0;
+            if (relax_top_k > 1 && n_cand >= relax_top_k) {
+                const int rk = min(relax_top_k, NC_VP_P_OUT_CAP);
+                const float l0 = sm_val[0];
+                for (int j = 0; j < rk; ++j) sm_prob[j] = l0 - sm_val[j];
+                sm_cnt = rk;
+                sm_ovf = 0;
+            } else if (relax_top_k > 1) {
+                sm_ovf = 1;
+            } else {
+                sm_prob[0] = 1.0f;
+                sm_cnt = 1;
+                sm_ovf = 0;
+            }
         } else if (top_k > 0 && top_k <= n_cand && top_k <= NC_VP_P_OUT_CAP) {
             // Finite top_k fits inside captured candidates: compute exact softmax over [0..top_k)
             double s = 0.0;
@@ -2772,7 +3064,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_greedy_verify_f3
     NC_PDL_ENTRY();
     const int tid = threadIdx.x;
     __shared__ uint32_t sm_am[NC_MAX_VERIFY];
-    __shared__ int sm_nkeep[NC_MAX_SPEC_LANES];
     __shared__ int sm_save_row[NC_MAX_SPEC_LANES];
 
     if (tid < m_tot) {
@@ -2808,7 +3099,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_greedy_verify_f3
         }
         const int n_keep = acc + 1;
         out_nkeep[tid] = n_keep;
-        sm_nkeep[tid] = n_keep;
         sm_save_row[tid] = r0 + acc;
     }
     __syncthreads();
@@ -2884,7 +3174,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_vp_verify_lanes_
         int B, int D,
         int32_t* __restrict__ out_nkeep,           // [B]
         int32_t* __restrict__ out_emitted,         // [B, NC_MAX_VERIFY]
-        int32_t* __restrict__ out_overflow)        // [B]
+        int32_t* __restrict__ out_overflow,        // [B]
+        long long relax_packed)
 {
     NC_PDL_ENTRY();
     const int b = blockIdx.x;
@@ -2925,9 +3216,36 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_vp_verify_lanes_
         return qc;
     };
 
+    const unsigned long long rp_u = (unsigned long long)relax_packed;
+    const int relax_top_k = (int)(rp_u & 0xFFull);
+    const float relax_margin = (relax_top_k > 1)
+        ? __half2float(__ushort_as_half((unsigned short)((rp_u >> 8) & 0xFFFFull)))
+        : 0.0f;
+    const float accept_soft = __half2float(__ushort_as_half((unsigned short)((rp_u >> 24) & 0xFFFFull)));
+    const int soft_gate_k = (int)((rp_u >> 40) & 0xFFull);
+    const float soft_gate_margin = __half2float(__ushort_as_half((unsigned short)((rp_u >> 48) & 0xFFFFull)));
+    const bool soft_active = (accept_soft > 0.0f);
+    const float soft_mult = soft_active ? __expf(accept_soft) : 1.0f;
+
+    auto calc_eff_mult = [&](int ar, uint32_t d, float temp_v) -> float {
+        if (!soft_active) return 1.0f;
+        if (soft_gate_k <= 0) return soft_mult;
+        const uint32_t* pi = p_ids + (size_t)ar * NC_VP_P_OUT_CAP;
+        const float* pv = p_vals + (size_t)ar * NC_VP_P_OUT_CAP;
+        const int lim = min(p_cnt[ar], soft_gate_k);
+        const float p0v = fmaxf(pv[0], 1e-30f);
+        for (int j = 0; j < lim; ++j) {
+            if (pi[j] == d) {
+                const float dl = temp_v * __logf(p0v / fmaxf(pv[j], 1e-30f));
+                return (dl <= soft_gate_margin) ? soft_mult : 1.0f;
+            }
+        }
+        return 1.0f;
+    };
+
     const float temp = lane_temps[b];
     if (kd == 0 || temp <= 0.0f) {
-        // Pure single-row draw (kd == 0) or T <= 0 greedy compare
+        // Pure single-row draw (kd == 0) or T <= 0 greedy compare (with optional relaxed top-K margin)
         if (tid == 0) {
             int acc = 0;
             uint64_t rng = rng_states[b];
@@ -2935,9 +3253,18 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_vp_verify_lanes_
                 const int ar = r0 + j;
                 const uint32_t* pr_i = p_ids + (size_t)ar * NC_VP_P_OUT_CAP;
                 const float* pr_v = p_vals + (size_t)ar * NC_VP_P_OUT_CAP;
-                const uint32_t chosen = (temp <= 0.0f) ? pr_i[0] : nc_sample_dist_parallel(pr_i, pr_v, p_cnt[ar], nc_splitmix64_f32(rng));
+                const int pc = p_cnt[ar];
+                const uint32_t xd = (uint32_t)verify_toks[ar + 1];
+                uint32_t chosen = (temp <= 0.0f) ? pr_i[0] : nc_sample_dist_parallel(pr_i, pr_v, pc, nc_splitmix64_f32(rng));
+                bool ok = (chosen == xd);
+                if (!ok && temp <= 0.0f && relax_top_k > 1 && relax_margin > 0.0f) {
+                    const int lim = min(pc, relax_top_k);
+                    for (int t = 0; t < lim; ++t) {
+                        if (pr_i[t] == xd && pr_v[t] <= relax_margin) { ok = true; chosen = xd; break; }
+                    }
+                }
                 out_emitted[(size_t)b * NC_MAX_VERIFY + j] = (int32_t)chosen;
-                if (chosen == (uint32_t)verify_toks[ar + 1]) ++acc;
+                if (ok) ++acc;
                 else break;
             }
             if (acc == kd) {
@@ -2977,7 +3304,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_vp_verify_lanes_
                     if (pi[j] == d) { pd = pv[j]; break; }
                 }
                 const float qd = nc_lookup_q_smem(sm_qid, sm_qpr, q_col_cnt, d, d);
-                sm_p_cur = (qd > 0.0f && pd > 0.0f) ? fminf(1.0f, sm_p_cur * pd / qd) : 0.0f;
+                const float em = calc_eff_mult(r0 + col, d, temp);
+                sm_p_cur = (qd > 0.0f && pd > 0.0f) ? fminf(1.0f, sm_p_cur * pd * em / qd) : 0.0f;
             }
             __syncthreads();
             if (sm_p_cur <= 0.0f) break;
@@ -3103,8 +3431,9 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gpu_vp_verify_lanes_
                     if (pi[j] == d) { pd = pv[j]; break; }
                 }
                 const float qd = nc_lookup_q_smem(sm_qid, sm_qpr, qc, d, d);
+                const float em = calc_eff_mult(ar, d, temp);
                 const float u = nc_splitmix64_f32(sm_rng);
-                if (qd > 0.0f && pd >= u * qd) {
+                if (qd > 0.0f && pd * em >= u * qd) {
                     out_emitted[(size_t)b * NC_MAX_VERIFY + col] = (int32_t)d;
                     sm_acc = col + 1;
                     sm_done = 0;
@@ -3171,5 +3500,319 @@ do_save_h:
         __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(slot_h_ptrs[b]);
         for (int col = tid; col < D; col += 256) dst[col] = src[col];
     }
+}
+
+// =============================================================================
+// ST-SAMP-020: Full-Vocab 256-Bin Log-Histogram GPU Nucleus Filter (`top_k == 0`)
+// =============================================================================
+#define NC_NUC_LOCAL_CAP 128
+#define NC_NUC_PACK_STRIDE (2 + 2 * NC_NUC_LOCAL_CAP)
+
+__device__ __forceinline__ void nc_vp_nucleus_finalize_smem(
+        uint32_t* sm_id, float* sm_val, float* sm_prob,
+        int n_cand, int row, float max_f, double gse, float temp, float top_p, float min_p, int top_k,
+        uint32_t* out_p_ids, float* out_p_vals, int* out_p_cnt, int* out_row_overflow) {
+    const int tid = threadIdx.x;
+    const double it_d = 1.0 / (double)fmaxf(temp, 1e-5f);
+    const double max_d = (double)max_f;
+
+    for (int i = tid + n_cand; i < NC_VP_MERGE_CAP; i += 256) {
+        sm_val[i] = -INFINITY;
+        sm_id[i] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= NC_VP_MERGE_CAP; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int base = 0; base < NC_VP_MERGE_CAP; base += 256) {
+                const int i = base + tid;
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = ((i & k) == 0);
+                    const float va = sm_val[i], vb = sm_val[ixj];
+                    const uint32_t ia = sm_id[i], ib = sm_id[ixj];
+                    const bool a_better = (va > vb) || (va == vb && ia < ib);
+                    if (asc ? !a_better : a_better) {
+                        sm_val[i] = vb; sm_id[i] = ib;
+                        sm_val[ixj] = va; sm_id[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    __shared__ int sm_cnt, sm_ovf;
+    if (tid == 0) {
+        int keep = 0;
+        int ovf = 0;
+        if (n_cand <= 0 || gse <= 0.0 || !isfinite(max_f)) {
+            ovf = 1;
+        } else {
+            const double inv_z = 1.0 / gse;
+            const double p_top = exp(((double)sm_val[0] - max_d) * it_d) * inv_z;
+            const double min_thr = (min_p > 0.0f && min_p < 1.0f) ? ((double)min_p * p_top) : 0.0;
+            const int lim = min(n_cand, NC_VP_P_OUT_CAP);
+            double cum = 0.0;
+            for (int j = 0; j < lim; ++j) {
+                const double pr = exp(((double)sm_val[j] - max_d) * it_d) * inv_z;
+                if (min_p > 0.0f && min_p < 1.0f && keep > 0 && pr < min_thr) break;
+                sm_prob[keep++] = (float)pr;
+                cum += pr;
+                if (top_k > 0 && keep >= top_k) break;
+                if (top_p > 0.0f && top_p < 1.0f && cum >= (double)top_p) break;
+            }
+            const bool cov_ok = (top_p <= 0.0f || top_p >= 1.0f)
+                ? (keep > 0)
+                : (cum >= (double)top_p || (min_p > 0.0f && keep < lim) || (top_k > 0 && keep >= top_k));
+            if (!cov_ok || keep <= 0) {
+                ovf = 1;
+            } else {
+                double ns = 0.0;
+                for (int j = 0; j < keep; ++j) ns += (double)sm_prob[j];
+                const double inv_ns = (ns > 0.0) ? (1.0 / ns) : 0.0;
+                if (inv_ns > 0.0) {
+                    for (int j = 0; j < keep; ++j) sm_prob[j] = (float)((double)sm_prob[j] * inv_ns);
+                } else {
+                    ovf = 1;
+                }
+            }
+        }
+        sm_cnt = keep;
+        sm_ovf = ovf;
+        if (ovf == 0) {
+            out_row_overflow[row] = 0;
+            out_p_cnt[row] = keep;
+        }
+    }
+    __syncthreads();
+    if (sm_ovf != 0) return;
+    for (int i = tid; i < sm_cnt; i += 256) {
+        out_p_ids[(size_t)row * NC_VP_P_OUT_CAP + i]  = sm_id[i];
+        out_p_vals[(size_t)row * NC_VP_P_OUT_CAP + i] = sm_prob[i];
+    }
+}
+
+// Pass 1: 256-bin exponential histogram (`u = (gmax - l_v) * inv_t`, step `0.0625`), warp-reduced bin 255.
+// grid = (n_miss, 1, 1), block = 256
+extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_nucleus_bins_f32(
+        const float* __restrict__ logits,        // [M_tot, vn]
+        const int*   __restrict__ miss_rows,     // [n_miss]
+        const float* __restrict__ rank_packs,    // [world, M_tot, tops_stride]
+        int world, int tops_stride, int rank_stride_f32,
+        const float* __restrict__ row_temps,     // [M_tot]
+        float*       __restrict__ out_bins,      // [n_miss, 256]
+        float*       __restrict__ out_gmax,      // [n_miss]
+        double*      __restrict__ out_gse,       // [n_miss]
+        int n_miss, int vn) {
+    NC_PDL_ENTRY();
+    const int bi = blockIdx.x;
+    if (bi >= n_miss) return;
+    const int row = miss_rows[bi];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float temp = fmaxf(row_temps[row], 1e-5f);
+    const float inv_t = 1.0f / temp;
+    const double it_d = (double)inv_t;
+
+    __shared__ float s_bin[256];
+    __shared__ float s_tail[8];
+    __shared__ float sm_gmax;
+    if (tid == 0) {
+        float gmax = -INFINITY;
+        for (int rk = 0; rk < world; ++rk) {
+            const float* rp = rank_packs + (size_t)rk * rank_stride_f32 + (size_t)row * tops_stride;
+            if (rp[0] > gmax) gmax = rp[0];
+        }
+        double gse = 0.0;
+        if (isfinite(gmax)) {
+            for (int rk = 0; rk < world; ++rk) {
+                const float* rp = rank_packs + (size_t)rk * rank_stride_f32 + (size_t)row * tops_stride;
+                const uint32_t lo = (uint32_t)__float_as_int(rp[2]);
+                const uint32_t hi = (uint32_t)__float_as_int(rp[3]);
+                const double lse = __hiloint2double((int)hi, (int)lo);
+                if (isfinite(rp[0]) && lse > 0.0) {
+                    gse += lse * exp(((double)rp[0] - (double)gmax) * it_d);
+                }
+            }
+        }
+        sm_gmax = gmax;
+        out_gmax[bi] = gmax;
+        out_gse[bi] = gse;
+    }
+    s_bin[tid] = 0.0f;
+    if (tid < 8) s_tail[tid] = 0.0f;
+    __syncthreads();
+
+    const float gmax = sm_gmax;
+    float tail_acc = 0.0f;
+    auto push_val = [&](float x) {
+        if (x <= -1e37f || !isfinite(gmax)) return;
+        const float u = fmaxf(0.0f, (gmax - x) * inv_t);
+        const float w = __expf(-u);
+        const int b = (int)(u * 16.0f);
+        if (b >= 255) tail_acc += w;
+        else atomicAdd(&s_bin[b], w);
+    };
+
+    const float* rptr = logits + (size_t)row * vn;
+    if ((((uintptr_t)rptr) & 15u) == 0u) {
+        const int vn4 = vn >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(rptr);
+        for (int c4 = tid; c4 < vn4; c4 += 256) {
+            const float4 v = r4[c4];
+            push_val(v.x); push_val(v.y); push_val(v.z); push_val(v.w);
+        }
+        for (int c = (vn4 << 2) + tid; c < vn; c += 256) push_val(rptr[c]);
+    } else {
+        for (int c = tid; c < vn; c += 256) push_val(rptr[c]);
+    }
+
+    tail_acc = nc_warp_sum(tail_acc);
+    if (lane == 0) s_tail[warp] = tail_acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot_tail = 0.0f;
+        for (int w = 0; w < 8; ++w) tot_tail += s_tail[w];
+        s_bin[255] = tot_tail;
+    }
+    __syncthreads();
+    out_bins[(size_t)bi * 256 + tid] = s_bin[tid];
+}
+
+// Pass 2: Collect `(logit >= thresh)` candidates. If `world == 1` and total <= 1024, directly
+// sorts, normalizes, writes `out_p_*`, and clears `out_row_overflow[row] = 0`!
+// For `world > 1`, packs up to `NC_NUC_LOCAL_CAP` pairs per rank into `out_nuc_pack`.
+// grid = (n_miss, 1, 1), block = 256
+extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_nucleus_collect_f32(
+        const float* __restrict__ logits,
+        const int*   __restrict__ miss_rows,
+        const float* __restrict__ miss_thresh,
+        const float* __restrict__ miss_gmax,
+        const double* __restrict__ miss_gse,
+        int world, int n_miss, int v0, int vn,
+        const float* __restrict__ row_temps,
+        const float* __restrict__ row_top_ps,
+        const float* __restrict__ row_min_ps,
+        const int*   __restrict__ row_top_ks,
+        float*       __restrict__ out_nuc_pack,
+        uint32_t*    __restrict__ out_p_ids,
+        float*       __restrict__ out_p_vals,
+        int*         __restrict__ out_p_cnt,
+        int*         __restrict__ out_row_overflow) {
+    NC_PDL_ENTRY();
+    const int bi = blockIdx.x;
+    if (bi >= n_miss) return;
+    const int row = miss_rows[bi];
+    const float thresh = miss_thresh[bi];
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t sm_id[NC_VP_MERGE_CAP];
+    __shared__ float sm_val[NC_VP_MERGE_CAP];
+    __shared__ float sm_prob[NC_VP_P_OUT_CAP];
+    __shared__ int s_cnt;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    const int cap = (world <= 1) ? NC_VP_MERGE_CAP : NC_NUC_LOCAL_CAP;
+    const float* rptr = logits + (size_t)row * vn;
+    auto push = [&](float x, int gi) {
+        if (x >= thresh && x > -1e37f) {
+            const int p = atomicAdd(&s_cnt, 1);
+            if (p < cap) { sm_val[p] = x; sm_id[p] = (uint32_t)gi; }
+        }
+    };
+    if ((((uintptr_t)rptr) & 15u) == 0u) {
+        const int vn4 = vn >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(rptr);
+        for (int c4 = tid; c4 < vn4; c4 += 256) {
+            const float4 v = r4[c4];
+            const int base = v0 + (c4 << 2);
+            push(v.x, base + 0); push(v.y, base + 1); push(v.z, base + 2); push(v.w, base + 3);
+        }
+        for (int c = (vn4 << 2) + tid; c < vn; c += 256) push(rptr[c], v0 + c);
+    } else {
+        for (int c = tid; c < vn; c += 256) push(rptr[c], v0 + c);
+    }
+    __syncthreads();
+
+    const int cnt = s_cnt;
+    if (world <= 1) {
+        if (cnt <= 0 || cnt > NC_VP_MERGE_CAP) return;
+        nc_vp_nucleus_finalize_smem(
+            sm_id, sm_val, sm_prob, cnt, row, miss_gmax[bi], miss_gse[bi],
+            row_temps[row], row_top_ps[row], row_min_ps[row], row_top_ks[row],
+            out_p_ids, out_p_vals, out_p_cnt, out_row_overflow);
+        return;
+    }
+
+    float* pack = out_nuc_pack + (size_t)bi * NC_NUC_PACK_STRIDE;
+    const int keep_c = min(cnt, NC_NUC_LOCAL_CAP);
+    if (tid == 0) {
+        pack[0] = __int_as_float(keep_c);
+        pack[1] = __int_as_float(cnt > NC_NUC_LOCAL_CAP ? 1 : 0);
+    }
+    for (int i = tid; i < keep_c; i += 256) {
+        pack[2 + 2 * i + 0] = __uint_as_float(sm_id[i]);
+        pack[2 + 2 * i + 1] = sm_val[i];
+    }
+}
+
+// Pass 3 (TP > 1): Merge `[world, n_miss, NC_NUC_PACK_STRIDE]` into `out_p_*` and clear overflow.
+// grid = (n_miss, 1, 1), block = 256
+extern "C" __global__ __launch_bounds__(256) void nemochonk_vp_nucleus_merge_f32(
+        const float* __restrict__ rank_nuc_packs, // [world, nuc_rank_stride_f32]
+        const int*   __restrict__ miss_rows,
+        const float* __restrict__ miss_gmax,
+        const double* __restrict__ miss_gse,
+        int world, int n_miss, int nuc_rank_stride_f32,
+        const float* __restrict__ row_temps,
+        const float* __restrict__ row_top_ps,
+        const float* __restrict__ row_min_ps,
+        const int*   __restrict__ row_top_ks,
+        uint32_t*    __restrict__ out_p_ids,
+        float*       __restrict__ out_p_vals,
+        int*         __restrict__ out_p_cnt,
+        int*         __restrict__ out_row_overflow) {
+    NC_PDL_ENTRY();
+    const int bi = blockIdx.x;
+    if (bi >= n_miss) return;
+    const int row = miss_rows[bi];
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t sm_id[NC_VP_MERGE_CAP];
+    __shared__ float sm_val[NC_VP_MERGE_CAP];
+    __shared__ float sm_prob[NC_VP_P_OUT_CAP];
+    __shared__ int s_tot, s_ovf;
+    if (tid == 0) {
+        int tot = 0, ovf = 0;
+        for (int rk = 0; rk < world; ++rk) {
+            const float* p = rank_nuc_packs + (size_t)rk * nuc_rank_stride_f32 + (size_t)bi * NC_NUC_PACK_STRIDE;
+            if (__float_as_int(p[1]) != 0) ovf = 1;
+            tot += min(NC_NUC_LOCAL_CAP, max(0, __float_as_int(p[0])));
+        }
+        if (tot <= 0 || tot > NC_VP_MERGE_CAP) ovf = 1;
+        s_tot = tot;
+        s_ovf = ovf;
+    }
+    __syncthreads();
+    if (s_ovf != 0) return;
+
+    if (tid == 0) {
+        int w_idx = 0;
+        for (int rk = 0; rk < world; ++rk) {
+            const float* p = rank_nuc_packs + (size_t)rk * nuc_rank_stride_f32 + (size_t)bi * NC_NUC_PACK_STRIDE;
+            const int rc = min(NC_NUC_LOCAL_CAP, max(0, __float_as_int(p[0])));
+            for (int j = 0; j < rc && w_idx < NC_VP_MERGE_CAP; ++j) {
+                sm_id[w_idx] = (uint32_t)__float_as_int(p[2 + 2 * j + 0]);
+                sm_val[w_idx] = p[2 + 2 * j + 1];
+                ++w_idx;
+            }
+        }
+    }
+    __syncthreads();
+    nc_vp_nucleus_finalize_smem(
+        sm_id, sm_val, sm_prob, s_tot, row, miss_gmax[bi], miss_gse[bi],
+        row_temps[row], row_top_ps[row], row_min_ps[row], row_top_ks[row],
+        out_p_ids, out_p_vals, out_p_cnt, out_row_overflow);
 }
 

@@ -11,11 +11,17 @@ use super::opts::{
     check_tier_fit, default_host_ram_reserve_bytes, default_vram_reserve_bytes, ExpertSplitMode,
     MoeTierOpts, TierBudgetInputs, TierPlan, TierTopology,
 };
+use super::pager::{
+    AsyncExpertPager, AsyncPagerInit, AsyncPagerStats, PagedColdEntry, PAGED_MAX_SLOTS,
+};
 use super::prefill_pipe::{
     compute_layer_span, PrefillLayerGrant, PrefillPipeStats, TidewayPrefillPipe,
 };
 use super::s3fifo::{ExpertKey, S3FifoCache, S3FifoStats};
-use super::slab::{align_up_usize, H2dStream, L1VramSlab, L2HostSlab, PinnedHostBuf};
+use super::slab::{
+    align_up_usize, uva_word_off, H2dStream, L1VramSlab, L2HostSlab, MappedHostBuf, PinnedHostBuf,
+    SplitColdLayer,
+};
 use super::spec_gov::{OffloadSpecGovernor, SpecGovSnapshot};
 use crate::tier_io::qos::{BulkReadHandle, DeviceIoProfile, DualQosConfig, DualQosEngine};
 use crate::tier_io::tfp5_stream::{ExpertMatrixLayout, Tfp5ExpertExtentTable};
@@ -89,6 +95,7 @@ pub struct MoeTierManager {
     l1_slab: Arc<L1VramSlab>,
     l2_slab: Arc<Mutex<L2HostSlab>>,
     doorbell: DoorbellWorker,
+    async_pager: Option<AsyncExpertPager>,
     prefill: TidewayPrefillPipe,
     spec_gov: OffloadSpecGovernor,
 }
@@ -270,10 +277,70 @@ impl MoeTierManager {
         let total_keys = num_layers * experts_per_layer;
         let mut l1_cache = S3FifoCache::new(plan.l1_slots, total_keys);
 
-        // 2. Allocate L2 Host DDR5 slab (discrete GPUs ONLY; strictly Disabled on UMA!).
-        // Pipelined boot: overlap `PinnedHostBuf::alloc` (`mmap + cuMemHostRegister`) for layer
-        // `li + 1` with `io_uring` NVMe bulk read of layer `li`, cutting 136 GiB L2 cold boot ~40%!
-        let l2_slab_val = match plan.topology {
+        let routing_profile = layer_paths
+            .first()
+            .and_then(|(_, p)| p.parent())
+            .and_then(RoutingProfile::load_from_dir);
+        let has_profile = routing_profile.is_some();
+
+        // Measure real pinned Host-RAM -> GPU VRAM PCIe H2D bandwidth (`~3–7 ms` one-time probe)
+        // before `l1_slab` is populated so `ColdExpertCpuPolicy` and `DoorbellWorker` use true
+        // hardware PCIe bandwidth (e.g. `6.8 GB/s` Gen 3 x8 vs `13.8 GB/s` Gen 4 x8 vs `55 GB/s` Gen 5 x16).
+        let measured_pcie_h2d_gbs: f64 = if !is_uma && l1_slab.total_bytes() >= (16u64 << 20) {
+            (|| -> Option<f64> {
+                const PROBE_BYTES: usize = 16 << 20;
+                let probe_host = PinnedHostBuf::alloc(dev, PROBE_BYTES, true).ok()?;
+                let s_probe = H2dStream::new(dev).ok()?;
+                unsafe {
+                    s_probe.htod_async(l1_slab.base_ptr(), probe_host.as_ptr(), PROBE_BYTES).ok()?;
+                }
+                s_probe.synchronize().ok()?;
+                let t0 = std::time::Instant::now();
+                for _ in 0..2 {
+                    unsafe {
+                        s_probe.htod_async(l1_slab.base_ptr(), probe_host.as_ptr(), PROBE_BYTES).ok()?;
+                    }
+                }
+                s_probe.synchronize().ok()?;
+                let secs = t0.elapsed().as_secs_f64();
+                (secs > 1e-6).then(|| ((2 * PROBE_BYTES) as f64 / 1e9) / secs)
+            })()
+            .unwrap_or(24.0)
+        } else {
+            24.0
+        };
+
+        // 2 & 3. Allocate L2 Host DDR5 slab (discrete GPUs ONLY; strictly Disabled on UMA!),
+        // extract ~1–2% pinned metadata, and populate L1 (or static SplitUva L1 + Cold-UVA DDR)!
+        let mut metas = extract_all_layer_metas(&extents, hidden, moe_ni)?;
+        let mut pager_init_opt: Option<AsyncPagerInit> = None;
+        let avail_host_for_l2 = inp
+            .free_host_ram_bytes
+            .saturating_sub(inp.host_ram_reserve_bytes);
+        let (l2_slab_val, prewarm_count, gpu_synced_slot, initial_l1_hit_prior) = match plan.topology {
+            TierTopology::DiscreteSplitUva => {
+                let (split_layers, warmed, synced, hot_mass, p_init) = load_split_uva_boot(
+                    dev,
+                    &extents,
+                    layer_paths,
+                    &qos_boot,
+                    &l1_slab,
+                    &mut l1_cache,
+                    &mut metas,
+                    experts_per_layer,
+                    routing_profile.as_ref(),
+                    avail_host_for_l2,
+                )?;
+                pager_init_opt = p_init;
+                (
+                    L2HostSlab::SplitColdLayers {
+                        layers: split_layers,
+                    },
+                    warmed,
+                    synced,
+                    hot_mass,
+                )
+            }
             TierTopology::DiscreteFullL2 => {
                 let mut layer_bufs = Vec::with_capacity(num_layers);
                 let mut layer_offs = Vec::with_capacity(num_layers);
@@ -311,40 +378,70 @@ impl MoeTierManager {
                     layer_bufs.push(cur_buf);
                     layer_offs.push(cur_off);
                 }
-                L2HostSlab::FullLayers {
+                let l2_tmp = Mutex::new(L2HostSlab::FullLayers {
                     layers: layer_bufs,
                     layer_aligned_offs: layer_offs,
-                }
+                });
+                let (pw, sync) = prewarm_l1_boot(
+                    dev,
+                    &extents,
+                    &qos_boot,
+                    &l1_slab,
+                    &mut l1_cache,
+                    &l2_tmp,
+                    &mut metas,
+                    experts_per_layer,
+                    routing_profile.as_ref(),
+                    calibrated_prof,
+                )?;
+                let prior = (plan.l1_slots as f64) / (total_keys.max(1) as f64);
+                (l2_tmp.into_inner().unwrap(), pw, sync, prior)
             }
             TierTopology::DiscreteTieredL2L3 => {
-                L2HostSlab::alloc_cache_slots(dev, plan.l2_slots, slot_stride_bytes, total_keys)?
+                let l2_tmp = Mutex::new(L2HostSlab::alloc_cache_slots(
+                    dev,
+                    plan.l2_slots,
+                    slot_stride_bytes,
+                    total_keys,
+                )?);
+                let (pw, sync) = prewarm_l1_boot(
+                    dev,
+                    &extents,
+                    &qos_boot,
+                    &l1_slab,
+                    &mut l1_cache,
+                    &l2_tmp,
+                    &mut metas,
+                    experts_per_layer,
+                    routing_profile.as_ref(),
+                    calibrated_prof,
+                )?;
+                let prior = (plan.l1_slots as f64) / (total_keys.max(1) as f64);
+                (l2_tmp.into_inner().unwrap(), pw, sync, prior)
             }
-            TierTopology::UmaSingleCopy | TierTopology::DiscreteL1Ssd => L2HostSlab::Disabled,
+            TierTopology::UmaSingleCopy | TierTopology::DiscreteL1Ssd => {
+                let l2_tmp = Mutex::new(L2HostSlab::Disabled);
+                let (pw, sync) = prewarm_l1_boot(
+                    dev,
+                    &extents,
+                    &qos_boot,
+                    &l1_slab,
+                    &mut l1_cache,
+                    &l2_tmp,
+                    &mut metas,
+                    experts_per_layer,
+                    routing_profile.as_ref(),
+                    calibrated_prof,
+                )?;
+                let prior = (plan.l1_slots as f64) / (total_keys.max(1) as f64);
+                (L2HostSlab::Disabled, pw, sync, prior)
+            }
             TierTopology::ResidentVram => unreachable!(),
         };
         let l2_slab = Arc::new(Mutex::new(l2_slab_val));
 
-        // 3. Extract pinned metadata (~1–2%) + hot-frequency (or round-robin) pipelined boot L1 pre-warm!
-        let mut metas = extract_all_layer_metas(&extents, hidden, moe_ni)?;
-        let routing_profile = layer_paths
-            .first()
-            .and_then(|(_, p)| p.parent())
-            .and_then(RoutingProfile::load_from_dir);
-        let has_profile = routing_profile.is_some();
-        let (prewarm_count, gpu_synced_slot) = prewarm_l1_boot(
-            dev,
-            &extents,
-            &qos_boot,
-            &l1_slab,
-            &mut l1_cache,
-            &l2_slab,
-            &mut metas,
-            experts_per_layer,
-            routing_profile.as_ref(),
-        )?;
-
-        // Keep `DualQosEngine` alive only if runtime topology uses L3 NVMe; drop it on FullL2 to
-        // free io_uring threads/buffers after boot load!
+        // Keep `DualQosEngine` alive only if runtime topology uses L3 NVMe; drop it on FullL2 /
+        // SplitUva to free io_uring threads/buffers after boot load!
         let runtime_qos = if plan.topology.uses_l3_nvme() {
             Some(qos_boot)
         } else {
@@ -352,13 +449,14 @@ impl MoeTierManager {
             None
         };
 
-        // 4. Allocate Tideway sequential prefill pipeline (1x or 2x whole-layer VRAM staging).
-        let prefill = TidewayPrefillPipe::new(
+        // 4. Allocate Tideway sequential prefill pipeline (1x or 2x VRAM staging; cold-only on SplitUva!).
+        let prefill = TidewayPrefillPipe::new_with_l1(
             dev,
             arena,
             &extents,
             runtime_qos.clone(),
             Arc::clone(&l2_slab),
+            Some(&l1_slab),
             plan.prefill_vram_bufs,
         )?;
 
@@ -368,8 +466,30 @@ impl MoeTierManager {
             ExpertSplitMode::Off => false,
             ExpertSplitMode::Auto => !is_uma && is_swiglu3 && plan.l1_bytes < (6u64 << 30),
         };
-        let mut cold_cpu_policy =
-            ColdExpertCpuPolicy::resolve(opts.cold_cpu_mode, is_uma, plan.topology);
+        let async_pager = match pager_init_opt {
+            Some(p_init) => match AsyncExpertPager::spawn(
+                dev,
+                Arc::clone(&l1_slab),
+                Arc::clone(&l2_slab),
+                p_init,
+            ) {
+                Ok(pager) => Some(pager),
+                Err(e) => {
+                    crate::reprintln!("[moe-tier] warning: AsyncExpertPager init failed ({e:#}); keeping static SplitUva");
+                    None
+                }
+            },
+            None => None,
+        };
+        let pager_host_sink = async_pager.as_ref().map(|p| p.host_miss_sink());
+
+        let mut cold_cpu_policy = ColdExpertCpuPolicy::resolve_with_hw(
+            opts.cold_cpu_mode,
+            is_uma,
+            plan.topology,
+            measured_pcie_h2d_gbs,
+            initial_l1_hit_prior,
+        );
         // Live CPU cold-expert co-execution requires Swiglu3, hidden <= CPU_COLD_MAX_HIDDEN, and the
         // model's `pw_v5_tables.bin` LUT loaded in host RAM (~8 KiB).
         let cpu_cold_init = if cold_cpu_policy.enabled
@@ -385,7 +505,7 @@ impl MoeTierManager {
                 match MappedCpuColdBuf::alloc(dev) {
                     Ok(buf) => Some((Arc::new(buf), cold_cpu_policy, lut_f32)),
                     Err(e) => {
-                        eprintln!("[moe-tier] warning: MappedCpuColdBuf alloc failed ({e:#}); cold-cpu disabled");
+                        crate::reprintln!("[moe-tier] warning: MappedCpuColdBuf alloc failed ({e:#}); cold-cpu disabled");
                         cold_cpu_policy.enabled = false;
                         cold_cpu_policy.disabled_reason = "alloc-failed";
                         None
@@ -417,11 +537,12 @@ impl MoeTierManager {
             experts_per_layer,
             opts.verify_xxh64,
             lookahead_auto_gate,
+            measured_pcie_h2d_gbs,
+            pager_host_sink,
             cpu_cold_init,
         )?;
 
-        let lookahead_enabled = opts.lookahead.is_enabled();
-        let initial_l1_ratio = (plan.l1_slots as f64) / (total_keys.max(1) as f64);
+        let lookahead_enabled = opts.lookahead.is_enabled() && plan.topology.uses_doorbell();
         let spec_gov = OffloadSpecGovernor::new(
             opts.spec_gov,
             plan.topology,
@@ -430,14 +551,29 @@ impl MoeTierManager {
             experts_per_layer,
             top_k,
             slot_stride_bytes,
-            initial_l1_ratio,
+            initial_l1_hit_prior,
         );
+        let pager_desc = match &async_pager {
+            Some(p) => {
+                let st = p.stats();
+                format!(
+                    " | paged-experts=on(pin={},dyn={})",
+                    st.pinned_slots, st.dynamic_slots
+                )
+            }
+            None => String::new(),
+        };
 
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let pcie_desc = if !is_uma {
+            format!(" | pcie_h2d={measured_pcie_h2d_gbs:.1} GB/s")
+        } else {
+            String::new()
+        };
         let io_desc = calibrated_prof
             .map(|p| {
                 format!(
-                    "{}, {:.2} GB/s seq, p99={:.0} us",
+                    "{}, {:.2} GB/s seq, p99={:.0} us{pcie_desc}",
                     p.tier_label, p.seq_gbs, p.rand_p99_us
                 )
             })
@@ -458,11 +594,11 @@ impl MoeTierManager {
         };
         println!(
             "  [moe-tier] active ({}){} | L1={:.2} GiB ({}/{} experts, {}, prewarmed {}{}) | \
-             L2={:.2} GiB | Tideway={}x ({:.2} GiB) | lookahead={} | spec-gov={}{}{} | IO=[{}] | boot {:.2}s",
+             L2={:.2} GiB | Tideway={}x ({:.2} GiB) | lookahead={} | spec-gov={}{}{}{} | IO=[{}] | boot {:.2}s",
             plan.topology.label(),
             ep_desc,
             gib(l1_slab.total_bytes()),
-            plan.l1_slots,
+            prewarm_count.max(plan.l1_slots),
             total_keys,
             if l1_slab.is_vmm() { "VMM-2MiB" } else { "cudaMalloc" },
             prewarm_count,
@@ -474,6 +610,7 @@ impl MoeTierManager {
             if spec_gov.is_enabled() { "on" } else { "off" },
             split_desc,
             cold_cpu_desc,
+            pager_desc,
             io_desc,
             t0.elapsed().as_secs_f32(),
         );
@@ -487,6 +624,7 @@ impl MoeTierManager {
             l1_slab,
             l2_slab,
             doorbell,
+            async_pager,
             prefill,
             spec_gov,
         });
@@ -509,8 +647,13 @@ impl MoeTierManager {
     }
 
     #[inline]
+    pub fn uses_doorbell(&self) -> bool {
+        self.plan.topology.uses_doorbell()
+    }
+
+    #[inline]
     pub fn lookahead_enabled(&self) -> bool {
-        self.lookahead_enabled
+        self.lookahead_enabled && self.uses_doorbell()
     }
 
     /// Resolved discrete-only `x86_64` AVX-512/AVX2 cold-expert CPU co-execution policy
@@ -551,23 +694,46 @@ impl MoeTierManager {
         self.doorbell.cpu_cold_dev_ptr()
     }
 
+    /// Total `u32` words of `L1VramSlab` when `DiscreteSplitUva` is active (`0` on doorbell topologies),
+    /// enabling `tfq5_tier_doorbell_cpu_b` to identify live cold UVA misses (`up_word_offs >= split_l1_words`)
+    /// and fast-exit in `< 0.3 us` without ringing the doorbell when `u_cold <= 1`.
+    #[inline]
+    pub fn split_uva_l1_words(&self) -> u64 {
+        if matches!(self.plan.topology, TierTopology::DiscreteSplitUva) {
+            self.l1_slab.total_bytes() / 4
+        } else {
+            0
+        }
+    }
+
     #[inline]
     pub fn spec_gov(&self) -> &OffloadSpecGovernor {
         &self.spec_gov
+    }
+
+    #[inline]
+    fn merged_hit_counters(&self) -> DoorbellStats {
+        let mut db = self.doorbell.counters();
+        if let Some(p) = &self.async_pager {
+            let ps = p.stats();
+            db.l1_hits = db.l1_hits.saturating_add(ps.l1_hits);
+            db.l1_misses = db.l1_misses.saturating_add(ps.uva_misses);
+        }
+        db
     }
 
     /// Record a completed speculative verification round (works identically at `T > 0` and `T == 0`).
     #[inline]
     pub fn observe_spec_round(&self, accepted: usize, drafted: usize) {
         self.spec_gov
-            .observe_round(accepted, drafted, self.doorbell.counters());
+            .observe_round(accepted, drafted, self.merged_hit_counters());
     }
 
     /// Extra per-active-expert cost (ms, summed across all MoE layers) for `DWarp-v2` / `BudgetSpec`.
     #[inline]
     pub fn extra_ms_per_active_expert(&self) -> f32 {
         self.spec_gov
-            .extra_ms_per_active_expert(self.doorbell.counters())
+            .extra_ms_per_active_expert(self.merged_hit_counters())
     }
 
     /// Recommend optimal speculative draft depth `K* in 0..=max_k` for `active_lanes` (`1..=32`).
@@ -600,6 +766,57 @@ impl MoeTierManager {
     #[inline]
     pub fn doorbell_dev_ptr(&self) -> u64 {
         self.doorbell.dev_ptr()
+    }
+
+    /// Bind uploaded device addresses of `{gt,up,dn}_word_offs` for `tier_pos` so the Two-Zone
+    /// `AsyncExpertPager` can promote topic-hot experts into Zone 2 in the background.
+    #[inline]
+    pub fn bind_layer_word_offs(&self, tier_pos: usize, gt_dev: u64, up_dev: u64, dn_dev: u64) {
+        if let Some(p) = &self.async_pager {
+            p.bind_layer_word_offs(tier_pos, gt_dev, up_dev, dn_dev);
+        }
+    }
+
+    /// Returns `(ring_dev_ptr, l1_total_words, slot_stride_words, pinned_slots, layer_meta_packed)`
+    /// when Two-Zone Async Paged Experts is active on `tier_pos`.
+    #[inline]
+    pub fn paged_observe_args(
+        &self,
+        tier_pos: usize,
+        e_local: usize,
+    ) -> Option<(u64, u64, u32, u32, u32)> {
+        self.async_pager
+            .as_ref()
+            .map(|p| p.observe_launch_args(tier_pos, e_local))
+    }
+
+    pub fn async_pager_stats(&self) -> Option<AsyncPagerStats> {
+        self.async_pager.as_ref().map(|p| p.stats())
+    }
+
+    /// Launch the `< 0.6 us` non-blocking Two-Zone Async Paged Experts GPU observer directly onto
+    /// `stream` when `AsyncExpertPager` is active (`no-op` otherwise; 100% CUDA-graph-capturable).
+    #[inline]
+    pub fn launch_paged_observe_on_stream(
+        &self,
+        stream: cu::CUstream,
+        tier_pos: usize,
+        e_local: usize,
+        tile_experts_dev: u64,
+        total_tiles_dev: u64,
+        up_word_offs_dev: u64,
+    ) -> Result<()> {
+        if let Some(p) = &self.async_pager {
+            p.launch_observe_on_stream(
+                stream,
+                tier_pos,
+                e_local,
+                tile_experts_dev,
+                total_tiles_dev,
+                up_word_offs_dev,
+            )?;
+        }
+        Ok(())
     }
 
     /// Eager-mode doorbell drain invariant (never synchronizes during CUDA graph capture or replay):
@@ -654,7 +871,7 @@ impl MoeTierManager {
     }
 
     pub fn stats(&self) -> MoeTierStatsSnapshot {
-        let db = self.doorbell.counters();
+        let db = self.merged_hit_counters();
         MoeTierStatsSnapshot {
             topology: self.plan.topology,
             l1_slots: self.plan.l1_slots,
@@ -672,6 +889,26 @@ impl MoeTierManager {
 
 impl Drop for MoeTierManager {
     fn drop(&mut self) {
+        if let Some(ps) = self.async_pager_stats() {
+            let p_tot = ps.l1_hits + ps.uva_misses;
+            if p_tot > 0 || ps.promotions > 0 {
+                let p_pct = if p_tot > 0 {
+                    100.0 * (ps.l1_hits as f64) / (p_tot as f64)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "  [moe-tier] paged-experts summary | L1 hit={:.1}% ({}/{}) | promotions={} ({:.2} GiB async H2D, pin={}, dyn={})",
+                    p_pct,
+                    ps.l1_hits,
+                    p_tot,
+                    ps.promotions,
+                    ps.bytes_paged as f64 / (1u64 << 30) as f64,
+                    ps.pinned_slots,
+                    ps.dynamic_slots,
+                );
+            }
+        }
         let s = self.stats();
         let tot = s.doorbell.l1_hits + s.doorbell.l1_misses;
         if tot > 0 || s.prefill.layers_streamed > 0 {
@@ -894,6 +1131,292 @@ fn extract_all_layer_metas(
     Ok(out)
 }
 
+/// Populate static [`TierTopology::DiscreteSplitUva`] at boot:
+/// - Ranks all `(tier_pos, expert)` pairs globally by [`RoutingProfile`] (or round-robin fallback).
+/// - Streams each layer's `.tffp5` file ONCE sequentially at full NVMe bandwidth, uploading hot
+///   experts directly into `L1VramSlab` and copying ONLY the remaining cold experts contiguously
+///   into mapped UVA Host DDR (`MappedHostBuf`), then evicting `.tffp5` OS page cache so 0 B of
+///   file cache duplicates Host RAM!
+/// - Writes permanent, immutable `{gt,up,dn}_word_offs[e]` for BOTH hot (L1) and cold (UVA) experts.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn load_split_uva_boot(
+    dev: &Arc<CudaDevice>,
+    extents: &Tfp5ExpertExtentTable,
+    layer_paths: &[(usize, PathBuf)],
+    qos: &DualQosEngine,
+    l1_slab: &L1VramSlab,
+    l1_cache: &mut S3FifoCache,
+    metas: &mut [MoeTierLayerMeta],
+    experts_per_layer: usize,
+    profile: Option<&RoutingProfile>,
+    avail_host_for_l2: u64,
+) -> Result<(
+    Vec<SplitColdLayer>,
+    usize,
+    Vec<u32>,
+    f64,
+    Option<AsyncPagerInit>,
+)> {
+    let num_layers = extents.layers.len();
+    let total_keys = num_layers * experts_per_layer;
+    let l1_total_bytes = l1_slab.total_bytes() as usize;
+    let stride_b = l1_slab.slot_stride_bytes() as u64;
+    let mut total_moe_aligned_b = 0u64;
+    let mut min_expert_aligned_b = usize::MAX;
+    for l in &extents.layers {
+        for ext in &l.experts {
+            let al = ext.aligned_len as usize;
+            total_moe_aligned_b += al as u64;
+            min_expert_aligned_b = min_expert_aligned_b.min(al);
+        }
+    }
+    if min_expert_aligned_b == usize::MAX {
+        min_expert_aligned_b = DIRECT_ALIGN;
+    }
+    let has_cold_spill = total_moe_aligned_b > (l1_total_bytes as u64);
+    let base_cold_est_b = total_moe_aligned_b.saturating_sub(l1_total_bytes as u64);
+    // Leave 64 MiB alignment margin in Host RAM estimation when sizing Zone-2 backing slots.
+    let host_margin_b = 64u64 << 20;
+    let extra_host_slots = (avail_host_for_l2
+        .saturating_sub(base_cold_est_b)
+        .saturating_sub(host_margin_b)
+        / stride_b.max(1)) as usize;
+    let dynamic_slots = if has_cold_spill && l1_slab.num_slots() >= 256 {
+        let want_dyn = (l1_slab.num_slots() / 4).clamp(64, 2048);
+        let eff = want_dyn.min(extra_host_slots).min(PAGED_MAX_SLOTS);
+        if eff >= 64 { eff } else { 0 }
+    } else {
+        0
+    };
+    let mut gpu_synced_slot = vec![NOT_SYNCED_SLOT; total_keys];
+
+    let ranked = if let Some(prof) = profile {
+        let layer_ids: Vec<usize> = extents.layers.iter().map(|l| l.layer_idx).collect();
+        let ep_e0 = extents.layers.first().map_or(0, |l| l.ep_e0);
+        prof.ranked_hot_experts_ep_range(&layer_ids, experts_per_layer, ep_e0)
+    } else {
+        let mut v = Vec::with_capacity(total_keys);
+        for e in 0..experts_per_layer {
+            for li in 0..num_layers {
+                v.push((li, e));
+            }
+        }
+        v
+    };
+
+    // Physical layout inside `L1VramSlab`:
+    // - Zone 2 (`0 .. dynamic_slots * slot_stride_bytes`): fixed-stride dynamic paging slots
+    //   `phys_slot in 0 .. dynamic_slots`, prewarmed at boot AND backed in `SplitColdLayer.buf`.
+    // - Zone 1 (`dynamic_slots * slot_stride_bytes .. l1_total_bytes`): variable-rate tightly
+    //   byte-packed pinned hot-core experts (`0` internal rate-padding waste on variable-rate packs!).
+    let mut zone1_cursor = dynamic_slots * l1_slab.slot_stride_bytes();
+    let mut pinned_l1_byte_offs: Vec<Vec<Option<u64>>> =
+        vec![vec![None; experts_per_layer]; num_layers];
+    let mut zone2_l1_slots: Vec<Vec<Option<usize>>> =
+        vec![vec![None; experts_per_layer]; num_layers];
+    let mut zone2_initial_keys: Vec<u32> = Vec::with_capacity(dynamic_slots);
+    let mut pinned_count = 0usize;
+    let mut warmed = 0usize;
+
+    for &(li, e) in &ranked {
+        let len = align_up_usize(extents.layers[li].experts[e].aligned_len as usize, 256);
+        let key = (li * experts_per_layer + e) as ExpertKey;
+        if zone1_cursor + len <= l1_total_bytes {
+            pinned_l1_byte_offs[li][e] = Some(zone1_cursor as u64);
+            zone1_cursor += len;
+            pinned_count += 1;
+            warmed += 1;
+        } else if zone2_initial_keys.len() < dynamic_slots {
+            let z2_slot = zone2_initial_keys.len();
+            zone2_l1_slots[li][e] = Some(z2_slot);
+            zone2_initial_keys.push(key);
+            if let Some(s) = l1_cache.prewarm_unpinned(key) {
+                gpu_synced_slot[key as usize] = s as u32;
+            }
+            warmed += 1;
+        } else if l1_total_bytes.saturating_sub(zone1_cursor) < min_expert_aligned_b {
+            break;
+        }
+    }
+
+    let hot_mass = if let Some(prof) = profile {
+        let layer_ids: Vec<usize> = extents.layers.iter().map(|l| l.layer_idx).collect();
+        let ep_e0 = extents.layers.first().map_or(0, |l| l.ep_e0);
+        prof.ranked_hot_experts_with_mass(&layer_ids, experts_per_layer, ep_e0, warmed)
+            .1
+    } else {
+        (warmed as f64) / (total_keys.max(1) as f64)
+    };
+
+    // Stream one layer at a time via Ring B bulk read into a single reusable host staging buffer,
+    // dispatching hot experts asynchronously to `L1VramSlab` on `s_h2d` while packing non-Zone-1
+    // experts contiguously into that layer's `MappedHostBuf` (`0` duplicate file cache, fast boot!).
+    let mut max_span = DIRECT_ALIGN;
+    let mut spans = Vec::with_capacity(num_layers);
+    for li in 0..num_layers {
+        let (off, len) = compute_layer_span(extents, li)?;
+        max_span = max_span.max(len);
+        spans.push((off, len));
+    }
+    let mut stage = PinnedHostBuf::alloc(dev, max_span, true)?;
+    let s_h2d = H2dStream::new(dev)?;
+    let l1_base = l1_slab.base_ptr();
+    let mut split_layers = Vec::with_capacity(num_layers);
+    let mut pager_entries: Vec<Option<PagedColdEntry>> = if dynamic_slots > 0 {
+        vec![None; total_keys]
+    } else {
+        Vec::new()
+    };
+
+    for li in 0..num_layers {
+        let (span_off, span_len) = spans[li];
+        let layer_ext = &extents.layers[li];
+        unsafe {
+            qos.submit_bulk_raw(layer_ext.file_idx, span_off, span_len, stage.as_mut_ptr())?
+        }
+        .wait()?;
+
+        // Compute exact packed cold+Zone2 byte size for layer `li` (every non-Zone-1 expert gets UVA backing).
+        let mut cold_total = 0usize;
+        let mut cold_offs = vec![None; experts_per_layer];
+        for (e, ext) in layer_ext.experts.iter().enumerate() {
+            if pinned_l1_byte_offs[li][e].is_none() {
+                cold_offs[e] = Some(cold_total);
+                cold_total += align_up_usize(ext.aligned_len as usize, 256);
+            }
+        }
+        let mut cold_buf = if cold_total > 0 {
+            Some(MappedHostBuf::alloc(dev, cold_total)?)
+        } else {
+            None
+        };
+        let cold_dev_base = cold_buf.as_ref().map_or(0, |b| b.dev_ptr());
+
+        let stage_slice = stage.as_slice();
+        for (e, ext) in layer_ext.experts.iter().enumerate() {
+            let rel_off = (ext.aligned_off - span_off) as usize;
+            let len = ext.aligned_len as usize;
+            let src_bytes = &stage_slice[rel_off..rel_off + len];
+
+            // Copy every non-Zone-1 expert into `cold_buf` so both cold-tail AND dynamic Zone-2
+            // experts have a permanent, immutable fallback UVA pointer (and TidewayPrefillPipe backing).
+            let mut uva_triple = (0u64, 0u64, 0u64);
+            if let Some(c_off) = cold_offs[e] {
+                let cb = cold_buf.as_mut().unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_bytes.as_ptr(),
+                        cb.as_mut_ptr().add(c_off),
+                        len,
+                    );
+                }
+                let exp_dev = cold_dev_base + (c_off as u64);
+                if ext.n_mats == 2 {
+                    uva_triple = (
+                        0,
+                        uva_word_off(l1_base, exp_dev + ext.mats[0].buf_byte_off as u64),
+                        uva_word_off(l1_base, exp_dev + ext.mats[1].buf_byte_off as u64),
+                    );
+                } else {
+                    uva_triple = (
+                        uva_word_off(l1_base, exp_dev + ext.mats[0].buf_byte_off as u64),
+                        uva_word_off(l1_base, exp_dev + ext.mats[1].buf_byte_off as u64),
+                        uva_word_off(l1_base, exp_dev + ext.mats[2].buf_byte_off as u64),
+                    );
+                }
+                if dynamic_slots > 0 {
+                    let key = li * experts_per_layer + e;
+                    pager_entries[key] = Some(PagedColdEntry {
+                        uva_gt: uva_triple.0,
+                        uva_up: uva_triple.1,
+                        uva_dn: uva_triple.2,
+                        mat_byte_offs: [
+                            ext.mats[0].buf_byte_off,
+                            ext.mats[1].buf_byte_off,
+                            if ext.n_mats >= 3 { ext.mats[2].buf_byte_off } else { 0 },
+                        ],
+                        n_mats: ext.n_mats,
+                        cold_off: c_off,
+                        aligned_len: len,
+                    });
+                }
+            }
+
+            if let Some(l1_byte_off) = pinned_l1_byte_offs[li][e] {
+                unsafe {
+                    s_h2d.htod_async(
+                        l1_slab.byte_off_dev_ptr(l1_byte_off),
+                        src_bytes.as_ptr(),
+                        len,
+                    )?;
+                }
+                if ext.n_mats == 2 {
+                    metas[li].up_word_offs[e] =
+                        l1_slab.byte_off_word_off(l1_byte_off, ext.mats[0].buf_byte_off);
+                    metas[li].dn_word_offs[e] =
+                        l1_slab.byte_off_word_off(l1_byte_off, ext.mats[1].buf_byte_off);
+                } else {
+                    metas[li].gt_word_offs[e] =
+                        l1_slab.byte_off_word_off(l1_byte_off, ext.mats[0].buf_byte_off);
+                    metas[li].up_word_offs[e] =
+                        l1_slab.byte_off_word_off(l1_byte_off, ext.mats[1].buf_byte_off);
+                    metas[li].dn_word_offs[e] =
+                        l1_slab.byte_off_word_off(l1_byte_off, ext.mats[2].buf_byte_off);
+                }
+            } else if let Some(slot) = zone2_l1_slots[li][e] {
+                unsafe {
+                    s_h2d.htod_async(l1_slab.slot_dev_ptr(slot), src_bytes.as_ptr(), len)?;
+                }
+                if ext.n_mats == 2 {
+                    metas[li].up_word_offs[e] = l1_slab.slot_word_off(slot, ext.mats[0].buf_byte_off);
+                    metas[li].dn_word_offs[e] = l1_slab.slot_word_off(slot, ext.mats[1].buf_byte_off);
+                } else {
+                    metas[li].gt_word_offs[e] = l1_slab.slot_word_off(slot, ext.mats[0].buf_byte_off);
+                    metas[li].up_word_offs[e] = l1_slab.slot_word_off(slot, ext.mats[1].buf_byte_off);
+                    metas[li].dn_word_offs[e] = l1_slab.slot_word_off(slot, ext.mats[2].buf_byte_off);
+                }
+            } else {
+                if ext.n_mats == 2 {
+                    metas[li].up_word_offs[e] = uva_triple.1;
+                    metas[li].dn_word_offs[e] = uva_triple.2;
+                } else {
+                    metas[li].gt_word_offs[e] = uva_triple.0;
+                    metas[li].up_word_offs[e] = uva_triple.1;
+                    metas[li].dn_word_offs[e] = uva_triple.2;
+                }
+            }
+        }
+        // Wait for `s_h2d` before overwriting `stage` with layer `li + 1`!
+        s_h2d.synchronize()?;
+        if let Some((_, p)) = layer_paths.get(li) {
+            if let Ok(f) = std::fs::File::open(p) {
+                crate::cluster::evict_file_cache(&f, 0, 0);
+            }
+        }
+        split_layers.push(SplitColdLayer {
+            buf: cold_buf,
+            expert_l1_byte_offs: std::mem::take(&mut pinned_l1_byte_offs[li]),
+            expert_cold_offs: cold_offs,
+        });
+    }
+
+    let eff_dyn = zone2_initial_keys.len();
+    let pager_init = if eff_dyn >= 64 {
+        Some(AsyncPagerInit {
+            num_layers,
+            experts_per_layer,
+            pinned_count,
+            dynamic_slots: eff_dyn,
+            zone2_initial_keys,
+            entries: pager_entries,
+        })
+    } else {
+        None
+    };
+
+    Ok((split_layers, warmed, gpu_synced_slot, hot_mass, pager_init))
+}
+
 /// Pre-warm L1 experts at boot in 16-wide Ring B waves (or full-speed PCIe H2D on `DiscreteFullL2`),
 /// prioritizing globally hottest `(tier_pos, expert)` pairs from `expert_routing_profile.json` when
 /// present so token #1 opens hot! Returns `(warmed_count, gpu_synced_slot)`.
@@ -908,6 +1431,7 @@ fn prewarm_l1_boot(
     metas: &mut [MoeTierLayerMeta],
     experts_per_layer: usize,
     profile: Option<&RoutingProfile>,
+    io_prof: Option<DeviceIoProfile>,
 ) -> Result<(usize, Vec<u32>)> {
     let num_layers = extents.layers.len();
     let total_keys = num_layers * experts_per_layer;
@@ -915,12 +1439,19 @@ fn prewarm_l1_boot(
 
     let l2_is_full = l2_slab.lock().unwrap().is_full_layers();
     let stride = l1_slab.slot_stride_bytes().max(4096);
+    let fast_nvme = !crate::memwatch::is_integrated_uma()
+        && io_prof.map_or(false, |p| p.seq_gbs >= 1.5);
+    let max_prewarm_bytes = if fast_nvme {
+        8192u64 << 20
+    } else {
+        PROFILE_PREWARM_MAX_NVME_BYTES
+    };
     let target = if l2_is_full {
         l1_slab.num_slots().min(total_keys)
     } else if profile.is_some() {
-        // Profile-guided boot pre-warm: read up to ~2.5 GiB of globally hottest experts in 16-wide
-        // Ring B waves (~0.35s on Gen5 / ~0.6s on Gen4) so token #1 hits ~70–85% immediately!
-        let by_bytes = (PROFILE_PREWARM_MAX_NVME_BYTES / stride as u64) as usize;
+        // Profile-guided boot pre-warm: read up to ~2.5 GiB (or 8 GiB on discrete fast NVMe) of
+        // globally hottest experts in 16-wide Ring B waves so token #1 hits ~75–88% immediately!
+        let by_bytes = (max_prewarm_bytes / stride as u64) as usize;
         l1_slab.num_slots().min(by_bytes.max(512)).min(total_keys)
     } else {
         l1_slab.num_slots().min(512).min(total_keys)

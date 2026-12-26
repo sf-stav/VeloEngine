@@ -159,7 +159,7 @@ fn resolve_try_kv_pool_err(
 impl GpuModel {
     /// Try to build the pool for `kv_slots` slots at `stride`: reserve every
     /// full-attention layer's positional planes, then (lazy) map each slot's floor.
-    fn try_kv_pool(&self, kv_slots: usize, stride: usize, req: KvPoolRequest)
+    fn try_kv_pool(&self, kv_slots: usize, s_state_slots: usize, stride: usize, req: KvPoolRequest)
         -> anyhow::Result<Option<Box<KvPool>>>
     {
         use super::kv_pool_geom::{extent_rows, floor_extent, page_aligned_row_step,
@@ -187,7 +187,7 @@ impl GpuModel {
         // QSA indexer, `PlaneRole::Qsa` backs the unconditional pooled block plane
         // (`[kv_slots][stride/ratio][qsa_blk_bytes]`, 4.9x-9.4x smaller than legacy raw keys!).
         let qsa_bytes = kv_slots * nblk_plane * qsa_blk_bytes;
-        let geom = if self.kv_sealkv {
+        let mut geom = if self.kv_sealkv {
             let nsub = cfg.head_dim / 128;
             let usable_blocks = sealkv_max_blocks(stride);
             // Lazy only: pad the stride to whole 2 MiB pages so a fork can alias them.
@@ -288,7 +288,39 @@ impl GpuModel {
             }
             g.pool_geom()
         };
+        // On lazy VMM pools where each slot's `s_state` is an exact multiple of the 2 MiB VMM page
+        // (`32 * 128 * 128 * 4 = 2 MiB`), back `s_state` (including auxiliary `--prefix-cache`
+        // prompt/ring checkpoint slots `kv_slots..s_state_slots`) in the same lazy VMM pool so 31
+        // idle lanes AND unpopulated prefix checkpoint slots consume 0 B of physical VRAM until
+        // actively mapped (~1.82+ GiB reclaimed, unlocking `--prefix-cache` on 16 GiB discrete GPUs!).
+        let mut gdn_s_pooled = 0usize;
+        if req.mode == crate::kv_vmm::Mode::Lazy
+            && !self.tp_head_proof()
+            && s_state_slots >= kv_slots
+        {
+            for (li, lt) in cfg.layer_types.iter().enumerate() {
+                if matches!(lt, LayerType::LinearAttention) {
+                    let sb = self.gdn_s_slot_bytes(li);
+                    if sb > 0 && sb.is_multiple_of(KV_POOL_PAGE) {
+                        match vmm.reserve(s_state_slots * sb, true) {
+                            Ok(base) => {
+                                geom.push_gdn_s_plane(li, base, sb);
+                                gdn_s_pooled += 1;
+                            }
+                            Err(e) => {
+                                return resolve_try_kv_pool_err(
+                                    req.mode,
+                                    &format!("a GDN s_state plane could not be reserved ({e:#})"),
+                                    Some(&e),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         vmm.seal();
+        let mut aux_gdn = vec![req.mode == crate::kv_vmm::Mode::Full; s_state_slots];
         let floor = floor_extent(stride);
         let (mapped_rows, high_water_rows) = if req.mode == crate::kv_vmm::Mode::Full {
             (vec![stride; kv_slots], vec![stride; kv_slots])
@@ -318,6 +350,9 @@ impl GpuModel {
                 }
                 m_rows[slot] = floor;
                 hw_rows[slot] = floor;
+                if slot < aux_gdn.len() {
+                    aux_gdn[slot] = true;
+                }
             }
             (m_rows, hw_rows)
         };
@@ -327,16 +362,140 @@ impl GpuModel {
         crate::kv_vmm::MAPPED_BYTES.store(vmm.mapped_bytes() as u64, Relaxed);
         crate::kv_vmm::RESERVED_BYTES.store(vmm.reserved_bytes() as u64, Relaxed);
         crate::reprintln!(
-            "[kv-vmm] Qwen4 {} position planes on CUDA virtual memory ({}: pool {:.2} GiB, \
+            "[kv-vmm] Qwen4 {}{} position planes on CUDA virtual memory ({}: pool {:.2} GiB, \
              reserved {:.2} GiB VA, mapped {:.2} GiB, {kv_slots} lanes x {stride} rows, \
              floor {} rows/lane)",
             if self.kv_sealkv { "SealKV" } else { "row-major KV" },
+            if gdn_s_pooled > 0 { " + GDN s_state" } else { "" },
             if req.mode == crate::kv_vmm::Mode::Lazy { "lazy" } else { "full" },
             vmm.pool_bytes() as f64 / (1u64 << 30) as f64,
             vmm.reserved_bytes() as f64 / (1u64 << 30) as f64,
             vmm.mapped_bytes() as f64 / (1u64 << 30) as f64,
             extent_rows(KV_POOL_FLOOR_ROWS, stride));
-        Ok(Some(Box::new(KvPool { vmm: std::sync::Mutex::new(vmm), geom, mapped_rows, high_water_rows })))
+        Ok(Some(Box::new(KvPool {
+            vmm: std::sync::Mutex::new(vmm),
+            geom,
+            mapped_rows,
+            high_water_rows,
+            aux_gdn_mapped: std::sync::Mutex::new(aux_gdn),
+        })))
+    }
+
+    /// True when `slot`'s `s_state` pages are currently mapped (always true when `s_state` is not
+    /// lazy-VMM pooled; checks `mapped_rows` for primary KV slots `< kv_slots` and `aux_gdn_mapped`
+    /// for auxiliary `--prefix-cache` prompt/ring checkpoint slots `>= kv_slots`).
+    pub fn kv_pool_gdn_slot_mapped(&self, state: &BatchGpuState, slot: usize) -> bool {
+        if slot >= state.s_state_slots {
+            return false;
+        }
+        if !state.s_state_pooled || !self.kv_pool_lazy(state) {
+            return true;
+        }
+        let Some(p) = state.kv_pool.as_ref() else {
+            return true;
+        };
+        if slot < p.mapped_rows.len() && p.mapped_rows[slot] > 0 {
+            return true;
+        }
+        p.aux_gdn_mapped
+            .lock()
+            .unwrap()
+            .get(slot)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Ensure physical 2 MiB VMM pages are mapped for `slot`'s `PlaneRole::GdnS` planes.
+    /// Returns `false` cleanly (with zero partial leaks) if the lazy pool lacks free pages.
+    pub fn kv_pool_ensure_aux_gdn_slot(&self, state: &BatchGpuState, slot: usize) -> bool {
+        if slot >= state.s_state_slots {
+            return false;
+        }
+        if !state.s_state_pooled || !self.kv_pool_lazy(state) {
+            return true;
+        }
+        let Some(p) = state.kv_pool.as_ref() else {
+            return true;
+        };
+        if slot < p.mapped_rows.len() && p.mapped_rows[slot] > 0 {
+            return true;
+        }
+        {
+            let gm = p.aux_gdn_mapped.lock().unwrap();
+            if gm.get(slot).copied().unwrap_or(false) {
+                return true;
+            }
+        }
+        let ranges = p.geom.gdn_s_slot_ranges(slot);
+        if ranges.is_empty() {
+            return true;
+        }
+        let _ = self.dev.bind_to_thread();
+        let mut vmm = p.vmm.lock().unwrap();
+        if vmm.pages_needed_union(&ranges).unwrap_or(usize::MAX) > vmm.free_pages() {
+            return false;
+        }
+        for &(at, len) in &ranges {
+            if vmm.ensure(at, len).is_err() {
+                for &(at2, len2) in &ranges {
+                    let _ = vmm.drop_range(at2, len2);
+                }
+                crate::kv_vmm::MAPPED_BYTES.store(
+                    vmm.mapped_bytes() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                return false;
+            }
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(
+            vmm.mapped_bytes() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        drop(vmm);
+        let mut gm = p.aux_gdn_mapped.lock().unwrap();
+        if let Some(flag) = gm.get_mut(slot) {
+            *flag = true;
+        }
+        true
+    }
+
+    /// Unmap auxiliary `--prefix-cache` `PlaneRole::GdnS` pages for `slots` (`slot >= kv_slots`),
+    /// returning freed physical 2 MiB pages back to `KvVmm`.
+    pub fn kv_pool_drop_aux_gdn_slots(&self, state: &BatchGpuState, slots: &[usize]) -> usize {
+        if !state.s_state_pooled || !self.kv_pool_lazy(state) || slots.is_empty() {
+            return 0;
+        }
+        let Some(p) = state.kv_pool.as_ref() else {
+            return 0;
+        };
+        let any_mapped = {
+            let gm = p.aux_gdn_mapped.lock().unwrap();
+            slots
+                .iter()
+                .any(|&s| s >= p.mapped_rows.len() && gm.get(s).copied().unwrap_or(false))
+        };
+        if !any_mapped {
+            return 0;
+        }
+        self.sync_stream();
+        let _ = self.dev.bind_to_thread();
+        let mut freed = 0usize;
+        let mut vmm = p.vmm.lock().unwrap();
+        let mut gm = p.aux_gdn_mapped.lock().unwrap();
+        for &slot in slots {
+            if slot < p.mapped_rows.len() || !gm.get(slot).copied().unwrap_or(false) {
+                continue;
+            }
+            for (at, len) in p.geom.gdn_s_slot_ranges(slot) {
+                freed += vmm.drop_range(at, len).unwrap_or(0);
+            }
+            gm[slot] = false;
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(
+            vmm.mapped_bytes() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        freed
     }
 
     /// True when this state's positional planes are pool-backed and mapped on demand.
@@ -947,16 +1106,27 @@ impl GpuModel {
                 LayerType::LinearAttention => {
                     n_gdn += 1;
                     let conv_b = (state_slots * self.eff_conv_dim() * cfg.conv_kernel * 4) as u64;
-                    let s_b = (s_state_slots as u64).saturating_mul(self.gdn_s_slot_bytes(li) as u64);
+                    let sb = self.gdn_s_slot_bytes(li);
+                    let s_pooled = lazy_pool_bytes.is_some()
+                        && !self.tp_head_proof()
+                        && s_state_slots >= kv_slots
+                        && sb > 0
+                        && sb.is_multiple_of(super::kv_pool_geom::KV_POOL_PAGE);
+                    let s_b = if s_pooled {
+                        0
+                    } else {
+                        (s_state_slots as u64).saturating_mul(sb as u64)
+                    };
                     gdn_bytes = gdn_bytes.saturating_add(conv_b).saturating_add(s_b);
                 }
             }
         }
-        if s_state_slots < state_slots && n_gdn > 0 {
+        if s_state_slots < state_slots && n_gdn > 0 && self.gdn_forest_replay.get().is_none() {
             let conv_dim = self.eff_conv_dim() as u64;
             let lin_nh = self.eff_lin_v_heads() as u64;
-            let qkv_slab = (n_gdn as u64) * (MAX_VERIFY as u64) * conv_dim * 2;
-            let bg_slab = (n_gdn as u64) * (MAX_VERIFY as u64) * lin_nh * 2 * 4;
+            let verify_cols = MAX_VERIFY as u64;
+            let qkv_slab = (n_gdn as u64) * verify_cols * conv_dim * 2;
+            let bg_slab = (n_gdn as u64) * verify_cols * lin_nh * 2 * 4;
             let j_qkv_slab = (n_gdn as u64) * (GDN_JOURNAL_MAX_SLOTS as u64) * (GDN_JOURNAL_CAP as u64) * conv_dim * 2;
             let j_bg_slab = (n_gdn as u64) * (GDN_JOURNAL_MAX_SLOTS as u64) * (GDN_JOURNAL_CAP as u64) * lin_nh * 2 * 4;
             gdn_bytes = gdn_bytes
@@ -1014,7 +1184,7 @@ impl GpuModel {
         // non-OOM failure falls back to the stock allocation with nothing half-built, while an
         // explicit --kv-pool OOM/budget error propagates loudly.
         let kv_pool = match pool_req {
-            Some(req) => self.try_kv_pool(kv_slots, stride, req)?,
+            Some(req) => self.try_kv_pool(kv_slots, s_state_slots, stride, req)?,
             None => None,
         };
         // Unwind safety: upgraded VMM pointers must NEVER be dropped via cuMemFree if a later
@@ -1027,6 +1197,8 @@ impl GpuModel {
             sealkv_layers: Vec<Option<SealKvLayer>>,
             qsa_pool: Vec<Option<B>>,
             qsa_pool_q8: Vec<Option<cudarc::driver::CudaSlice<u8>>>,
+            s_state: Vec<Option<S>>,
+            s_state_pooled: bool,
         }
         impl Drop for VmmSliceGuard {
             fn drop(&mut self) {
@@ -1047,6 +1219,11 @@ impl GpuModel {
                 for q in self.qsa_pool_q8.iter_mut() {
                     if let Some(slice) = q.take() { std::mem::forget(slice); }
                 }
+                if self.s_state_pooled {
+                    for s in self.s_state.iter_mut() {
+                        if let Some(slice) = s.take() { std::mem::forget(slice); }
+                    }
+                }
             }
         }
         let mut guard = VmmSliceGuard {
@@ -1056,10 +1233,11 @@ impl GpuModel {
             sealkv_layers: Vec::new(),
             qsa_pool: Vec::new(),
             qsa_pool_q8: Vec::new(),
+            s_state: Vec::new(),
+            s_state_pooled: false,
         };
         let mut fa_ord = 0usize; // full-attention layer ordinal (pool plane index)
         let mut conv_state = vec![];
-        let mut s_state = vec![];
         let mut kv_mirror = vec![];
         let (sealkv_seal_end_dev, sealkv_seal_end_host) = if self.kv_sealkv {
             let init = vec![SEALKV_SINK_CAP as i32; kv_slots];
@@ -1145,7 +1323,7 @@ impl GpuModel {
                         guard.v_cache.push(Some(v_slice));
                         guard.sealkv_layers.push(None);
                     }
-                    conv_state.push(None); s_state.push(None);
+                    conv_state.push(None); guard.s_state.push(None);
                     kv_mirror.push((0..kv_slots).map(|_| None).collect());   // E2 Fix 2: allocated per slot, lazily
                     fa_ord += 1;
                 }
@@ -1169,13 +1347,22 @@ impl GpuModel {
                         let mut sv = vec![0f32; sf]; for x in &mut sv[s_n..] { *x = sent; }
                         conv_state.push(Some(self.dev.htod_sync_copy(&cv)
                             .with_context(|| format!("allocate GDN conv proof L{li} ({} B)", cf * 4))?));
-                        s_state.push(Some(self.dev.htod_sync_copy(&sv)
+                        guard.s_state.push(Some(self.dev.htod_sync_copy(&sv)
                             .with_context(|| format!("allocate GDN s proof L{li} ({} B)", sf * 4))?));
                     } else {
                         conv_state.push(Some(self.dev.alloc_zeros::<f32>(conv_n)
                             .with_context(|| format!("allocate GDN conv_state L{li} ({} B, {state_slots} slots)", conv_n * 4))?));
-                        s_state.push(Some(self.dev.alloc_zeros::<f32>(s_n)
-                            .with_context(|| format!("allocate GDN s_state L{li} ({} B, {s_state_slots} slots)", s_n * 4))?));
+                        let gdn_vmm_base = kv_pool.as_ref()
+                            .map(|p| p.geom.plane_base(super::kv_pool_geom::PlaneRole::GdnS, li))
+                            .unwrap_or(0);
+                        if gdn_vmm_base != 0 {
+                            let s_slice = unsafe { self.dev.upgrade_device_ptr::<f32>(gdn_vmm_base, s_n) };
+                            guard.s_state.push(Some(s_slice));
+                            guard.s_state_pooled = true;
+                        } else {
+                            guard.s_state.push(Some(self.dev.alloc_zeros::<f32>(s_n)
+                                .with_context(|| format!("allocate GDN s_state L{li} ({} B, {s_state_slots} slots)", s_n * 4))?));
+                        }
                     }
                     guard.k_cache.push(None); guard.v_cache.push(None);
                     guard.sealkv_layers.push(None);
@@ -1272,6 +1459,8 @@ impl GpuModel {
         let sealkv_layers = std::mem::take(&mut guard.sealkv_layers);
         let qsa_pool = std::mem::take(&mut guard.qsa_pool);
         let qsa_pool_q8 = std::mem::take(&mut guard.qsa_pool_q8);
+        let s_state = std::mem::take(&mut guard.s_state);
+        let s_state_pooled = guard.s_state_pooled;
         Ok(BatchGpuState {
             k_cache, v_cache, sealkv_layers, sealkv_seal_end_dev, sealkv_seal_end_host, kv_slots,
             conv_state, s_state, kv_mirror,
@@ -1291,6 +1480,7 @@ impl GpuModel {
             frontier_replay: (0..kv_slots).map(|_| None).collect(),
             frontier_replay_slots: 0,
             gdn_j_len: vec![0i32; state_slots],
+            s_state_pooled,
             kv_pool,
         })
     }
@@ -1301,11 +1491,46 @@ impl GpuModel {
         for opt in state.conv_state.iter_mut() {
             if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
         }
-        for opt in state.s_state.iter_mut() {
-            if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
-        }
         // Lazy: mostly unmapped VA, so no whole-plane memset; fresh pages are zero on map.
         let pool_lazy = self.kv_pool_lazy(state);
+        if state.s_state_pooled && pool_lazy {
+            if let Some(p) = state.kv_pool.as_ref() {
+                let _ = self.dev.bind_to_thread();
+                let gm = p.aux_gdn_mapped.lock().unwrap().clone();
+                for (li, opt) in state.s_state.iter().enumerate() {
+                    if let Some(s) = opt {
+                        let sb = self.gdn_s_slot_bytes(li);
+                        let base = *s.device_ptr() as u64;
+                        for (slot, &mr) in p.mapped_rows.iter().enumerate() {
+                            if mr > 0 && sb > 0 {
+                                unsafe {
+                                    let _ = cudarc::driver::sys::cuMemsetD8_v2(
+                                        (base + (slot * sb) as u64) as cudarc::driver::sys::CUdeviceptr,
+                                        0,
+                                        sb,
+                                    );
+                                }
+                            }
+                        }
+                        for (slot, &mapped) in gm.iter().enumerate().skip(p.mapped_rows.len()) {
+                            if mapped && sb > 0 {
+                                unsafe {
+                                    let _ = cudarc::driver::sys::cuMemsetD8_v2(
+                                        (base + (slot * sb) as u64) as cudarc::driver::sys::CUdeviceptr,
+                                        0,
+                                        sb,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for opt in state.s_state.iter_mut() {
+                if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
+            }
+        }
         if !pool_lazy {
             for opt in state.k_cache.iter_mut() {
                 if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
@@ -1648,6 +1873,9 @@ impl GpuModel {
         assert!(src < state.s_state_slots && dst < state.s_state_slots,
                 "copy_gdn_slot out of range: src {src} dst {dst}, state has {} GDN s_state slots ({} conv slots)",
                 state.s_state_slots, state.state_slots);
+        if !self.kv_pool_gdn_slot_mapped(state, src) || !self.kv_pool_ensure_aux_gdn_slot(state, dst) {
+            return;
+        }
         // Route through the COMPUTE stream (async) so the snapshot/restore is stream-ordered with
         // the verify/reverify GDN writes (all on self.stream) — no cross-stream race with the
         // device's default stream.
@@ -1756,15 +1984,19 @@ impl GpuModel {
     /// Wave 7 + Wave 9 (ST-ATTN-068): lazily allocate fixed-address replay & multi-round deferred
     /// GDN rank-1 journal buffers (`qkv_slab`, `bg_slab`, `j_qkv_slab`, `j_bg_slab`, `j_len_dev`,
     /// `j_descs_dev`, `append_meta`, `commit_meta`).
-    pub(super) fn gdn_forest_replay(&self) -> &GdnForestReplay {
+    pub(crate) fn gdn_forest_replay(&self) -> &GdnForestReplay {
         self.gdn_forest_replay.get_or_init(|| {
             let n_gdn = self.cfg.layer_types.iter()
                 .filter(|lt| matches!(lt, LayerType::LinearAttention))
                 .count();
             let conv_dim = self.eff_conv_dim();
             let lin_nh = self.eff_lin_v_heads();
-            let qkv_layer_stride = MAX_VERIFY * conv_dim;
-            let bg_layer_stride = MAX_VERIFY * lin_nh * 2;
+            // Always size `qkv_slab` / `bg_slab` for full `MAX_VERIFY` (256 columns) across all
+            // GPUs so multi-lane packed `DWarp` (`11..32` lanes, `65..256` columns) never falls
+            // out of `use_forest_ro` when `s_state_ro_only` (`32` `s_state` slots) is active!
+            let verify_col_cap = MAX_VERIFY;
+            let qkv_layer_stride = verify_col_cap * conv_dim;
+            let bg_layer_stride = verify_col_cap * lin_nh * 2;
             let j_qkv_layer_stride = GDN_JOURNAL_MAX_SLOTS * GDN_JOURNAL_CAP * conv_dim;
             let j_bg_layer_stride = GDN_JOURNAL_MAX_SLOTS * GDN_JOURNAL_CAP * lin_nh * 2;
             let qkv_slab = self.dev.alloc_zeros::<half::bf16>(n_gdn * qkv_layer_stride)
@@ -1807,6 +2039,7 @@ impl GpuModel {
                 commit_meta_dev,
                 commit_meta_host: std::sync::Mutex::new(vec![0i32; MAX_VERIFY * 5]),
                 n_gdn,
+                verify_col_cap,
                 qkv_layer_stride,
                 bg_layer_stride,
                 j_qkv_layer_stride,
@@ -2020,7 +2253,17 @@ impl GpuModel {
                 j_old + new_cnt >= flush_thresh
             });
 
-        for &(slot_id, t_start, new_cnt, ckpt_packed, force_flush) in lanes {
+        for &(slot_id, t_start, new_cnt, raw_ckpt_packed, force_flush) in lanes {
+            let ckpt_packed = if raw_ckpt_packed >= 0 {
+                let dst_slot = (raw_ckpt_packed & 0xFFFF) as usize;
+                if self.kv_pool_ensure_aux_gdn_slot(state, dst_slot) {
+                    raw_ckpt_packed
+                } else {
+                    -1
+                }
+            } else {
+                raw_ckpt_packed
+            };
             let j_old = state.gdn_j_len.get(slot_id).copied().unwrap_or(0) as usize;
             let can_defer = !sync_batch_flush
                 && !force_flush
@@ -2163,8 +2406,10 @@ impl GpuModel {
                 || j_new >= GDN_JOURNAL_CAP;
             if need_flush {
                 let ckpt_packed = match chunk_ckpt {
-                    Some((k_rel, dst_slot)) => (((j_old + k_rel) as i32) << 16) | (dst_slot as i32 & 0xFFFF),
-                    None => -1,
+                    Some((k_rel, dst_slot)) if self.kv_pool_ensure_aux_gdn_slot(state, dst_slot) => {
+                        (((j_old + k_rel) as i32) << 16) | (dst_slot as i32 & 0xFFFF)
+                    }
+                    _ => -1,
                 };
                 let flush_meta = [slot_id as i32, j_new as i32, 0, 0, ckpt_packed];
                 self.launch_gdn_commit_flush(state, &flush_meta, 1);
@@ -2670,6 +2915,16 @@ impl GpuModel {
             "capture_slot_prefix_snap_range: range {row_start}..{pos_len} out of 0..={kv_stride}");
         anyhow::ensure!(row_start == 0 || !self.kv_sealkv,
             "capture_slot_prefix_snap_range: partial row_start={row_start} unsupported under SealKV");
+        anyhow::ensure!(
+            self.kv_pool_gdn_slot_mapped(state, state_slot),
+            "capture_slot_prefix_snap_range: state_slot {state_slot} GdnS unmapped"
+        );
+        let mapped_rings: Vec<(usize, usize)> = ring_entries
+            .iter()
+            .copied()
+            .filter(|&(_, rs)| self.kv_pool_gdn_slot_mapped(state, rs))
+            .collect();
+        let ring_entries: &[(usize, usize)] = &mapped_rings;
         let nrows = pos_len - row_start;
         let cfg = &self.cfg;
         let nkv = self.eff_num_kv_heads();
@@ -3343,6 +3598,16 @@ impl GpuModel {
             row_start == 0 || !self.kv_sealkv,
             "capture_slot_prefix_snap_range_host: partial row_start={row_start} unsupported under SealKV"
         );
+        anyhow::ensure!(
+            self.kv_pool_gdn_slot_mapped(state, state_slot),
+            "capture_slot_prefix_snap_range_host: state_slot {state_slot} GdnS unmapped"
+        );
+        let mapped_rings: Vec<(usize, usize)> = ring_entries
+            .iter()
+            .copied()
+            .filter(|&(_, rs)| self.kv_pool_gdn_slot_mapped(state, rs))
+            .collect();
+        let ring_entries: &[(usize, usize)] = &mapped_rings;
         let cfg = &self.cfg;
         let nkv = self.eff_num_kv_heads();
         let hd = cfg.head_dim;
@@ -3589,6 +3854,9 @@ impl GpuModel {
         }
         // Carried multi-scale ring checkpoints into destination ring state slots.
         for &(dst_ring_slot, rs) in ring_restores {
+            if !self.kv_pool_ensure_aux_gdn_slot(state, dst_ring_slot) {
+                continue;
+            }
             if let Some((rslab, rchunks)) = rs.host.as_ref() {
                 let rops = self.host_blob_chunks_to_ops(state, dst_kv_slot, dst_ring_slot, kv_stride, rchunks, false)?;
                 if !rops.is_empty() {
@@ -3950,6 +4218,10 @@ impl GpuModel {
         rs: &RingStateSnap,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(dst_state_slot < state.state_slots, "restore_ring_state_snap_into: slot {dst_state_slot} oob");
+        anyhow::ensure!(
+            self.kv_pool_ensure_aux_gdn_slot(state, dst_state_slot),
+            "restore_ring_state_snap_into: insufficient kv-pool pages for GdnS slot {dst_state_slot}"
+        );
         if let Some((rslab, rchunks)) = rs.host.as_ref() {
             let rops = self.host_blob_chunks_to_ops(state, 0, dst_state_slot, 0, rchunks, false)?;
             let mut stager = self.host_kv_stager()?.lock();
@@ -4176,7 +4448,7 @@ impl GpuModel {
         } else if forced {
             max_slots.min(state.kv_slots)
         } else {
-            let avail_gb = crate::memwatch::mem_available_bytes()
+            let avail_gb = crate::memwatch::device_available_bytes()
                 .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
                 .unwrap_or(16.0);
             if avail_gb < 10.0 {

@@ -79,7 +79,7 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
         for name in ["gemm_moe_mma_fp4_fold_pdl", "gemm_moe_mma_fp4_fold", "gemm_moe_mma_fp4_fold_u4",
                      "gemm_moe_mma_fp4_fold_x2", "gemm_moe_mma_fp4_fold_rast",
                      "gemm_moe_mma_fp4_fold_lb5", "gemm_moe_mma_fp4_fold_lb4",
-                     "tfq5_moe_build_tiles_b", "tfq5_tier_doorbell_b", "tfq5_tier_down_wait_b", "tfq5_tier_prefetch_b",
+                     "tfq5_moe_build_tiles_b", "tfq5_tier_doorbell_b", "tfq5_tier_down_wait_b", "tfq5_tier_prefetch_b", "tfq5_paged_observe_b",
                      "tfq5_tier_doorbell_cpu_b", "tfq5_tier_cpu_add_bf16_b", "tfq5_moe_prep_gu_fp16_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_part_pre_b",
                      "tfq5_moe_gu_epilogue_b", "tfq5_moe_down_b", "tfq5_moe_down_part_b", "tfq5_moe_down_epilogue_b", "tfq5_moe_down_m_b", "tfq5_moe_combine_bf16_b",
                      "tfq5_moe_build_tiles_bm64_b", "tfq5_moe_gu_wide_fp8_b",

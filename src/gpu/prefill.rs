@@ -113,16 +113,21 @@ impl GpuModel {
         let pos_dev = self.dev.htod_sync_copy(&pos_i32).expect("htod pos");
         // Phase P3: prepare in-chunk multi-scale GDN/conv1d/PLE snapshot metadata ONCE before the
         // layer loop (piggybacks on the single NULL-stream synchronize right below — zero extra sync!).
-        let active_snaps: &[(usize, usize)] = if !in_chunk_snaps.is_empty()
+        let active_snaps_vec: Vec<(usize, usize)> = if !in_chunk_snaps.is_empty()
             && n >= 256
             && self.gdn_in_chunk_snap_supported()
         {
             debug_assert!(in_chunk_snaps.iter().all(|&(rl, ds)| rl >= ck && rl < n && rl % 32 == 0 && ds != slot && ds < state.state_slots));
             debug_assert!(in_chunk_snaps.windows(2).all(|w| w[0].0 < w[1].0));
             in_chunk_snaps
+                .iter()
+                .copied()
+                .filter(|&(_, ds)| self.kv_pool_ensure_aux_gdn_slot(state, ds))
+                .collect()
         } else {
-            &[]
+            Vec::new()
         };
+        let active_snaps: &[(usize, usize)] = &active_snaps_vec;
         let n_snaps = active_snaps.len();
         let snap_ends_dev: Option<cudarc::driver::CudaSlice<i32>> = if n_snaps > 0 {
             let ends: Vec<i32> = active_snaps.iter().map(|&(rl, _)| rl as i32).collect();

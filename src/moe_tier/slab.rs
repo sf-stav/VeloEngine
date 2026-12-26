@@ -13,6 +13,15 @@ pub fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
+/// Exact 64-bit `u32` word offset from `base_dev_ptr` to `target_dev_ptr` for CUDA kernels
+/// computing `base_u32 + (size_t)word_off`. Works identically whether `target_dev_ptr >= base_dev_ptr`
+/// or `target_dev_ptr < base_dev_ptr` (mod $2^{64}$) for all 4-byte-aligned UVA device pointers.
+#[inline]
+pub const fn uva_word_off(base_dev_ptr: u64, target_dev_ptr: u64) -> u64 {
+    debug_assert!(base_dev_ptr % 4 == 0 && target_dev_ptr % 4 == 0);
+    target_dev_ptr.wrapping_sub(base_dev_ptr) >> 2
+}
+
 /// Dedicated non-blocking CUDA stream (`CU_STREAM_NON_BLOCKING`) exclusively for async H2D expert
 /// transfers so expert DMA overlaps with GPU compute on `s_compute` without NULL-stream stalls.
 pub struct H2dStream {
@@ -293,12 +302,180 @@ impl L1VramSlab {
         debug_assert_eq!(mat_buf_byte_off % 4, 0);
         (slot as u64) * self.slot_stride_words + (mat_buf_byte_off / 4) as u64
     }
+
+    /// Device pointer at arbitrary 4-byte-aligned `byte_off` inside `L1VramSlab` (used by
+    /// variable-rate byte-packed Zone-1 hot-core experts).
+    #[inline]
+    pub fn byte_off_dev_ptr(&self, byte_off: u64) -> u64 {
+        debug_assert!(byte_off <= self.total_bytes());
+        self.base_ptr() + byte_off
+    }
+
+    /// 64-bit `u32` word offset from `base_ptr` to `byte_off + mat_buf_byte_off`.
+    #[inline]
+    pub fn byte_off_word_off(&self, byte_off: u64, mat_buf_byte_off: u32) -> u64 {
+        debug_assert_eq!(byte_off % 4, 0);
+        debug_assert_eq!(mat_buf_byte_off % 4, 0);
+        (byte_off + mat_buf_byte_off as u64) / 4
+    }
+}
+
+/// 4 KiB-aligned, device-mapped (`CU_MEMHOSTALLOC_DEVICEMAP`) host memory buffer exposing BOTH
+/// a CPU host slice (`as_ptr` / `as_mut_slice`) AND a direct GPU UVA pointer (`dev_ptr`) so GPU
+/// MoE kernels can stream cold-tail experts directly over PCIe in a single pass (`ld.global.cs`)
+/// with zero doorbell latency, while `TidewayPrefillPipe` DMAs the contiguous buffer via `htod_async`.
+pub struct MappedHostBuf {
+    dev: Arc<CudaDevice>,
+    host_ptr: *mut u8,
+    dev_ptr: u64,
+    len: usize,
+    mmap_len: usize,
+    via_cu_host_alloc: bool,
+}
+
+unsafe impl Send for MappedHostBuf {}
+unsafe impl Sync for MappedHostBuf {}
+
+impl MappedHostBuf {
+    pub fn alloc(dev: &Arc<CudaDevice>, len: usize) -> Result<Self> {
+        ensure!(len > 0, "MappedHostBuf::alloc(0)");
+        let alloc_len = align_up_usize(len, DIRECT_ALIGN);
+        dev.bind_to_thread()?;
+
+        // First try `cuMemHostAlloc(DEVICEMAP | PORTABLE)`.
+        let mut raw_cu: *mut std::ffi::c_void = std::ptr::null_mut();
+        let cu_flags = (cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE) as u32;
+        let r0 = unsafe { cu::cuMemHostAlloc(&mut raw_cu, alloc_len, cu_flags) };
+        if r0 == cu::CUresult::CUDA_SUCCESS && !raw_cu.is_null() {
+            let mut dptr: cu::CUdeviceptr = 0;
+            let r1 = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dptr, raw_cu, 0) };
+            if r1 == cu::CUresult::CUDA_SUCCESS && dptr != 0 {
+                return Ok(Self {
+                    dev: Arc::clone(dev),
+                    host_ptr: raw_cu as *mut u8,
+                    dev_ptr: dptr as u64,
+                    len,
+                    mmap_len: alloc_len,
+                    via_cu_host_alloc: true,
+                });
+            }
+            unsafe {
+                let _ = cu::cuMemFreeHost(raw_cu);
+            }
+        }
+
+        // Fallback: anonymous `mmap` + `MADV_HUGEPAGE` + `cuMemHostRegister(PORTABLE | DEVICEMAP)`.
+        let raw_mm = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                alloc_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_mm == libc::MAP_FAILED || raw_mm.is_null() {
+            bail!(
+                "moe_tier: MappedHostBuf mmap({alloc_len} B) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        unsafe {
+            let _ = libc::madvise(raw_mm, alloc_len, libc::MADV_HUGEPAGE);
+        }
+        let reg_flags = (cu::CU_MEMHOSTREGISTER_PORTABLE | cu::CU_MEMHOSTREGISTER_DEVICEMAP) as u32;
+        let r_reg = unsafe { cu::cuMemHostRegister_v2(raw_mm, alloc_len, reg_flags) };
+        if r_reg != cu::CUresult::CUDA_SUCCESS {
+            unsafe {
+                let _ = libc::munmap(raw_mm, alloc_len);
+            }
+            bail!("moe_tier: cuMemHostRegister(DEVICEMAP, {alloc_len} B) failed: {r_reg:?}");
+        }
+        let mut dptr: cu::CUdeviceptr = 0;
+        let r_dp = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dptr, raw_mm, 0) };
+        if r_dp != cu::CUresult::CUDA_SUCCESS || dptr == 0 {
+            unsafe {
+                let _ = cu::cuMemHostUnregister(raw_mm);
+                let _ = libc::munmap(raw_mm, alloc_len);
+            }
+            bail!("moe_tier: cuMemHostGetDevicePointer(MappedHostBuf) failed: {r_dp:?}");
+        }
+        Ok(Self {
+            dev: Arc::clone(dev),
+            host_ptr: raw_mm as *mut u8,
+            dev_ptr: dptr as u64,
+            len,
+            mmap_len: alloc_len,
+            via_cu_host_alloc: false,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.host_ptr
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.host_ptr
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> u64 {
+        self.dev_ptr
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for MappedHostBuf {
+    fn drop(&mut self) {
+        let _ = self.dev.bind_to_thread();
+        if self.via_cu_host_alloc {
+            unsafe {
+                let _ = cu::cuMemFreeHost(self.host_ptr as *mut std::ffi::c_void);
+            }
+        } else {
+            unsafe {
+                let _ = cu::cuMemHostUnregister(self.host_ptr as *mut std::ffi::c_void);
+                let _ = libc::munmap(self.host_ptr as *mut libc::c_void, self.mmap_len);
+            }
+        }
+    }
+}
+
+/// Per-layer exclusive cold-expert mapped Host DDR slab for [`TierTopology::DiscreteSplitUva`].
+/// Hot experts of the layer live permanently in [`L1VramSlab`]; cold experts are packed
+/// contiguously in `buf` (`None` if all 100% of this layer's experts landed in L1!).
+pub struct SplitColdLayer {
+    pub buf: Option<MappedHostBuf>,
+    /// `Some(l1_byte_off)` when local expert `e` resides permanently in `L1VramSlab` Zone 1.
+    pub expert_l1_byte_offs: Vec<Option<u64>>,
+    /// `Some(byte_off)` inside `buf` when local expert `e` resides in mapped Host DDR.
+    pub expert_cold_offs: Vec<Option<usize>>,
+}
+
+impl SplitColdLayer {
+    #[inline]
+    pub fn cold_bytes(&self) -> usize {
+        self.buf.as_ref().map_or(0, |b| b.len())
+    }
 }
 
 /// Discrete-GPU-only L2 Host DDR5 expert storage (NEVER allocated on GB10 UMA).
 pub enum L2HostSlab {
     /// Disabled (integrated UMA or `--expert-ram-gb 0`).
     Disabled,
+    /// Exclusive static cold-tail per-layer UVA slabs (`DiscreteSplitUva`):
+    /// - Decode & verify read hot experts from L1 VRAM and cold experts zero-copy via `buf.dev_ptr()`.
+    /// - Wide `Tideway` prefill DMAs ONLY `buf` (`cold_bytes`) into a compact VRAM staging buffer!
+    SplitColdLayers {
+        layers: Vec<SplitColdLayer>,
+    },
     /// Entire model's MoE layers stored contiguously in Host DDR5 (`DiscreteFullL2`):
     /// - Single-expert decode misses DMA directly from `layer_buf[li] + rel_off`.
     /// - Whole-layer `Tideway` prefill DMAs the entire `layer_buf[li]` in ONE `cuMemcpyHtoDAsync`.
@@ -341,6 +518,7 @@ impl L2HostSlab {
     pub fn total_bytes(&self) -> u64 {
         match self {
             Self::Disabled => 0,
+            Self::SplitColdLayers { layers } => layers.iter().map(|l| l.cold_bytes() as u64).sum(),
             Self::FullLayers { layers, .. } => layers.iter().map(|b| b.len() as u64).sum(),
             Self::CacheSlots { buf, .. } => buf.len() as u64,
         }
@@ -348,6 +526,18 @@ impl L2HostSlab {
 
     pub fn is_full_layers(&self) -> bool {
         matches!(self, Self::FullLayers { .. })
+    }
+
+    pub fn is_split_cold_layers(&self) -> bool {
+        matches!(self, Self::SplitColdLayers { .. })
+    }
+
+    #[inline]
+    pub fn split_cold_layer(&self, layer_pos: usize) -> Option<&SplitColdLayer> {
+        match self {
+            Self::SplitColdLayers { layers } => layers.get(layer_pos),
+            _ => None,
+        }
     }
 
     /// Return host pointer to a whole layer's contiguous weight buffer if `FullLayers` is active.
@@ -384,6 +574,29 @@ impl L2HostSlab {
                 }
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uva_word_off_bijection_covers_positive_and_negative_64bit_ptrs() {
+        let pairs: &[(u64, u64)] = &[
+            (0x7f00_0000_0000, 0x7f00_1234_5678),
+            (0x7f00_1234_5678, 0x7f00_0000_0000),
+            (0x7fff_8000_0000, 0x0000_1000_4000),
+            (0x0000_1000_4000, 0x7fff_8000_0000),
+            (0xffff_0000_0000_0000, 0x0000_7f00_0000_1000),
+            (0x0000_7f00_0000_1000, 0xffff_0000_0000_0000),
+        ];
+        for &(base, target) in pairs {
+            let wo = uva_word_off(base, target);
+            // Mirrors C++/CUDA `base_u32 + (size_t)wo` (64-bit unsigned `wo * 4` byte offset).
+            let reconstructed = base.wrapping_add(wo.wrapping_shl(2));
+            assert_eq!(reconstructed, target, "base={base:#x} target={target:#x} wo={wo:#x}");
         }
     }
 }

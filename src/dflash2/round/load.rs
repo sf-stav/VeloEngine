@@ -787,7 +787,7 @@ impl Df2Round {
             ctree_ctrl: dev5.alloc_zeros::<u32>(8).expect("alloc ctree_ctrl"),
             packed: None,
             dma_ring: std::sync::OnceLock::new(),
-            splitk_partials: if crate::gpu::is_high_sm_gpu() {
+            splitk_partials: if crate::gpu::is_discrete_blackwell_gpu() {
                 Some(dev5.alloc_zeros::<f32>(1024 * 2048)?)
             } else {
                 None

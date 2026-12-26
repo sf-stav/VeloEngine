@@ -362,6 +362,320 @@ impl<K: Eq + Hash + Clone, V> Drop for BoundedGraphMap<K, V> {
     }
 }
 
+/// CUDA 12.4+ / CUDA 13 driver Conditional Graph Node (`IF` / `WHILE` / `SWITCH`) FFI.
+///
+/// Resolved dynamically via `cuGetProcAddress` so compilation works against `cudarc 0.9.15`
+/// while unlocking zero-CPU-sync device-evaluated control flow inside captured CUDA Graphs.
+pub mod cond {
+    use cudarc::driver::sys;
+    use std::ffi::{c_void, CStr};
+    use std::sync::OnceLock;
+
+    pub const CU_GRAPH_NODE_TYPE_CONDITIONAL: u32 = 13;
+    pub const CU_GRAPH_COND_TYPE_IF: u32 = 0;
+    pub const CU_GRAPH_COND_TYPE_WHILE: u32 = 1;
+    pub const CU_GRAPH_COND_TYPE_SWITCH: u32 = 2;
+    pub const CU_GRAPH_COND_ASSIGN_DEFAULT: u32 = 0x1;
+    pub const CU_STREAM_SET_CAPTURE_DEPENDENCIES: u32 = 0x1;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, Default)]
+    pub struct CuGraphConditionalNodeParams {
+        pub handle: u64,
+        pub cond_type: u32,
+        pub size: u32,
+        pub ph_graph_out: *mut sys::CUgraph,
+        pub ctx: sys::CUcontext,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub union CuGraphNodeParamsUnion {
+        pub conditional: CuGraphConditionalNodeParams,
+        pub reserved1: [u64; 29],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct CuGraphNodeParams {
+        pub node_type: u32,
+        pub reserved0: [i32; 3],
+        pub u: CuGraphNodeParamsUnion,
+        pub reserved2: i64,
+    }
+
+    impl Default for CuGraphNodeParams {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
+    type FnCondHandleCreate = unsafe extern "C" fn(
+        p_handle_out: *mut u64,
+        h_graph: sys::CUgraph,
+        ctx: sys::CUcontext,
+        default_launch_value: u32,
+        flags: u32,
+    ) -> sys::CUresult;
+
+    type FnGraphAddNode = unsafe extern "C" fn(
+        ph_graph_node: *mut sys::CUgraphNode,
+        h_graph: sys::CUgraph,
+        dependencies: *const sys::CUgraphNode,
+        dependency_data: *const c_void,
+        num_dependencies: usize,
+        node_params: *mut CuGraphNodeParams,
+    ) -> sys::CUresult;
+
+    type FnBeginCaptureToGraph = unsafe extern "C" fn(
+        h_stream: sys::CUstream,
+        h_graph: sys::CUgraph,
+        dependencies: *const sys::CUgraphNode,
+        dependency_data: *const c_void,
+        num_dependencies: usize,
+        mode: sys::CUstreamCaptureMode,
+    ) -> sys::CUresult;
+
+    type FnUpdateCaptureDeps = unsafe extern "C" fn(
+        h_stream: sys::CUstream,
+        dependencies: *mut sys::CUgraphNode,
+        dependency_data: *const c_void,
+        num_dependencies: usize,
+        flags: u32,
+    ) -> sys::CUresult;
+
+    #[derive(Copy, Clone)]
+    pub struct ConditionalGraphApi {
+        cu_graph_conditional_handle_create: FnCondHandleCreate,
+        cu_graph_add_node: FnGraphAddNode,
+        cu_stream_begin_capture_to_graph: FnBeginCaptureToGraph,
+        cu_stream_update_capture_dependencies: FnUpdateCaptureDeps,
+    }
+
+    unsafe fn lookup_proc(name: &CStr, cuda_ver: i32) -> Option<*mut c_void> {
+        let mut pfn: *mut c_void = std::ptr::null_mut();
+        let r = sys::cuGetProcAddress(name.as_ptr(), &mut pfn, cuda_ver, 0);
+        if r == sys::CUresult::CUDA_SUCCESS && !pfn.is_null() {
+            Some(pfn)
+        } else {
+            None
+        }
+    }
+
+    impl ConditionalGraphApi {
+        /// Resolve CUDA 12.4+ / CUDA 13 conditional graph driver entry points once per process.
+        pub fn load() -> Option<Self> {
+            static API: OnceLock<Option<ConditionalGraphApi>> = OnceLock::new();
+            *API.get_or_init(|| unsafe {
+                let h_create = lookup_proc(c"cuGraphConditionalHandleCreate", 12040)?;
+                let add_node = lookup_proc(c"cuGraphAddNode", 12040)
+                    .or_else(|| lookup_proc(c"cuGraphAddNode_v2", 12040))?;
+                let begin_to = lookup_proc(c"cuStreamBeginCaptureToGraph", 12040)?;
+                let upd_deps = lookup_proc(c"cuStreamUpdateCaptureDependencies", 12080)
+                    .or_else(|| lookup_proc(c"cuStreamUpdateCaptureDependencies_v2", 12080))
+                    .or_else(|| lookup_proc(c"cuStreamUpdateCaptureDependencies", 11030))?;
+                Some(Self {
+                    cu_graph_conditional_handle_create: std::mem::transmute(h_create),
+                    cu_graph_add_node: std::mem::transmute(add_node),
+                    cu_stream_begin_capture_to_graph: std::mem::transmute(begin_to),
+                    cu_stream_update_capture_dependencies: std::mem::transmute(upd_deps),
+                })
+            })
+        }
+
+        fn capture_conditional_on_stream<FSet, FBody>(
+            &self,
+            main_stream: sys::CUstream,
+            cond_stream: sys::CUstream,
+            cond_type: u32,
+            default_launch_val: u32,
+            set_predicate: FSet,
+            emit_body: FBody,
+        ) -> anyhow::Result<bool>
+        where
+            FSet: FnOnce(u64) -> anyhow::Result<()>,
+            FBody: FnOnce(u64) -> anyhow::Result<()>,
+        {
+            let mut st = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+            let mut id: sys::cuuint64_t = 0;
+            let mut parent_graph: sys::CUgraph = std::ptr::null_mut();
+            let mut dp: *const sys::CUgraphNode = std::ptr::null();
+            let mut n_deps: usize = 0;
+            let r = unsafe {
+                sys::cuStreamGetCaptureInfo_v2(
+                    main_stream,
+                    &mut st,
+                    &mut id,
+                    &mut parent_graph,
+                    &mut dp,
+                    &mut n_deps,
+                )
+            };
+            anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuStreamGetCaptureInfo_v2 failed: {r:?}");
+            if st != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE || parent_graph.is_null() {
+                return Ok(false);
+            }
+
+            let mut ctx: sys::CUcontext = std::ptr::null_mut();
+            let r_ctx = unsafe { sys::cuCtxGetCurrent(&mut ctx) };
+            anyhow::ensure!(
+                r_ctx == sys::CUresult::CUDA_SUCCESS && !ctx.is_null(),
+                "cuCtxGetCurrent failed for conditional node: {r_ctx:?}"
+            );
+
+            let mut handle: u64 = 0;
+            let r_h = unsafe {
+                (self.cu_graph_conditional_handle_create)(
+                    &mut handle,
+                    parent_graph,
+                    ctx,
+                    default_launch_val,
+                    CU_GRAPH_COND_ASSIGN_DEFAULT,
+                )
+            };
+            anyhow::ensure!(
+                r_h == sys::CUresult::CUDA_SUCCESS && handle != 0,
+                "cuGraphConditionalHandleCreate failed: {r_h:?}"
+            );
+
+            // Emit the upstream predicate writer on `main_stream` before reading its capture deps.
+            set_predicate(handle)?;
+
+            let mut parent_after: sys::CUgraph = std::ptr::null_mut();
+            let mut dp_after: *const sys::CUgraphNode = std::ptr::null();
+            let mut n_deps_after: usize = 0;
+            let r2 = unsafe {
+                sys::cuStreamGetCaptureInfo_v2(
+                    main_stream,
+                    &mut st,
+                    &mut id,
+                    &mut parent_after,
+                    &mut dp_after,
+                    &mut n_deps_after,
+                )
+            };
+            anyhow::ensure!(r2 == sys::CUresult::CUDA_SUCCESS, "cuStreamGetCaptureInfo_v2(after) failed: {r2:?}");
+            let deps_vec: Vec<sys::CUgraphNode> = if n_deps_after == 0 || dp_after.is_null() {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(dp_after, n_deps_after) }.to_vec()
+            };
+
+            let mut child_graph: sys::CUgraph = std::ptr::null_mut();
+            let mut params = CuGraphNodeParams::default();
+            params.node_type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
+            params.u.conditional = CuGraphConditionalNodeParams {
+                handle,
+                cond_type,
+                size: 1,
+                ph_graph_out: &mut child_graph,
+                ctx,
+            };
+            let mut cond_node: sys::CUgraphNode = std::ptr::null_mut();
+            let deps_ptr = if deps_vec.is_empty() { std::ptr::null() } else { deps_vec.as_ptr() };
+            let r_add = unsafe {
+                (self.cu_graph_add_node)(
+                    &mut cond_node,
+                    parent_graph,
+                    deps_ptr,
+                    std::ptr::null(),
+                    deps_vec.len(),
+                    &mut params,
+                )
+            };
+            anyhow::ensure!(
+                r_add == sys::CUresult::CUDA_SUCCESS && !child_graph.is_null() && !cond_node.is_null(),
+                "cuGraphAddNode(conditional type={cond_type}) failed: {r_add:?}"
+            );
+
+            let r_upd = unsafe {
+                (self.cu_stream_update_capture_dependencies)(
+                    main_stream,
+                    &mut cond_node,
+                    std::ptr::null(),
+                    1,
+                    CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+                )
+            };
+            anyhow::ensure!(
+                r_upd == sys::CUresult::CUDA_SUCCESS,
+                "cuStreamUpdateCaptureDependencies(conditional) failed: {r_upd:?}"
+            );
+
+            let r_beg = unsafe {
+                (self.cu_stream_begin_capture_to_graph)(
+                    cond_stream,
+                    child_graph,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )
+            };
+            anyhow::ensure!(
+                r_beg == sys::CUresult::CUDA_SUCCESS,
+                "cuStreamBeginCaptureToGraph failed: {r_beg:?}"
+            );
+
+            let body_res = emit_body(handle);
+            let mut ended: sys::CUgraph = std::ptr::null_mut();
+            let r_end = unsafe { sys::cuStreamEndCapture(cond_stream, &mut ended) };
+            body_res?;
+            anyhow::ensure!(r_end == sys::CUresult::CUDA_SUCCESS, "cuStreamEndCapture(cond child) failed: {r_end:?}");
+            Ok(true)
+        }
+
+        /// Capture a CUDA 13 `IF` node onto `main_stream`: `set_predicate(handle)` sets `handle != 0`
+        /// when `emit_body()` should execute inside the child graph captured on `cond_stream`.
+        /// Returns `Ok(false)` when `main_stream` is not actively capturing.
+        pub fn capture_if_on_stream<FSet, FBody>(
+            &self,
+            main_stream: sys::CUstream,
+            cond_stream: sys::CUstream,
+            set_predicate: FSet,
+            emit_body: FBody,
+        ) -> anyhow::Result<bool>
+        where
+            FSet: FnOnce(u64) -> anyhow::Result<()>,
+            FBody: FnOnce() -> anyhow::Result<()>,
+        {
+            self.capture_conditional_on_stream(
+                main_stream,
+                cond_stream,
+                CU_GRAPH_COND_TYPE_IF,
+                0,
+                set_predicate,
+                |_| emit_body(),
+            )
+        }
+
+        /// Capture a CUDA 13 `WHILE` node onto `main_stream`: `set_predicate(handle)` sets the initial
+        /// continue predicate, and `emit_body(handle)` populates the loop body captured on `cond_stream`.
+        /// Returns `Ok(false)` when `main_stream` is not actively capturing.
+        pub fn add_while_node<FSet, FBody>(
+            &self,
+            main_stream: sys::CUstream,
+            cond_stream: sys::CUstream,
+            default_launch_val: u32,
+            set_predicate: FSet,
+            emit_body: FBody,
+        ) -> anyhow::Result<bool>
+        where
+            FSet: FnOnce(u64) -> anyhow::Result<()>,
+            FBody: FnOnce(u64) -> anyhow::Result<()>,
+        {
+            self.capture_conditional_on_stream(
+                main_stream,
+                cond_stream,
+                CU_GRAPH_COND_TYPE_WHILE,
+                default_launch_val,
+                set_predicate,
+                emit_body,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +775,26 @@ mod tests {
         let mut dropped = take_destroyed();
         dropped.sort_unstable();
         assert_eq!(dropped, vec![101, 103, 104]);
+    }
+
+    #[test]
+    fn cond_abi_struct_layout() {
+        assert_eq!(std::mem::size_of::<cond::CuGraphConditionalNodeParams>(), 32);
+        assert_eq!(std::mem::align_of::<cond::CuGraphConditionalNodeParams>(), 8);
+        assert_eq!(std::mem::size_of::<cond::CuGraphNodeParams>(), 256);
+        assert_eq!(std::mem::align_of::<cond::CuGraphNodeParams>(), 8);
+        assert_eq!(std::mem::offset_of!(cond::CuGraphNodeParams, u), 16);
+        assert_eq!(std::mem::offset_of!(cond::CuGraphNodeParams, reserved2), 248);
+        let z = cond::CuGraphNodeParams::default();
+        assert_eq!(z.node_type, 0);
+        assert_eq!(z.reserved2, 0);
+    }
+
+    #[test]
+    fn cond_api_resolves_when_cuda_initialized() {
+        if cudarc::driver::result::init().is_ok() {
+            let api = cond::ConditionalGraphApi::load();
+            assert!(api.is_some(), "expected CUDA 12.4+/13 conditional graph driver symbols");
+        }
     }
 }

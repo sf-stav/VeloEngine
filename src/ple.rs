@@ -759,20 +759,176 @@ impl PleUringReader {
     }
 }
 
-/// SSD-resident PLE table: reads misses via `tier_io` `O_DIRECT` + `io_uring` `READ_FIXED` when
-/// supported on the backing NVMe, falling back seamlessly to multi-threaded `pread`.
+/// Fixed-size 4-way set-associative flat row cache for [`PleSsd`] and [`PleBf16Ssd`].
+/// Eliminates per-miss `Vec`/heap allocations and avoids `HashMap::clear()` mass eviction cliffs.
+struct PleFlatCache {
+    set_mask: usize,
+    rec_bytes: usize,
+    tags: Vec<i64>,
+    clock: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl PleFlatCache {
+    const WAYS: usize = 4;
+
+    fn new(capacity_rows: usize, rec_bytes: usize) -> Self {
+        let raw_sets = (capacity_rows.max(Self::WAYS) / Self::WAYS).next_power_of_two();
+        let total_slots = raw_sets * Self::WAYS;
+        Self {
+            set_mask: raw_sets - 1,
+            rec_bytes,
+            tags: vec![-1i64; total_slots],
+            clock: vec![0u8; raw_sets],
+            data: vec![0u8; total_slots * rec_bytes],
+        }
+    }
+
+    #[inline]
+    fn set_of(&self, row: i64) -> usize {
+        ((row as u64).wrapping_mul(SPLITMIX_GAMMA) as usize) & self.set_mask
+    }
+
+    #[inline]
+    fn get_into(&self, row: i64, dst: &mut [u8]) -> bool {
+        let rb = self.rec_bytes;
+        let base = self.set_of(row) * Self::WAYS;
+        for w in 0..Self::WAYS {
+            if self.tags[base + w] == row {
+                let off = (base + w) * rb;
+                dst[..rb].copy_from_slice(&self.data[off..off + rb]);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, row: i64, src: &[u8]) {
+        let rb = self.rec_bytes;
+        let set = self.set_of(row);
+        let base = set * Self::WAYS;
+        for w in 0..Self::WAYS {
+            if self.tags[base + w] == row {
+                let off = (base + w) * rb;
+                self.data[off..off + rb].copy_from_slice(&src[..rb]);
+                return;
+            }
+        }
+        for w in 0..Self::WAYS {
+            if self.tags[base + w] < 0 {
+                self.tags[base + w] = row;
+                let off = (base + w) * rb;
+                self.data[off..off + rb].copy_from_slice(&src[..rb]);
+                return;
+            }
+        }
+        let victim = (self.clock[set] as usize) & (Self::WAYS - 1);
+        self.clock[set] = ((victim + 1) & (Self::WAYS - 1)) as u8;
+        self.tags[base + victim] = row;
+        let off = (base + victim) * rb;
+        self.data[off..off + rb].copy_from_slice(&src[..rb]);
+    }
+}
+
+/// Read-only file-backed `mmap(PROT_READ, MAP_SHARED)` + `MADV_RANDOM` for discrete-GPU PLE tables.
+/// Consumes 0 B anonymous/pinned `Committed_AS`, lets Linux cache hot PLE pages in all spare Host
+/// RAM automatically, and turns cached gathers into zero-syscall `memcpy`s!
+struct PleReadMmap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PleReadMmap {}
+unsafe impl Sync for PleReadMmap {}
+
+impl PleReadMmap {
+    fn try_map(file: &std::fs::File, len: usize) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return None;
+        }
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED || raw.is_null() {
+            return None;
+        }
+        unsafe {
+            // 72..256 B random n-gram hash lookups: suppress wasteful 128 KiB sequential readahead.
+            let _ = libc::madvise(raw, len, libc::MADV_RANDOM);
+        }
+        Some(Self {
+            ptr: raw as *mut u8,
+            len,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    fn prefetch_rows(&self, misses: &[(usize, i64)], rb: usize) {
+        if misses.len() < 24 {
+            return;
+        }
+        const PAGE: usize = 4096;
+        for &(_, r) in misses {
+            let off = (r as usize).saturating_mul(rb);
+            if off + rb <= self.len {
+                let p0 = off & !(PAGE - 1);
+                let p1 = ((off + rb + PAGE - 1) & !(PAGE - 1)).min(self.len);
+                if p1 > p0 {
+                    unsafe {
+                        let _ = libc::madvise(
+                            self.ptr.add(p0) as *mut libc::c_void,
+                            p1 - p0,
+                            libc::MADV_WILLNEED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PleReadMmap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// SSD-resident PLE table:
+/// - On integrated UMA (GB10): reads misses via `tier_io` `O_DIRECT` + `io_uring` `READ_FIXED` so
+///   unified memory is never consumed by file page cache.
+/// - On discrete GPUs (RTX Blackwell): uses zero-commit file-backed `mmap(PROT_READ)` (`MADV_RANDOM`
+///   + batch `MADV_WILLNEED`) so Linux caches hot PLE pages across all spare Host RAM with zero syscalls!
 pub struct PleSsd {
     file: std::fs::File,
     /// Actual backing file path (local NVMe staged cache path when auto-staged from NAS/HDD, else `meta.file`).
     pub backing_path: std::path::PathBuf,
     pub meta: PleTableMeta,
-    /// Reads in flight per gather: one thread per `rows_per_thread` records (fallback path).
+    /// Reads in flight per gather: one thread per `rows_per_thread` records (wide-prefill / fallback path).
     threads: usize,
-    /// Optional `O_DIRECT` + `io_uring` `READ_FIXED` batch reader (local NVMe fast path).
+    /// Discrete-GPU zero-commit read-only `mmap` view (`None` on integrated UMA).
+    mmap: Option<PleReadMmap>,
+    /// Integrated-UMA `O_DIRECT` + `io_uring` `READ_FIXED` batch reader (`None` on discrete GPUs).
     uring: Option<parking_lot::Mutex<PleUringReader>>,
-    /// Optional application-level cache of the last records (row -> record, first `record_bytes` valid).
-    cache: parking_lot::Mutex<HashMap<i64, [u8; 128]>>,
-    cache_cap: usize,
+    /// 4-way set-associative flat application cache (zero `clear()` cliffs, zero heap churn).
+    cache: parking_lot::Mutex<PleFlatCache>,
     pub stats: parking_lot::Mutex<PleSsdStats>,
 }
 
@@ -794,13 +950,28 @@ impl PleSsd {
         };
         let threads = crate::opts::var(crate::opt!("ple-ssd-threads")).ok().and_then(|v| v.parse().ok()).unwrap_or(32usize).max(1);
         let cache_cap = crate::opts::var(crate::opt!("ple-ssd-cache-rows")).ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 18);
-        let uring = if meta.record_bytes <= 4096 {
+        let is_uma = crate::memwatch::is_integrated_uma();
+        let mmap = if !is_uma {
+            PleReadMmap::try_map(&file, total_bytes as usize)
+        } else {
+            None
+        };
+        let uring = if mmap.is_none() && meta.record_bytes <= 4096 {
             PleUringReader::try_open(&backing_path, 64).map(parking_lot::Mutex::new)
         } else {
             None
         };
-        Ok(Self { file, backing_path, meta, threads, uring, cache: parking_lot::Mutex::new(HashMap::new()), cache_cap,
-                  stats: parking_lot::Mutex::new(PleSsdStats::default()) })
+        let cache = parking_lot::Mutex::new(PleFlatCache::new(cache_cap, meta.record_bytes));
+        Ok(Self {
+            file,
+            backing_path,
+            meta,
+            threads,
+            mmap,
+            uring,
+            cache,
+            stats: parking_lot::Mutex::new(PleSsdStats::default()),
+        })
     }
 
     /// Read the records for `rows` into `out` (`rows.len() * meta.record_bytes` bytes), in order.
@@ -814,15 +985,44 @@ impl PleSsd {
         {
             let c = self.cache.lock();
             for (i, &r) in rows.iter().enumerate() {
-                if let Some(rec) = c.get(&r) { out[i * rb..(i + 1) * rb].copy_from_slice(&rec[..rb]); hits += 1; }
-                else { misses.push((i, r)); }
+                if c.get_into(r, &mut out[i * rb..(i + 1) * rb]) {
+                    hits += 1;
+                } else {
+                    misses.push((i, r));
+                }
             }
         }
-        // 2. Read misses via tier_io O_DIRECT + io_uring READ_FIXED when active, else pread fan-out.
+        // 2. Read misses via discrete zero-syscall `mmap` (when active), UMA `O_DIRECT` `io_uring`, or `pread`.
         if !misses.is_empty() {
             let total = self.meta.total_rows as i64;
             for &(_, r) in &misses { anyhow::ensure!(r >= 0 && r < total, "PLE row {r} out of range [0,{total})"); }
-            if let Some(ref u) = self.uring {
+            if let Some(ref mm) = self.mmap {
+                mm.prefetch_rows(&misses, rb);
+                let src = mm.as_slice();
+                if misses.len() <= 64 {
+                    for &(i, r) in &misses {
+                        let s0 = (r as usize) * rb;
+                        out[i * rb..(i + 1) * rb].copy_from_slice(&src[s0..s0 + rb]);
+                    }
+                } else {
+                    let nthr = self.threads.min(8).min(misses.len());
+                    let per = misses.len().div_ceil(nthr);
+                    let out_ptr = out.as_mut_ptr() as usize;
+                    std::thread::scope(|sc| {
+                        for chunk in misses.chunks(per) {
+                            sc.spawn(move || {
+                                for &(i, r) in chunk {
+                                    let s0 = (r as usize) * rb;
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb)
+                                    };
+                                    dst.copy_from_slice(&src[s0..s0 + rb]);
+                                }
+                            });
+                        }
+                    });
+                }
+            } else if let Some(ref u) = self.uring {
                 u.lock().read_misses(&self.file, &misses, rb, out)?;
             } else {
                 let nthr = self.threads.min(misses.len());
@@ -848,17 +1048,438 @@ impl PleSsd {
                 for r in res { r?; }
             }
             let mut c = self.cache.lock();
-            if c.len() + misses.len() > self.cache_cap { c.clear(); }
             for &(i, r) in &misses {
-                let mut rec = [0u8; 128];
-                rec[..rb].copy_from_slice(&out[i * rb..(i + 1) * rb]);
-                c.insert(r, rec);
+                c.insert(r, &out[i * rb..(i + 1) * rb]);
             }
         }
         let mut s = self.stats.lock();
         s.gathers += 1; s.rows += rows.len() as u64; s.cache_hits += hits;
         s.read_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
+    }
+}
+
+/// Maximum PLE records handled in one CUDA-graphed [`PleDoorbellWorker`] call (`MAX_VERIFY * 16 = 2048`).
+pub const PLE_DOORBELL_MAX_RECS: usize = 2048;
+
+/// Cacheline-separated mapped host-device PLE SSD doorbell header (`sizeof == 16512` B, matching
+/// `struct PleSsdDoorbell` in `13_gdn_rollback_fp8_ple.cuh` byte-for-byte!).
+/// Followed immediately at byte `16512` by `resp_bytes[PLE_DOORBELL_MAX_RECS * max_rec_bytes]`.
+#[repr(C, align(64))]
+pub struct PleSsdDoorbellHdr {
+    pub req_seq: std::sync::atomic::AtomicU64,
+    pub gpu_seq: u64,
+    pub n_req: std::sync::atomic::AtomicU32,
+    pub rec_bytes: std::sync::atomic::AtomicU32,
+    pub cache_dev_ptr: u64,
+    pub cache_set_mask: u32,
+    pub cache_entry_u32: u32,
+    pub _pad0: [u32; 6],
+
+    pub ack_seq: std::sync::atomic::AtomicU64,
+    pub abort_flag: std::sync::atomic::AtomicU32,
+    pub _pad1: [u32; 13],
+
+    pub req_ids: [i64; PLE_DOORBELL_MAX_RECS],
+}
+
+const _: () = assert!(std::mem::size_of::<PleSsdDoorbellHdr>() == 16_512);
+const _: () = assert!(std::mem::offset_of!(PleSsdDoorbellHdr, cache_dev_ptr) == 24);
+const _: () = assert!(std::mem::offset_of!(PleSsdDoorbellHdr, cache_set_mask) == 32);
+const _: () = assert!(std::mem::offset_of!(PleSsdDoorbellHdr, cache_entry_u32) == 36);
+const _: () = assert!(std::mem::offset_of!(PleSsdDoorbellHdr, ack_seq) == 64);
+const _: () = assert!(std::mem::offset_of!(PleSsdDoorbellHdr, req_ids) == 128);
+
+/// 64-bit SplitMix finalizer matching `ple_ssd_cache_set` in `13_gdn_rollback_fp8_ple.cuh` bit-for-bit.
+#[inline]
+pub fn ple_gpu_cache_hash(row: u64, set_mask: u32) -> (usize, usize) {
+    let mut h = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (((h as u32) & set_mask) as usize, ((h >> 32) as usize) & 3)
+}
+
+/// 4-way set-associative GPU-readable PLE row cache over a flat byte buffer (`MappedHostBuf` in
+/// production, or `Vec<u64>` in unit tests). Each entry holds `[i64 tag = row_id + 1 (0 = empty) | rec_bytes]`
+/// padded to an even number of `u32` words (`entry_u32 * 4` is 8-byte aligned).
+///
+/// Mutated ONLY by `PleDoorbellWorker` while `ple_ssd_doorbell_b` spins on `ack_seq`, so GPU reads
+/// and CPU inserts are strictly separated by system-scope acquire/release barriers (`0` data race).
+pub(crate) struct PleGpuCacheOps {
+    set_mask: u32,
+    entry_u32: usize,
+    rec_bytes: usize,
+    inserts: u64,
+}
+
+impl PleGpuCacheOps {
+    pub(crate) fn new(num_rows_pow2: usize, rec_bytes: usize) -> Option<Self> {
+        if num_rows_pow2 < 16 || !num_rows_pow2.is_power_of_two() || rec_bytes < 4 || rec_bytes % 4 != 0 {
+            return None;
+        }
+        let num_sets = num_rows_pow2 / 4;
+        if num_sets < 4 || !num_sets.is_power_of_two() || num_sets > (u32::MAX as usize) {
+            return None;
+        }
+        let entry_u32 = (2 + (rec_bytes / 4) + 1) & !1;
+        Some(Self {
+            set_mask: (num_sets - 1) as u32,
+            entry_u32,
+            rec_bytes,
+            inserts: 0,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn total_bytes(&self) -> usize {
+        ((self.set_mask as usize) + 1) * 4 * self.entry_u32 * 4
+    }
+
+    #[inline]
+    pub(crate) unsafe fn probe_into(&self, base_ptr: *const u8, row: i64, out: &mut [u8]) -> bool {
+        if row < 0 || out.len() != self.rec_bytes {
+            return false;
+        }
+        let want_tag = row + 1;
+        let (set_idx, _) = ple_gpu_cache_hash(row as u64, self.set_mask);
+        let entry_bytes = self.entry_u32 * 4;
+        let set_base = base_ptr.add(set_idx * 4 * entry_bytes);
+        for way in 0..4usize {
+            let e_ptr = set_base.add(way * entry_bytes);
+            let tag = *(e_ptr as *const i64);
+            if tag == want_tag {
+                std::ptr::copy_nonoverlapping(e_ptr.add(8), out.as_mut_ptr(), self.rec_bytes);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) unsafe fn insert(&mut self, base_ptr: *mut u8, row: i64, rec: &[u8]) {
+        if row < 0 || rec.len() != self.rec_bytes {
+            return;
+        }
+        let want_tag = row + 1;
+        let (set_idx, way_hint) = ple_gpu_cache_hash(row as u64, self.set_mask);
+        let entry_bytes = self.entry_u32 * 4;
+        let set_base = base_ptr.add(set_idx * 4 * entry_bytes);
+        let mut empty_way: Option<usize> = None;
+        for way in 0..4usize {
+            let e_ptr = set_base.add(way * entry_bytes);
+            let tag = *(e_ptr as *const i64);
+            if tag == want_tag {
+                return;
+            }
+            if tag == 0 && empty_way.is_none() {
+                empty_way = Some(way);
+            }
+        }
+        let victim = empty_way.unwrap_or_else(|| {
+            let w = (way_hint.wrapping_add(self.inserts as usize)) & 3;
+            self.inserts = self.inserts.wrapping_add(1);
+            w
+        });
+        let dst_entry = set_base.add(victim * entry_bytes);
+        std::ptr::copy_nonoverlapping(rec.as_ptr(), dst_entry.add(8), self.rec_bytes);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        *(dst_entry as *mut i64) = want_tag;
+    }
+}
+
+struct MappedPleGpuCache {
+    buf: crate::moe_tier::slab::MappedHostBuf,
+    ops: PleGpuCacheOps,
+    num_rows: usize,
+}
+
+impl MappedPleGpuCache {
+    fn try_alloc(
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        num_rows_pow2: usize,
+        rec_bytes: usize,
+    ) -> Option<Self> {
+        let ops = PleGpuCacheOps::new(num_rows_pow2, rec_bytes)?;
+        let total = ops.total_bytes();
+        let mut buf = crate::moe_tier::slab::MappedHostBuf::alloc(dev, total).ok()?;
+        unsafe {
+            std::ptr::write_bytes(buf.as_mut_ptr(), 0, total);
+        }
+        Some(Self {
+            buf,
+            ops,
+            num_rows: num_rows_pow2,
+        })
+    }
+}
+
+struct MappedPleDoorbell {
+    dev: std::sync::Arc<cudarc::driver::CudaDevice>,
+    raw_ptr: *mut u8,
+    dev_ptr: u64,
+    resp_cap_bytes: usize,
+}
+
+unsafe impl Send for MappedPleDoorbell {}
+unsafe impl Sync for MappedPleDoorbell {}
+
+impl MappedPleDoorbell {
+    fn alloc(
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        max_rec_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        use cudarc::driver::sys as cu;
+        dev.bind_to_thread()?;
+        let resp_cap_bytes = PLE_DOORBELL_MAX_RECS
+            .checked_mul(max_rec_bytes.max(128))
+            .ok_or_else(|| anyhow::anyhow!("MappedPleDoorbell size overflow"))?;
+        let total_bytes = std::mem::size_of::<PleSsdDoorbellHdr>() + resp_cap_bytes;
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let flags = (cu::CU_MEMHOSTALLOC_DEVICEMAP | cu::CU_MEMHOSTALLOC_PORTABLE) as u32;
+        let r0 = unsafe { cu::cuMemHostAlloc(&mut raw, total_bytes, flags) };
+        anyhow::ensure!(
+            r0 == cu::CUresult::CUDA_SUCCESS && !raw.is_null(),
+            "cuMemHostAlloc(MappedPleDoorbell, {total_bytes} B) failed: {r0:?}"
+        );
+        unsafe {
+            std::ptr::write_bytes(raw as *mut u8, 0, total_bytes);
+        }
+        let mut dptr: cu::CUdeviceptr = 0;
+        let r1 = unsafe { cu::cuMemHostGetDevicePointer_v2(&mut dptr, raw, 0) };
+        if r1 != cu::CUresult::CUDA_SUCCESS || dptr == 0 {
+            unsafe {
+                let _ = cu::cuMemFreeHost(raw);
+            }
+            anyhow::bail!("cuMemHostGetDevicePointer(MappedPleDoorbell) failed: {r1:?}");
+        }
+        Ok(Self {
+            dev: std::sync::Arc::clone(dev),
+            raw_ptr: raw as *mut u8,
+            dev_ptr: dptr as u64,
+            resp_cap_bytes,
+        })
+    }
+
+    #[inline]
+    fn hdr(&self) -> &PleSsdDoorbellHdr {
+        unsafe { &*(self.raw_ptr as *const PleSsdDoorbellHdr) }
+    }
+
+    #[inline]
+    fn hdr_mut(&self) -> &mut PleSsdDoorbellHdr {
+        unsafe { &mut *(self.raw_ptr as *mut PleSsdDoorbellHdr) }
+    }
+
+    #[inline]
+    unsafe fn resp_mut(&self, nbytes: usize) -> &mut [u8] {
+        debug_assert!(nbytes <= self.resp_cap_bytes);
+        std::slice::from_raw_parts_mut(
+            self.raw_ptr.add(std::mem::size_of::<PleSsdDoorbellHdr>()),
+            nbytes,
+        )
+    }
+}
+
+impl Drop for MappedPleDoorbell {
+    fn drop(&mut self) {
+        let _ = self.dev.bind_to_thread();
+        unsafe {
+            let _ = cudarc::driver::sys::cuMemFreeHost(self.raw_ptr as *mut std::ffi::c_void);
+        }
+    }
+}
+
+/// Backing gather source serviced by [`PleDoorbellWorker`] inside captured CUDA graphs.
+pub enum PleDoorbellSource {
+    Nvfp4Ssd(std::sync::Arc<PleSsd>),
+    Nvfp4Host(std::sync::Arc<PleHostBuf>),
+    Bf16Ssd(std::sync::Arc<PleBf16Ssd>),
+    Bf16Host(std::sync::Arc<PleHostBuf>),
+    Fp8Ssd {
+        ssd: std::sync::Arc<PleBf16Ssd>,
+        scale: f32,
+    },
+    Fp8Host {
+        buf: std::sync::Arc<PleHostBuf>,
+        scale: f32,
+    },
+}
+
+/// Host paging worker servicing `ple_ssd_doorbell_b` so SSD and pageable Host-RAM PLE tables run
+/// 100% inside captured decode and `DWarp-v2` verify CUDA graphs (`decode_graphs_supported() == true`).
+pub struct PleDoorbellWorker {
+    db: std::sync::Arc<MappedPleDoorbell>,
+    gpu_cache_info: Option<(usize, usize)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thr: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleDoorbellWorker {
+    pub fn spawn(
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        max_out_rec_bytes: usize,
+        source: PleDoorbellSource,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_gpu_cache(dev, max_out_rec_bytes, source, 0)
+    }
+
+    pub fn spawn_with_gpu_cache(
+        dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+        max_out_rec_bytes: usize,
+        source: PleDoorbellSource,
+        gpu_cache_rows: usize,
+    ) -> anyhow::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let db = std::sync::Arc::new(MappedPleDoorbell::alloc(dev, max_out_rec_bytes)?);
+        let mut gpu_cache = if gpu_cache_rows >= 16 {
+            MappedPleGpuCache::try_alloc(dev, gpu_cache_rows, max_out_rec_bytes)
+        } else {
+            None
+        };
+        let gpu_cache_info = gpu_cache.as_ref().map(|c| {
+            let h = db.hdr_mut();
+            h.cache_dev_ptr = c.buf.dev_ptr();
+            h.cache_set_mask = c.ops.set_mask;
+            h.cache_entry_u32 = c.ops.entry_u32 as u32;
+            (c.num_rows, c.ops.total_bytes())
+        });
+        std::sync::atomic::fence(Ordering::Release);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let db_c = std::sync::Arc::clone(&db);
+        let stop_c = std::sync::Arc::clone(&stop);
+        let thr = std::thread::Builder::new()
+            .name("ple-ssd-db".into())
+            .spawn(move || {
+                let mut last_seq = 0u64;
+                let mut last_active = std::time::Instant::now();
+                let mut fp8_tmp: Vec<u8> = Vec::new();
+                while !stop_c.load(Ordering::Relaxed) {
+                    let hdr = db_c.hdr();
+                    let req = hdr.req_seq.load(Ordering::Acquire);
+                    if req != last_seq {
+                        last_active = std::time::Instant::now();
+                        last_seq = req;
+                        let nrec = (hdr.n_req.load(Ordering::Relaxed) as usize)
+                            .min(PLE_DOORBELL_MAX_RECS);
+                        let rb_out = hdr.rec_bytes.load(Ordering::Relaxed) as usize;
+                        let ids = &hdr.req_ids[..nrec];
+                        let total_out = nrec.saturating_mul(rb_out);
+                        if total_out == 0 || total_out > db_c.resp_cap_bytes {
+                            hdr.abort_flag.store(1, Ordering::Release);
+                            hdr.ack_seq.store(req, Ordering::Release);
+                            continue;
+                        }
+                        let dst = unsafe { db_c.resp_mut(total_out) };
+                        let res: anyhow::Result<()> = match &source {
+                            PleDoorbellSource::Nvfp4Ssd(ssd) => ssd.gather(ids, dst),
+                            PleDoorbellSource::Nvfp4Host(ram) => ram.gather(ids, dst),
+                            PleDoorbellSource::Bf16Ssd(ssd) => ssd.gather(ids, dst),
+                            PleDoorbellSource::Bf16Host(ram) => ram.gather(ids, dst),
+                            PleDoorbellSource::Fp8Ssd { ssd, scale } => {
+                                let raw_rb = ssd.meta.record_bytes;
+                                fp8_tmp.resize(nrec * raw_rb, 0);
+                                ssd.gather(ids, &mut fp8_tmp).map(|()| {
+                                    let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst);
+                                    for (o, &b) in dst_u16.iter_mut().zip(fp8_tmp.iter()) {
+                                        *o = half::bf16::from_f32(
+                                            crate::quant::e4m3_to_f32(b) * (*scale),
+                                        )
+                                        .to_bits();
+                                    }
+                                })
+                            }
+                            PleDoorbellSource::Fp8Host { buf, scale } => {
+                                let raw_rb = buf.record_bytes;
+                                fp8_tmp.resize(nrec * raw_rb, 0);
+                                buf.gather(ids, &mut fp8_tmp).map(|()| {
+                                    let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst);
+                                    for (o, &b) in dst_u16.iter_mut().zip(fp8_tmp.iter()) {
+                                        *o = half::bf16::from_f32(
+                                            crate::quant::e4m3_to_f32(b) * (*scale),
+                                        )
+                                        .to_bits();
+                                    }
+                                })
+                            }
+                        };
+                        match res {
+                            Ok(()) => {
+                                if let Some(ref mut gc) = gpu_cache {
+                                    if rb_out == gc.ops.rec_bytes {
+                                        let base = gc.buf.as_mut_ptr();
+                                        for (k, &row_id) in ids.iter().enumerate() {
+                                            unsafe {
+                                                gc.ops.insert(
+                                                    base,
+                                                    row_id,
+                                                    &dst[k * rb_out..(k + 1) * rb_out],
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                crate::reprintln!("[ple-ssd-db] FATAL gather error: {e:#}");
+                                hdr.abort_flag.store(1, Ordering::Release);
+                            }
+                        }
+                        std::sync::atomic::fence(Ordering::Release);
+                        hdr.ack_seq.store(req, Ordering::Release);
+                        continue;
+                    }
+                    if last_active.elapsed() < std::time::Duration::from_millis(2) {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+                drop(gpu_cache);
+            })
+            .map_err(|e| anyhow::anyhow!("spawn ple-ssd-db failed: {e}"))?;
+        Ok(Self {
+            db,
+            gpu_cache_info,
+            stop,
+            thr: Some(thr),
+        })
+    }
+
+    #[inline]
+    pub fn gpu_cache_info(&self) -> Option<(usize, usize)> {
+        self.gpu_cache_info
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> u64 {
+        self.db.dev_ptr
+    }
+
+    /// Synchronize `compute_stream` ONLY when running eagerly (not inside CUDA graph capture),
+    /// preventing subsequent eager `cuMemAlloc` driver calls from holding the submit lock while
+    /// `ple_ssd_doorbell_b` awaits host acknowledgment.
+    #[inline]
+    pub fn drain_if_eager(&self, compute_stream: cudarc::driver::sys::CUstream) {
+        use cudarc::driver::sys as cu;
+        let mut cap_status = cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        let is_cap = unsafe { cu::cuStreamIsCapturing(compute_stream, &mut cap_status) }
+            == cu::CUresult::CUDA_SUCCESS
+            && cap_status != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        if !is_cap {
+            unsafe {
+                let _ = cu::cuStreamSynchronize(compute_stream);
+            }
+        }
+    }
+}
+
+impl Drop for PleDoorbellWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.thr.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1421,5 +2042,51 @@ mod tests {
 
         crate::opts::set(crate::opt!("ple-local-cache"), "auto");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ple_gpu_cache_4way_exact_roundtrip_and_collision_rotation() {
+        let rb = 72usize; // Qwen4-35B-A3B NVFP4 PLE record bytes (18 u32s -> entry_u32 = 20 -> 80 B)
+        let mut ops = PleGpuCacheOps::new(64, rb).expect("64-row 4-way cache (16 sets)");
+        assert_eq!(ops.entry_u32, 20);
+        assert_eq!(ops.set_mask, 15);
+        assert_eq!(ops.total_bytes(), 64 * 80);
+
+        let mut backing_u64 = vec![0u64; ops.total_bytes() / 8];
+        let base_ptr = backing_u64.as_mut_ptr() as *mut u8;
+        let mut out = vec![0u8; rb];
+
+        // Row 0 (`want_tag == 1`) must NOT falsely match empty (`tag == 0`), then must hit bit-identically.
+        assert!(unsafe { !ops.probe_into(base_ptr, 0, &mut out) });
+        let rec0: Vec<u8> = (0..rb).map(|i| (i as u8).wrapping_mul(13).wrapping_add(7)).collect();
+        unsafe { ops.insert(base_ptr, 0, &rec0) };
+        assert!(unsafe { ops.probe_into(base_ptr, 0, &mut out) });
+        assert_eq!(out, rec0);
+
+        // Duplicate insert of row 0 must be idempotent and not consume another way.
+        unsafe { ops.insert(base_ptr, 0, &rec0) };
+        assert!(unsafe { ops.probe_into(base_ptr, 0, &mut out) });
+        assert_eq!(out, rec0);
+
+        // Find 4 distinct rows mapping to the exact same set (`set == 3`) and verify all 4 ways coexist!
+        let mut same_set_rows = Vec::new();
+        for cand in 1u64..10_000 {
+            if ple_gpu_cache_hash(cand, ops.set_mask).0 == 3 {
+                same_set_rows.push(cand as i64);
+                if same_set_rows.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set_rows.len(), 4);
+        for (idx, &r) in same_set_rows.iter().enumerate() {
+            let rec: Vec<u8> = (0..rb).map(|b| ((idx * 53 + b * 7 + 1) & 0xff) as u8).collect();
+            unsafe { ops.insert(base_ptr, r, &rec) };
+        }
+        for (idx, &r) in same_set_rows.iter().enumerate() {
+            let expect: Vec<u8> = (0..rb).map(|b| ((idx * 53 + b * 7 + 1) & 0xff) as u8).collect();
+            assert!(unsafe { ops.probe_into(base_ptr, r, &mut out) }, "way {idx} row {r} must hit");
+            assert_eq!(out, expect);
+        }
     }
 }

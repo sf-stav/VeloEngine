@@ -56,6 +56,8 @@ pub const NC_VP_TOPS_STRIDE: usize = (6 + 2 * NC_VP_TOPS_K_LOC + 3) & !3;
 pub const NC_VP_TOPS_CHUNK_K: usize = 64;
 pub const NC_VP_TOPS_CHUNK_STRIDE: usize = (6 + 2 * NC_VP_TOPS_CHUNK_K + 3) & !3;
 pub const NC_VP_P_OUT_CAP: usize = 512;
+pub const NC_NUC_LOCAL_CAP: usize = 128;
+pub const NC_NUC_PACK_STRIDE: usize = 2 + 2 * NC_NUC_LOCAL_CAP;
 
 pub struct NemoChonkScratch {
     pub max_m: usize,
@@ -166,6 +168,8 @@ pub struct NemoChonkScratch {
     pub mx_xs: CudaSlice<u8>,             // [max_m, D_lat / 32]
     pub mx_hq: CudaSlice<u8>,             // [max_m * top_k, moe_ns]
     pub mx_hs: CudaSlice<u8>,             // [max_m * top_k, moe_ns / 32]
+    pub mx_h_bf16: Option<CudaSlice<u16>>,    // [NC_MAX_VERIFY * top_k, moe_ns] lossless ReLU^2 BF16 for col-sparse W2
+    pub mx_active_mask: Option<CudaSlice<u32>>, // [NC_MAX_VERIFY * top_k, moe_ns / 32] 1-bit W1->W2 active bits
     pub wide_cnt: CudaSlice<i32>,         // [E]
     pub wide_off: CudaSlice<i32>,         // [E + 1]
     pub wide_list: CudaSlice<i32>,        // [max_m * top_k]
@@ -186,13 +190,19 @@ pub struct NemoChonkScratch {
     pub topk_vals: CudaSlice<f32>,        // [NC_MAX_VERIFY, 64]
     pub argmax_ids: CudaSlice<i32>,       // [NC_MAX_VERIFY]
     pub argmax_vals: CudaSlice<f32>,      // [NC_MAX_VERIFY]
+    // Cauchy-Schwarz lossless Bf12 greedy LM-head workspace (`ST-SAMP-002`)
+    pub cs_norms: Option<CudaSlice<u16>>, // [ntiles, 16, 16] FP16 segment norms
+    pub cs_seed_part: CudaSlice<u64>,     // [128, 4] partial seed bests
+    pub cs_x_seg: CudaSlice<f32>,         // [4, 16] input segment norms
+    pub cs_best_u64: CudaSlice<u64>,      // [NC_MAX_VERIFY] packed (score_ord, ~id)
     pub lse_max: CudaSlice<f32>,          // [NC_MAX_VERIFY]
     pub lse_val: CudaSlice<f32>,          // [NC_MAX_VERIFY]
     pub schema_bitmask: CudaSlice<u32>,   // [(vn + 31) / 32]
     pub d_vis_pos: CudaSlice<i32>,        // [max_m]
-    // ST-SPEC-047 / ST-SAMP-014 Two-Stage Draft LM-Head shortlist scratch (`<= 512` local candidates x 32 batched lanes)
-    pub draft_cand_ids: CudaSlice<i32>,   // [NC_MAX_VERIFY * 512]
-    pub draft_cand_vals: CudaSlice<f32>,  // [NC_MAX_VERIFY * 512]
+    // ST-SPEC-047 / ST-SAMP-014 Two-Stage Draft LM-Head shortlist scratch (`<= 512 + 64` OOV candidates x 32 batched lanes)
+    pub draft_cand_ids: CudaSlice<i32>,   // [NC_MAX_VERIFY * 576]
+    pub draft_cand_vals: CudaSlice<f32>,  // [NC_MAX_VERIFY * 576]
+    pub oov_rows: CudaSlice<i32>,         // [NC_MAX_SPEC_LANES * 64] DynOOV local row IDs
 
     // ST-SAMP-017 / ST-SAMP-006 / ST-SPEC-059 / ST-SAMP-019 / ST-SAMP-020 / ST-SAMP-016 / ST-SAMP-011
     pub argmax_mb_key: CudaSlice<u64>,        // [NC_MAX_VERIFY * 32]
@@ -211,6 +221,12 @@ pub struct NemoChonkScratch {
     pub tops_norm_vals: CudaSlice<f32>,       // [NC_MAX_VERIFY * NC_VP_P_OUT_CAP]
     pub tops_norm_cnt: CudaSlice<i32>,        // [NC_MAX_VERIFY]
     pub tops_row_overflow: CudaSlice<i32>,    // [NC_MAX_VERIFY]
+    pub nuc_bins: CudaSlice<f32>,             // [NC_MAX_VERIFY * 256] ST-SAMP-020 log-histogram
+    pub nuc_rows: CudaSlice<i32>,             // [NC_MAX_VERIFY]
+    pub nuc_gmax: CudaSlice<f32>,             // [NC_MAX_VERIFY]
+    pub nuc_gse: CudaSlice<f64>,              // [NC_MAX_VERIFY]
+    pub nuc_thresh: CudaSlice<f32>,           // [NC_MAX_VERIFY]
+    pub nuc_pack: CudaSlice<f32>,             // [NC_MAX_VERIFY * NC_NUC_PACK_STRIDE]
     pub vp_temps: CudaSlice<f32>,             // [NC_MAX_VERIFY]
     pub vp_top_ps: CudaSlice<f32>,            // [NC_MAX_VERIFY]
     pub vp_min_ps: CudaSlice<f32>,            // [NC_MAX_VERIFY]
@@ -364,10 +380,20 @@ impl NemoChonkScratch {
                 Some(dev.alloc_zeros::<f32>(max_routes * (d_lat / 128))?),
                 Some(dev.alloc_zeros::<u16>(max_routes * moe_ns)?),
                 Some(dev.alloc_zeros::<f32>(max_routes * (moe_ns / 128))?),
-                Some(dev.alloc_zeros::<f32>(8 * top_k * 2 * moe_ns.max(d_lat))?),
+                Some(dev.alloc_zeros::<f32>(8 * top_k * 4 * moe_ns.max(d_lat))?),
             )
         } else {
             (None, None, None, None, None)
+        };
+        let is_mxfp4 = cfg.pack_kind == NemoChonkPackKind::Mxfp4Native;
+        let col_routes = NC_MAX_VERIFY * top_k;
+        let (mx_h_bf16, mx_active_mask) = if is_mxfp4 && moe_ns >= 32 {
+            (
+                Some(dev.alloc_zeros::<u16>(col_routes * moe_ns)?),
+                Some(dev.alloc_zeros::<u32>(col_routes * (moe_ns / 32))?),
+            )
+        } else {
+            (None, None)
         };
 
         Ok(Self {
@@ -469,6 +495,8 @@ impl NemoChonkScratch {
             mx_xs: dev.alloc_zeros::<u8>(max_m * (d_lat / 32))?,
             mx_hq: dev.alloc_zeros::<u8>(max_routes * moe_ns)?,
             mx_hs: dev.alloc_zeros::<u8>(max_routes * (moe_ns / 32).next_multiple_of(4))?,
+            mx_h_bf16,
+            mx_active_mask,
             wide_cnt: dev.alloc_zeros::<i32>(num_experts)?,
             wide_off: dev.alloc_zeros::<i32>(num_experts + 1)?,
             wide_list: dev.alloc_zeros::<i32>(max_routes)?,
@@ -487,12 +515,17 @@ impl NemoChonkScratch {
             topk_vals: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 64)?,
             argmax_ids: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             argmax_vals: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
+            cs_norms: None,
+            cs_seed_part: dev.alloc_zeros::<u64>(128 * 4)?,
+            cs_x_seg: dev.alloc_zeros::<f32>(4 * 16)?,
+            cs_best_u64: dev.alloc_zeros::<u64>(NC_MAX_VERIFY)?,
             lse_max: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             lse_val: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             schema_bitmask: dev.alloc_zeros::<u32>(shard.vn.div_ceil(32))?,
             d_vis_pos: dev.alloc_zeros::<i32>(max_m)?,
-            draft_cand_ids: dev.alloc_zeros::<i32>(NC_MAX_VERIFY * 512)?,
-            draft_cand_vals: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 512)?,
+            draft_cand_ids: dev.alloc_zeros::<i32>(NC_MAX_VERIFY * 576)?,
+            draft_cand_vals: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 576)?,
+            oov_rows: dev.htod_sync_copy(&[-1i32; NC_MAX_SPEC_LANES * 64])?,
 
             argmax_mb_key: dev.alloc_zeros::<u64>(NC_MAX_VERIFY * 32)?,
             argmax_mb_val: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 32)?,
@@ -510,6 +543,12 @@ impl NemoChonkScratch {
             tops_norm_vals: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * NC_VP_P_OUT_CAP)?,
             tops_norm_cnt: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             tops_row_overflow: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            nuc_bins: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 256)?,
+            nuc_rows: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            nuc_gmax: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
+            nuc_gse: dev.alloc_zeros::<f64>(NC_MAX_VERIFY)?,
+            nuc_thresh: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
+            nuc_pack: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * (2 + 2 * 128))?,
             vp_temps: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             vp_top_ps: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             vp_min_ps: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
@@ -536,7 +575,7 @@ impl NemoChonkScratch {
             vp_round_toks: dev.alloc_zeros::<i32>(NC_MAX_VERIFY * 8)?,
             vp_round_tok_cnts: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             reprime_src_rows: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
-            pen_hist_slots: (0..NC_MAX_VERIFY).map(|_| None).collect(),
+            pen_hist_slots: (0..NC_MAX_SPEC_LANES).map(|_| None).collect(),
             pen_hist_vn: shard.vn,
 
             batch_gdp_state_ptrs: dev.alloc_zeros::<u64>(ng.max(1) * NC_MAX_VERIFY)?,
@@ -553,10 +592,10 @@ impl NemoChonkScratch {
             batch_row_lens: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             batch_row_accept: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             eos_mask_ids: dev.alloc_zeros::<i32>(32)?,
-            tree_parents: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
-            tree_anc_masks: dev.alloc_zeros::<u32>(NC_MAX_VERIFY)?,
+            tree_parents: dev.alloc_zeros::<i32>(NC_MAX_SPEC_LANES)?,
+            tree_anc_masks: dev.alloc_zeros::<u32>(NC_MAX_SPEC_LANES)?,
             tree_save_mask: dev.alloc_zeros::<u32>(1)?,
-            tree_path_nodes: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            tree_path_nodes: dev.alloc_zeros::<i32>(NC_MAX_SPEC_LANES)?,
             tree_s_buf: dev.alloc_zeros::<f32>((16 * gdp_hn * 8192).max(1))?,
             tree_dsa_kv_ptrs: dev.alloc_zeros::<u64>(nd + 1)?,
             tree_dsa_idx_ptrs: dev.alloc_zeros::<u64>(nd + 1)?,
@@ -652,5 +691,82 @@ impl NemoChonkScratch {
             .get(slot_idx)
             .and_then(|o| o.as_ref())
             .map_or(0, dp)
+    }
+
+    /// Upload `[rings.len(), 64]` local `DynOOV` row IDs (`-1` padded) to `sc.oov_rows`.
+    pub fn upload_oov_rows(
+        &self,
+        k: &crate::nemochonk::gpu::NemoChonkKernels,
+        model: &crate::nemochonk::gpu::weights::NemoChonkModelDev,
+        rings: &[&[u32]],
+    ) -> Result<()> {
+        if rings.is_empty()
+            || model
+                .draft_head
+                .as_ref()
+                .and_then(|d| d.fr_global_mask.as_ref())
+                .is_none()
+        {
+            return Ok(());
+        }
+        let n = rings.len().min(NC_MAX_SPEC_LANES);
+        let mut flat = vec![-1i32; n * 64];
+        for (i, ring) in rings.iter().take(n).enumerate() {
+            let arr = crate::nemochonk::gpu::weights::extract_oov_local_rows(
+                ring,
+                model.shard.v0,
+                model.shard.vn,
+            );
+            flat[i * 64..(i + 1) * 64].copy_from_slice(&arr);
+        }
+        let mut dma = k.dma_ring().lock();
+        let mut up = dma.begin_upload_raw(k.stream());
+        up.push_slice(dp(&self.oov_rows), &flat)?;
+        up.commit()
+    }
+
+    /// Build `[ntiles, 16, 16]` FP16 Cauchy-Schwarz segment norms once at boot for `Bf12` `model.output` (`ST-SAMP-002`).
+    pub fn init_output_cs(
+        &mut self,
+        k: &crate::nemochonk::gpu::NemoChonkKernels,
+        model: &crate::nemochonk::gpu::weights::NemoChonkModelDev,
+    ) -> Result<()> {
+        if crate::numerics::numerics_bitwise() {
+            return Ok(());
+        }
+        if let Some(v) = crate::opts::lookup("cs-lm-head").and_then(crate::opts::get) {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false") {
+                return Ok(());
+            }
+        }
+        let crate::nemochonk::gpu::weights::NemoChonkDenseDev::Bf12 {
+            buf,
+            esc_off,
+            esc_kv,
+            e_base,
+            ntiles,
+            k: k_dim,
+            n_valid,
+        } = &model.output
+        else {
+            return Ok(());
+        };
+        if *ntiles == 0 {
+            return Ok(());
+        }
+        let norms = k.dev.alloc_zeros::<u16>(ntiles * 256)?;
+        k.bf12_build_cs_table(
+            buf.device_ptr_u64(),
+            dp(esc_off),
+            dp(esc_kv),
+            *e_base,
+            dp(&norms),
+            *k_dim,
+            *n_valid,
+            *ntiles,
+        )?;
+        k.sync()?;
+        self.cs_norms = Some(norms);
+        Ok(())
     }
 }

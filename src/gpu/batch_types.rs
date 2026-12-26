@@ -180,6 +180,8 @@ pub struct BatchGpuState {
     /// Wave 9 (ST-ATTN-068): Pending committed deferred GDN journal token counts per state slot.
     /// Zero for all slots except active forest/chain slots currently deferring S materialization.
     pub gdn_j_len: Vec<i32>,
+    /// True when `s_state` slices are upgraded pointers over `kv_pool` (`PlaneRole::GdnS`).
+    pub s_state_pooled: bool,
     /// Shared KV pool backing the positional planes (`--kv-pool lazy|full`, TP=1
     /// serving only; see `gpu::kv_pool_geom`). `Some` iff every positional slice
     /// in this state (`sealed_buf` under SealKV, `k_cache`/`v_cache` under the
@@ -202,6 +204,9 @@ pub struct KvPool {
     pub geom: super::kv_pool_geom::PoolGeom,
     pub mapped_rows: Vec<usize>,
     pub high_water_rows: Vec<usize>,
+    /// Tracks which `s_state` slots (`0..s_state_slots`, specifically aux prefix/ring checkpoint
+    /// slots `>= kv_slots`) currently have their `PlaneRole::GdnS` VMM pages mapped.
+    pub aux_gdn_mapped: std::sync::Mutex<Vec<bool>>,
 }
 
 impl KvPool {
@@ -241,6 +246,13 @@ impl Drop for BatchGpuState {
             for q in self.qsa_pool_q8.iter_mut() {
                 if let Some(slice) = q.take() {
                     std::mem::forget(slice);
+                }
+            }
+            if self.s_state_pooled {
+                for s in self.s_state.iter_mut() {
+                    if let Some(slice) = s.take() {
+                        std::mem::forget(slice);
+                    }
                 }
             }
         }

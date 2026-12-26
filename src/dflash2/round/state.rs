@@ -708,46 +708,124 @@ impl Df2Round {
         if owner >= bank.len() {
             bank.resize_with(owner + 1, || None);
         }
+        let nl = n_layers();
         let kv_elems = nkv_l * ring_stride() * head_dim();
         let kv_bytes = kv_elems * 2;
         let dr_elems = ring() * delta_rank();
-        let dr_bytes = dr_elems * 2;
+        let dr_bytes = if dwarp.is_some() { dr_elems * 2 } else { 0 };
+        let total_bytes = 2 * nl * kv_bytes + dr_bytes;
         if bank[owner].is_none() {
-            let mut ks = Vec::with_capacity(n_layers());
-            let mut vs = Vec::with_capacity(n_layers());
-            for _ in 0..n_layers() {
-                ks.push(dev.alloc_zeros::<bf16>(kv_elems).expect("alloc slot_ring k"));
-                vs.push(dev.alloc_zeros::<bf16>(kv_elems).expect("alloc slot_ring v"));
+            let prefer_host_mapped = !crate::memwatch::is_integrated_uma()
+                && crate::memwatch::device_mem_info().is_some_and(|(_, tot)| tot <= (20u64 << 30))
+                && crate::memwatch::mem_available_bytes().is_some_and(|av| av >= (2u64 << 30));
+            if prefer_host_mapped {
+                if let Ok(mbuf) = crate::moe_tier::slab::MappedHostBuf::alloc(dev, total_bytes) {
+                    bank[owner] = Some(SavedSlotRing {
+                        k_ring: Vec::new(),
+                        v_ring: Vec::new(),
+                        delta_ring: None,
+                        host_slab: None,
+                        mapped_slab: Some(mbuf),
+                        host_kv_bytes: kv_bytes,
+                        host_dr_bytes: dr_bytes,
+                        ring_len: 0,
+                    });
+                }
             }
-            let dr = if dwarp.is_some() {
-                Some(dev.alloc_zeros::<bf16>(dr_elems).expect("alloc slot_ring delta"))
-            } else {
-                None
-            };
-            bank[owner] = Some(SavedSlotRing {
-                k_ring: ks,
-                v_ring: vs,
-                delta_ring: dr,
-                host_slab: None,
-                host_kv_bytes: 0,
-                host_dr_bytes: 0,
-                ring_len: 0,
-            });
+            if bank[owner].is_none() {
+                let try_gpu = (|| -> Option<SavedSlotRing> {
+                    let mut ks = Vec::with_capacity(nl);
+                    let mut vs = Vec::with_capacity(nl);
+                    for _ in 0..nl {
+                        ks.push(dev.alloc_zeros::<bf16>(kv_elems).ok()?);
+                        vs.push(dev.alloc_zeros::<bf16>(kv_elems).ok()?);
+                    }
+                    let dr = if dwarp.is_some() {
+                        Some(dev.alloc_zeros::<bf16>(dr_elems).ok()?)
+                    } else {
+                        None
+                    };
+                    Some(SavedSlotRing {
+                        k_ring: ks,
+                        v_ring: vs,
+                        delta_ring: dr,
+                        host_slab: None,
+                        mapped_slab: None,
+                        host_kv_bytes: 0,
+                        host_dr_bytes: 0,
+                        ring_len: 0,
+                    })
+                })();
+                if let Some(ring_gpu) = try_gpu {
+                    bank[owner] = Some(ring_gpu);
+                } else if let Ok(mbuf) = crate::moe_tier::slab::MappedHostBuf::alloc(dev, total_bytes) {
+                    bank[owner] = Some(SavedSlotRing {
+                        k_ring: Vec::new(),
+                        v_ring: Vec::new(),
+                        delta_ring: None,
+                        host_slab: None,
+                        mapped_slab: Some(mbuf),
+                        host_kv_bytes: kv_bytes,
+                        host_dr_bytes: dr_bytes,
+                        ring_len: 0,
+                    });
+                } else {
+                    return;
+                }
+            }
         }
         let saved = bank[owner].as_mut().unwrap();
-        unsafe {
-            for li in 0..n_layers() {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&saved.k_ring[li]), d(&k_ring[li]), kv_bytes, stream,
-                ).expect("save slot_ring k");
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&saved.v_ring[li]), d(&v_ring[li]), kv_bytes, stream,
-                ).expect("save slot_ring v");
+        if let Some(mbuf) = &mut saved.mapped_slab {
+            let mut off = 0usize;
+            unsafe {
+                use cudarc::driver::sys as cu;
+                for li in 0..nl {
+                    let r = cu::cuMemcpyDtoHAsync_v2(
+                        mbuf.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                        d(&k_ring[li]) as cu::CUdeviceptr,
+                        kv_bytes,
+                        stream,
+                    );
+                    if r != cu::CUresult::CUDA_SUCCESS { return; }
+                    off += kv_bytes;
+                }
+                for li in 0..nl {
+                    let r = cu::cuMemcpyDtoHAsync_v2(
+                        mbuf.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                        d(&v_ring[li]) as cu::CUdeviceptr,
+                        kv_bytes,
+                        stream,
+                    );
+                    if r != cu::CUresult::CUDA_SUCCESS { return; }
+                    off += kv_bytes;
+                }
+                if let Some(dw) = dwarp {
+                    if dr_bytes > 0 {
+                        let r = cu::cuMemcpyDtoHAsync_v2(
+                            mbuf.as_mut_ptr().add(off) as *mut std::ffi::c_void,
+                            d(&dw.delta_ring) as cu::CUdeviceptr,
+                            dr_bytes,
+                            stream,
+                        );
+                        if r != cu::CUresult::CUDA_SUCCESS { return; }
+                    }
+                }
             }
-            if let (Some(dw), Some(dst_dr)) = (dwarp, &saved.delta_ring) {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(dst_dr), d(&dw.delta_ring), dr_bytes, stream,
-                ).expect("save slot_ring delta");
+        } else {
+            unsafe {
+                for li in 0..nl {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&saved.k_ring[li]), d(&k_ring[li]), kv_bytes, stream,
+                    ).expect("save slot_ring k");
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&saved.v_ring[li]), d(&v_ring[li]), kv_bytes, stream,
+                    ).expect("save slot_ring v");
+                }
+                if let (Some(dw), Some(dst_dr)) = (dwarp, &saved.delta_ring) {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(dst_dr), d(&dw.delta_ring), dr_bytes, stream,
+                    ).expect("save slot_ring delta");
+                }
             }
         }
         saved.ring_len = save_len;
@@ -791,26 +869,67 @@ impl Df2Round {
             self.save_active_ring_to_bank();
         }
         let bank = if use_prompt_snap { &self.prompt_rings } else { &self.slot_rings };
-        let saved = bank.get(phys).and_then(|o| o.as_ref())
-            .expect("activate_slot_ring_ex called without banked ring for phys");
+        let Some(saved) = bank.get(phys).and_then(|o| o.as_ref()) else {
+            self.prepare_cold_slot(phys);
+            return;
+        };
         let saved_len = saved.ring_len;
         debug_assert!(saved_len >= reuse, "banked ring_len {saved_len} < reuse {reuse}");
+        let nl = n_layers();
         let kv_bytes = self.nkv_l * ring_stride() * head_dim() * 2;
         let dr_bytes = ring() * delta_rank() * 2;
         let stream = self.stream.stream;
-        unsafe {
-            for li in 0..n_layers() {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&self.k_ring[li]), d(&saved.k_ring[li]), kv_bytes, stream,
-                ).expect("load slot_ring k");
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&self.v_ring[li]), d(&saved.v_ring[li]), kv_bytes, stream,
-                ).expect("load slot_ring v");
+        if let Some(mbuf) = &saved.mapped_slab {
+            let mut off = 0usize;
+            unsafe {
+                use cudarc::driver::sys as cu;
+                for li in 0..nl {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&self.k_ring[li]) as cu::CUdeviceptr,
+                        mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                        saved.host_kv_bytes,
+                        stream,
+                    );
+                    assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "load mapped slot_ring k failed: {r:?}");
+                    off += saved.host_kv_bytes;
+                }
+                for li in 0..nl {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&self.v_ring[li]) as cu::CUdeviceptr,
+                        mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                        saved.host_kv_bytes,
+                        stream,
+                    );
+                    assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "load mapped slot_ring v failed: {r:?}");
+                    off += saved.host_kv_bytes;
+                }
+                if let Some(dw) = &self.dwarp {
+                    if saved.host_dr_bytes > 0 {
+                        let r = cu::cuMemcpyHtoDAsync_v2(
+                            d(&dw.delta_ring) as cu::CUdeviceptr,
+                            mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                            saved.host_dr_bytes,
+                            stream,
+                        );
+                        assert_eq!(r, cu::CUresult::CUDA_SUCCESS, "load mapped slot_ring delta failed: {r:?}");
+                    }
+                }
             }
-            if let (Some(dw), Some(src_dr)) = (&self.dwarp, &saved.delta_ring) {
-                cudarc::driver::result::memcpy_dtod_async(
-                    d(&dw.delta_ring), d(src_dr), dr_bytes, stream,
-                ).expect("load slot_ring delta");
+        } else {
+            unsafe {
+                for li in 0..nl {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&self.k_ring[li]), d(&saved.k_ring[li]), kv_bytes, stream,
+                    ).expect("load slot_ring k");
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&self.v_ring[li]), d(&saved.v_ring[li]), kv_bytes, stream,
+                    ).expect("load slot_ring v");
+                }
+                if let (Some(dw), Some(src_dr)) = (&self.dwarp, &saved.delta_ring) {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        d(&dw.delta_ring), d(src_dr), dr_bytes, stream,
+                    ).expect("load slot_ring delta");
+                }
             }
         }
         self.ring_slot = Some(phys);
@@ -1100,8 +1219,9 @@ impl Df2Round {
         }
         let tdim = tap_concat_dim();
         if self.pending_taps[phys].is_none() {
-            let buf = self.dev.alloc_zeros::<bf16>(PENDING_TAP_CAP * tdim)
-                .context("alloc df2 pending_taps")?;
+            let Ok(buf) = self.dev.alloc_zeros::<bf16>(PENDING_TAP_CAP * tdim) else {
+                return Ok(false);
+            };
             self.pending_taps[phys] = Some(PendingTaps { buf, start_pos: pos, len: 0 });
         }
         let pt = self.pending_taps[phys].as_mut().unwrap();
@@ -1186,24 +1306,61 @@ impl Df2Round {
             None
         };
         let stream = self.stream.stream;
-        let (src_k, src_v, src_dr): (&[CudaSlice<bf16>], &[CudaSlice<bf16>], Option<&CudaSlice<bf16>>) = match kind {
-            0 => (&self.k_ring, &self.v_ring, self.dwarp.as_ref().map(|dw| &dw.delta_ring)),
-            1 => {
-                let s = self.slot_rings[phys].as_ref().unwrap();
-                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
-            }
-            _ => {
-                let s = self.prompt_rings[phys].as_ref().unwrap();
-                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
-            }
+        let src_saved: Option<&SavedSlotRing> = match kind {
+            0 => None,
+            1 => self.slot_rings[phys].as_ref(),
+            _ => self.prompt_rings[phys].as_ref(),
         };
-        unsafe {
-            for li in 0..n_layers() {
-                cudarc::driver::result::memcpy_dtod_async(d(&ks[li]), d(&src_k[li]), kv_bytes, stream).ok()?;
-                cudarc::driver::result::memcpy_dtod_async(d(&vs[li]), d(&src_v[li]), kv_bytes, stream).ok()?;
+        if let Some(mbuf) = src_saved.and_then(|s| s.mapped_slab.as_ref()) {
+            let _ = self.dsync();
+            let mut off = 0usize;
+            unsafe {
+                use cudarc::driver::sys as cu;
+                for li in 0..n_layers() {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&ks[li]) as cu::CUdeviceptr,
+                        mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                        kv_bytes,
+                        stream,
+                    );
+                    if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                    off += kv_bytes;
+                }
+                for li in 0..n_layers() {
+                    let r = cu::cuMemcpyHtoDAsync_v2(
+                        d(&vs[li]) as cu::CUdeviceptr,
+                        mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                        kv_bytes,
+                        stream,
+                    );
+                    if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                    off += kv_bytes;
+                }
+                if let Some(dst_d) = &dr {
+                    if dr_bytes > 0 {
+                        let r = cu::cuMemcpyHtoDAsync_v2(
+                            d(dst_d) as cu::CUdeviceptr,
+                            mbuf.as_ptr().add(off) as *const std::ffi::c_void,
+                            dr_bytes,
+                            stream,
+                        );
+                        if r != cu::CUresult::CUDA_SUCCESS { return None; }
+                    }
+                }
             }
-            if let (Some(dst_d), Some(src_d)) = (&dr, src_dr) {
-                cudarc::driver::result::memcpy_dtod_async(d(dst_d), d(src_d), dr_bytes, stream).ok()?;
+        } else {
+            let (src_k, src_v, src_dr): (&[CudaSlice<bf16>], &[CudaSlice<bf16>], Option<&CudaSlice<bf16>>) = match src_saved {
+                None => (&self.k_ring, &self.v_ring, self.dwarp.as_ref().map(|dw| &dw.delta_ring)),
+                Some(s) => (&s.k_ring, &s.v_ring, s.delta_ring.as_ref()),
+            };
+            unsafe {
+                for li in 0..n_layers() {
+                    cudarc::driver::result::memcpy_dtod_async(d(&ks[li]), d(&src_k[li]), kv_bytes, stream).ok()?;
+                    cudarc::driver::result::memcpy_dtod_async(d(&vs[li]), d(&src_v[li]), kv_bytes, stream).ok()?;
+                }
+                if let (Some(dst_d), Some(src_d)) = (&dr, src_dr) {
+                    cudarc::driver::result::memcpy_dtod_async(d(dst_d), d(src_d), dr_bytes, stream).ok()?;
+                }
             }
         }
         let _ = self.dsync();
@@ -1212,6 +1369,7 @@ impl Df2Round {
             v_ring: vs,
             delta_ring: dr,
             host_slab: None,
+            mapped_slab: None,
             host_kv_bytes: 0,
             host_dr_bytes: 0,
             ring_len: target_len,
@@ -1241,16 +1399,30 @@ impl Df2Round {
         let total = 2 * nl * kv_bytes + dr_bytes;
         let mut slab = crate::moe_tier::slab::PinnedHostBuf::alloc(&self.dev, total, true).ok()?;
         let stream = self.stream.stream;
-        let (src_k, src_v, src_dr): (&[CudaSlice<bf16>], &[CudaSlice<bf16>], Option<&CudaSlice<bf16>>) = match kind {
-            0 => (&self.k_ring, &self.v_ring, self.dwarp.as_ref().map(|dw| &dw.delta_ring)),
-            1 => {
-                let s = self.slot_rings[phys].as_ref().unwrap();
-                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
+        let src_saved: Option<&SavedSlotRing> = match kind {
+            0 => None,
+            1 => self.slot_rings[phys].as_ref(),
+            _ => self.prompt_rings[phys].as_ref(),
+        };
+        if let Some(mbuf) = src_saved.and_then(|s| s.mapped_slab.as_ref()) {
+            let _ = self.dsync();
+            unsafe {
+                std::ptr::copy_nonoverlapping(mbuf.as_ptr(), slab.as_mut_ptr(), total);
             }
-            _ => {
-                let s = self.prompt_rings[phys].as_ref().unwrap();
-                (&s.k_ring, &s.v_ring, s.delta_ring.as_ref())
-            }
+            return Some(SavedSlotRing {
+                k_ring: Vec::new(),
+                v_ring: Vec::new(),
+                delta_ring: None,
+                host_slab: Some(slab),
+                mapped_slab: None,
+                host_kv_bytes: kv_bytes,
+                host_dr_bytes: dr_bytes,
+                ring_len: target_len,
+            });
+        }
+        let (src_k, src_v, src_dr): (&[CudaSlice<bf16>], &[CudaSlice<bf16>], Option<&CudaSlice<bf16>>) = match src_saved {
+            None => (&self.k_ring, &self.v_ring, self.dwarp.as_ref().map(|dw| &dw.delta_ring)),
+            Some(s) => (&s.k_ring, &s.v_ring, s.delta_ring.as_ref()),
         };
         let mut off = 0usize;
         unsafe {
@@ -1293,6 +1465,7 @@ impl Df2Round {
             v_ring: Vec::new(),
             delta_ring: None,
             host_slab: Some(slab),
+            mapped_slab: None,
             host_kv_bytes: kv_bytes,
             host_dr_bytes: dr_bytes,
             ring_len: target_len,
@@ -1314,7 +1487,7 @@ impl Df2Round {
         let kv_bytes = self.nkv_l * ring_stride() * head_dim() * 2;
         let dr_bytes = ring() * delta_rank() * 2;
         let stream = self.stream.stream;
-        if let Some(slab) = &saved.host_slab {
+        if let Some(host_ptr) = saved.host_slab.as_ref().map(|s| s.as_ptr()).or_else(|| saved.mapped_slab.as_ref().map(|m| m.as_ptr())) {
             let nl = n_layers();
             let mut off = 0usize;
             unsafe {
@@ -1322,7 +1495,7 @@ impl Df2Round {
                 for li in 0..nl {
                     let r = cu::cuMemcpyHtoDAsync_v2(
                         d(&self.k_ring[li]) as cu::CUdeviceptr,
-                        slab.as_ptr().add(off) as *const std::ffi::c_void,
+                        host_ptr.add(off) as *const std::ffi::c_void,
                         saved.host_kv_bytes,
                         stream,
                     );
@@ -1332,7 +1505,7 @@ impl Df2Round {
                 for li in 0..nl {
                     let r = cu::cuMemcpyHtoDAsync_v2(
                         d(&self.v_ring[li]) as cu::CUdeviceptr,
-                        slab.as_ptr().add(off) as *const std::ffi::c_void,
+                        host_ptr.add(off) as *const std::ffi::c_void,
                         saved.host_kv_bytes,
                         stream,
                     );
@@ -1343,7 +1516,7 @@ impl Df2Round {
                     if saved.host_dr_bytes > 0 {
                         let r = cu::cuMemcpyHtoDAsync_v2(
                             d(&dw.delta_ring) as cu::CUdeviceptr,
-                            slab.as_ptr().add(off) as *const std::ffi::c_void,
+                            host_ptr.add(off) as *const std::ffi::c_void,
                             saved.host_dr_bytes,
                             stream,
                         );

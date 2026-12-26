@@ -179,6 +179,10 @@ pub enum PrefixKind {
     /// Sealed: blocks of `block_bytes`, at most `usable_blocks`; a fork stops at the
     /// source's seal frontier.
     Sealed { sink_cap: usize, blk_tokens: usize, block_bytes: usize, usable_blocks: usize },
+    /// Fixed-size mutable recurrent state slot (e.g. 2 MiB-aligned GDN `s_state` per slot):
+    /// mapped in full whenever `rows > 0`, unmapped when deep-evicted (`rows == 0`), and
+    /// never read-only aliased (`immutable_prefix_bytes == 0`).
+    RecurrentSlot { slot_bytes: usize },
 }
 
 impl PrefixKind {
@@ -195,6 +199,8 @@ impl PrefixKind {
             PrefixKind::Sealed { sink_cap, blk_tokens, block_bytes, usable_blocks } =>
                 rows.saturating_sub(sink_cap).div_ceil(blk_tokens)
                     .min(usable_blocks) * block_bytes,
+            PrefixKind::RecurrentSlot { slot_bytes } =>
+                if rows > 0 { slot_bytes } else { 0 },
         }.min(capacity)
     }
 
@@ -212,6 +218,7 @@ impl PrefixKind {
             PrefixKind::Sealed { sink_cap, blk_tokens, block_bytes, usable_blocks } =>
                 (rows.saturating_sub(sink_cap) / blk_tokens)
                     .min(usable_blocks) * block_bytes,
+            PrefixKind::RecurrentSlot { .. } => 0,
         }.min(capacity)
     }
 
@@ -230,7 +237,7 @@ pub struct RangeDesc {
 
 /// Role of a registered plane, for allocation-side base lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaneRole { Sealed, K, V, Qsa }
+pub enum PlaneRole { Sealed, K, V, Qsa, GdnS }
 
 /// One reserved VA plane: `slots` slices of `slot_stride`, holding `ranges`.
 #[derive(Clone, Debug)]
@@ -263,8 +270,44 @@ impl PoolGeom {
     }
     pub fn qsa_base(&self, ord: usize) -> u64 { self.plane_base(PlaneRole::Qsa, ord) }
 
+    /// Register a 2 MiB-page-aligned per-slot GDN `s_state` plane for full-model layer `layer`.
+    pub fn push_gdn_s_plane(&mut self, layer: usize, base: u64, slot_bytes: usize) {
+        if base == 0 || slot_bytes == 0 {
+            return;
+        }
+        self.planes.push(PlaneDesc {
+            base,
+            role: PlaneRole::GdnS,
+            layer,
+            slot_stride: slot_bytes,
+            ranges: vec![RangeDesc {
+                offset: 0,
+                capacity: slot_bytes,
+                prefix: PrefixKind::RecurrentSlot { slot_bytes },
+                qsa_keep: true,
+            }],
+        });
+    }
+
     fn range_at(&self, plane: &PlaneDesc, range: &RangeDesc, slot: usize) -> u64 {
         plane.base + (slot * plane.slot_stride + range.offset) as u64
+    }
+
+    /// Virtual `(at, len)` ranges across all pooled `PlaneRole::GdnS` planes for state slot `slot`
+    /// (supports auxiliary `--prefix-cache` prompt/ring checkpoint slots `slot >= self.slots`).
+    pub fn gdn_s_slot_ranges(&self, slot: usize) -> Vec<(u64, usize)> {
+        let mut out = Vec::new();
+        for plane in &self.planes {
+            if plane.base == 0 || plane.role != PlaneRole::GdnS {
+                continue;
+            }
+            for range in &plane.ranges {
+                if range.capacity > 0 {
+                    out.push((self.range_at(plane, range, slot), range.capacity));
+                }
+            }
+        }
+        out
     }
 
     pub fn slot_ranges(&self, slot: usize, rows: usize) -> Vec<(u64, usize)> {

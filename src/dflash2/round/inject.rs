@@ -487,9 +487,10 @@ impl Df2Round {
         self.rmsnorm(&th, &th_raw, &self.glob.hidden_norm, hidden(), n);
 
         // DWarp-v1: prime delta_ring for positions [pos_start .. pos_start + n).
+        // Reuse dead `th_raw` (`hidden * n` bf16) in-place as `d_raw` (`0 B` extra VRAM!).
         if let Some(dw) = &self.dwarp {
             let dr = delta_rank();
-            let d_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime dwarp delta_raw")?;
+            let d_raw = th_raw;
             let d_tmp = self.dev.alloc_zeros::<bf16>(dr * n).context("prime dwarp delta_tmp")?;
             klaunch!(self, "dwarp_tap_delta_norm_b", (n as u32, 1, 1), (256, 1, 1), 0,
                 (d(&d_raw), taps_ptr, hidden() as i32, tap_concat_dim() as i32,
@@ -497,6 +498,8 @@ impl Df2Round {
             self.gemm_tiled(&d_tmp, &dw.delta_down, d(&d_raw), dr, hidden(), n);
             klaunch!(self, "dwarp_delta_scatter_b", grid(n * dr), (256, 1, 1), 0,
                 (d(&dw.delta_ring), d(&d_tmp), d(&wrow_dev), dr as i32, n as i32));
+        } else {
+            drop(th_raw);
         }
 
         // per-layer k/v at M=n, written at ring rows (pos_start+j) % ring().

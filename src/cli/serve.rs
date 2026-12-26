@@ -1103,13 +1103,27 @@ pub(crate) fn run_server(args: &[String]) {
         // but fails the strict load gets a visible notice and serves text-only (image traffic →
         // clean BAD_REQUEST, never a crash). Text-only models (no `vision_config`) load nothing.
         let vision_tower = match gb10_inference::vision_tower::vision_geometry(&model_path) {
-            Ok(Some(_)) => match gb10_inference::vision_tower::VisualTower::load(&model_path) {
-                Ok(t) => Some(std::sync::Arc::new(t)),
-                Err(e) => {
-                    gb10_inference::boot_report::warn(&format!("[vision] tower load failed ({e}); serving text-only (image requests are rejected)"));
+            Ok(Some(_)) => {
+                let low_host_ram = !gb10_inference::memwatch::is_integrated_uma()
+                    && gb10_inference::memwatch::mem_available_bytes()
+                        .is_some_and(|avail| avail < (4608u64 << 20));
+                if low_host_ram {
+                    let avail_gb = gb10_inference::memwatch::mem_available_bytes()
+                        .map_or(0.0, |b| b as f64 / (1u64 << 30) as f64);
+                    gb10_inference::boot_report::notice(&format!(
+                        "[vision] skipping FP32 vision tower load (available Host RAM {avail_gb:.2} GiB < 4.50 GiB safety floor); serving text-only"
+                    ));
                     None
+                } else {
+                    match gb10_inference::vision_tower::VisualTower::load(&model_path) {
+                        Ok(t) => Some(std::sync::Arc::new(t)),
+                        Err(e) => {
+                            gb10_inference::boot_report::warn(&format!("[vision] tower load failed ({e}); serving text-only (image requests are rejected)"));
+                            None
+                        }
+                    }
                 }
-            },
+            }
             Ok(None) => None,
             Err(e) => {
                 gb10_inference::boot_report::warn(&format!("[vision] vision geometry probe failed ({e}); serving text-only"));
@@ -1126,9 +1140,26 @@ pub(crate) fn run_server(args: &[String]) {
         let vision_fail_gemm = gb10_inference::opts::on(gb10_inference::opt!("vision-fail-gemm"));
         gb10_inference::memwatch::phase("srv:post-vision-cpu-flag");
         // GPU vision fast path: build on the shared device (same primary context as the serving model).
-        // Soft-fail — a GPU-less / PTX-less box keeps the CPU tower (or text-only behavior).
+        // Soft-fail — a GPU-less / PTX-less / tight-VRAM discrete box keeps the CPU tower so
+        // post-scheduler VRAM headroom stays intact for prefill chunks and speculative verify graphs.
         let vision_gpu = if vision_cpu { None } else {
             vision_tower.as_ref().and_then(|t| {
+                let need_vram = gb10_inference::vision_gpu::GpuVisualTower::weight_bytes(t)
+                    .saturating_add(1536u64 << 20);
+                if !vision_fail_gemm
+                    && !gb10_inference::memwatch::is_integrated_uma()
+                    && gb10_inference::memwatch::device_available_bytes()
+                        .is_some_and(|avail| avail < need_vram)
+                {
+                    let avail_gb = gb10_inference::memwatch::device_available_bytes()
+                        .map_or(0.0, |b| b as f64 / (1u64 << 30) as f64);
+                    let wt_gb = gb10_inference::vision_gpu::GpuVisualTower::weight_bytes(t) as f64
+                        / (1u64 << 30) as f64;
+                    gb10_inference::boot_report::notice(&format!(
+                        "[vision] keeping vision tower on CPU (post-KV free VRAM {avail_gb:.2} GiB < {wt_gb:.2} GiB FP32 tower + 1.50 GiB runtime headroom)"
+                    ));
+                    return None;
+                }
                 let dev = match cudarc::driver::CudaDevice::new(gb10_inference::tp::cuda_device_ordinal()) {
                     Ok(d) => d,
                     Err(e) => { gb10_inference::boot_report::warn(&format!("[vision] no CUDA device ({e}); image requests use the CPU path.")); return None; }

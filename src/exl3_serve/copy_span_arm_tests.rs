@@ -39,7 +39,8 @@
         }
         assert_eq!(copy_span_trunk_width(10), 10);
         assert_eq!(copy_span_trunk_width(15), 15);
-        assert_eq!(copy_span_trunk_width(64), crate::gpu::MAX_VERIFY - 1);
+        assert_eq!(copy_span_trunk_width(64), 64);
+        assert_eq!(copy_span_trunk_width(crate::gpu::MAX_VERIFY), crate::gpu::MAX_VERIFY - 1);
         assert_eq!(copy_arm_cfg_w(12, 15, false, 4), crate::copy_span::CopySpanCfg::new(12).with_start_w(4));
         assert_eq!(copy_arm_cfg_w(16, 15, true, 4).yield_w, 15);
         assert_eq!(copy_arm_cfg_w(16, 15, true, 4).yield_ratio, TRUNK_YIELD_RATIO);

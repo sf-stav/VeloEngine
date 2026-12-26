@@ -6,9 +6,9 @@
 //! slabs on warm reboot at ~6.6 GB/s NVMe DMA!
 
 use super::weights::{
-    BlockDev, DsaIndexerDev, DsaMixerDev, FfnDev, GdpMixerDev, MixerDev, MtpDev,
-    NemoChonkDenseDev, NemoChonkDraftHeadDev, NemoChonkModelDev, NemoChonkMoeWeightsDev,
-    NemoChonkTfq5TablesDev, ShortcutMoeDev, WideConnDev,
+    BlockDev, DenseW2ColDev, DsaIndexerDev, DsaMixerDev, FfnDev, GdpMixerDev, MixerDev, MtpDev,
+    Mxfp4BpW1Dev, Mxfp4W2ColDev, NemoChonkDenseDev, NemoChonkDraftHeadDev, NemoChonkModelDev,
+    NemoChonkMoeWeightsDev, NemoChonkTfq5TablesDev, ShortcutMoeDev, WideConnDev,
 };
 use crate::nemochonk::config::{NemoChonkConfig, NemoChonkDenseDtype, NemoChonkMtpPrec};
 use crate::nemochonk::pack::NemoChonkExpertGeom;
@@ -46,6 +46,10 @@ struct DraftHeadMeta {
     n_valid: usize,
     #[serde(default)]
     is_lloyd2: bool,
+    #[serde(default)]
+    has_local_out_rows: bool,
+    #[serde(default)]
+    fr_mask: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +59,12 @@ enum MoeExpertsMeta {
         d_exp: usize,
         i0: usize,
         ns: usize,
+        #[serde(default)]
+        has_alive_mask: bool,
+        #[serde(default)]
+        has_w2_col: bool,
+        #[serde(default)]
+        has_w1_bp: bool,
     },
     Tfq5 {
         up_w_stride: u64,
@@ -93,12 +103,19 @@ struct ShortcutMoeMeta {
     experts: MoeExpertsMeta,
     shared_w1: DenseMeta,
     shared_w2: DenseMeta,
+    #[serde(default)]
+    shared_w2_col: Option<(usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum FfnMeta {
     None,
-    Dense { w1: DenseMeta, w2: DenseMeta },
+    Dense {
+        w1: DenseMeta,
+        w2: DenseMeta,
+        #[serde(default)]
+        w2_col: Option<(usize, usize)>,
+    },
     ShortcutMoe(ShortcutMoeMeta),
 }
 
@@ -337,13 +354,53 @@ fn read_dsa(
     Ok(DsaMixerDev { w_qkv, wo, indexer })
 }
 
+fn write_dense_w2_col(
+    wr: &mut StageWriter,
+    dev: &Arc<CudaDevice>,
+    col: Option<&DenseW2ColDev>,
+) -> Result<()> {
+    if let Some(c) = col {
+        c.buf.write_stage(wr, dev)?;
+        wr.write_slice(dev, &c.alive_mask)?;
+    }
+    Ok(())
+}
+
+fn read_dense_w2_col(
+    rd: &mut StageReader,
+    dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
+    dims: Option<(usize, usize)>,
+) -> Result<Option<DenseW2ColDev>> {
+    let Some((k, n_valid)) = dims else {
+        return Ok(None);
+    };
+    let buf = WeightBuf::<u16>::from_stage(rd, dev, vmm)?;
+    let alive_mask = rd.next_slice::<u32>(dev)?;
+    Ok(Some(DenseW2ColDev {
+        buf,
+        alive_mask,
+        k,
+        n_valid,
+    }))
+}
+
 fn moe_meta(m: &ShortcutMoeDev) -> ShortcutMoeMeta {
     let experts = match &m.experts {
-        NemoChonkMoeWeightsDev::Mxfp4 { geom, .. } => MoeExpertsMeta::Mxfp4 {
+        NemoChonkMoeWeightsDev::Mxfp4 {
+            geom,
+            w1_alive_mask,
+            w2_col,
+            w1_bp,
+            ..
+        } => MoeExpertsMeta::Mxfp4 {
             d_lat: geom.d_lat,
             d_exp: geom.d_exp,
             i0: geom.i0,
             ns: geom.ns,
+            has_alive_mask: w1_alive_mask.is_some(),
+            has_w2_col: w2_col.is_some(),
+            has_w1_bp: w1_bp.is_some(),
         },
         NemoChonkMoeWeightsDev::Tfq5 {
             up_w_stride,
@@ -367,6 +424,7 @@ fn moe_meta(m: &ShortcutMoeDev) -> ShortcutMoeMeta {
         experts,
         shared_w1: dense_meta(&m.shared_w1),
         shared_w2: dense_meta(&m.shared_w2),
+        shared_w2_col: m.shared_w2_col.as_ref().map(|c| (c.k, c.n_valid)),
     }
 }
 
@@ -377,9 +435,34 @@ fn write_moe(wr: &mut StageWriter, dev: &Arc<CudaDevice>, m: &ShortcutMoeDev) ->
     wr.write_slice(dev, &m.routed_norm)?;
     write_dense(wr, dev, &m.up_proj)?;
     match &m.experts {
-        NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, .. } => {
+        NemoChonkMoeWeightsDev::Mxfp4 {
+            w1_mx1,
+            w2_mx1,
+            w1_alive_mask,
+            w2_col,
+            w1_bp,
+            ..
+        } => {
             w1_mx1.write_stage(wr, dev)?;
             w2_mx1.write_stage(wr, dev)?;
+            if let Some(am) = w1_alive_mask {
+                wr.write_slice(dev, am)?;
+            }
+            if let Some(wc) = w2_col {
+                wc.w2_col.write_stage(wr, dev)?;
+                wr.write_slice(dev, &wc.s2_base)?;
+                wr.write_slice(dev, &wc.s2_q2)?;
+                wr.write_slice(dev, &wc.s2_esc_off)?;
+                wr.write_slice(dev, &wc.s2_esc_kv)?;
+            }
+            if let Some(bp) = w1_bp {
+                bp.p32.write_stage(wr, dev)?;
+                bp.p1.write_stage(wr, dev)?;
+                bp.p0.write_stage(wr, dev)?;
+                wr.write_slice(dev, &bp.s1)?;
+                wr.write_slice(dev, &bp.rem2)?;
+                wr.write_slice(dev, &bp.rem3)?;
+            }
         }
         NemoChonkMoeWeightsDev::Tfq5 {
             up_w,
@@ -404,6 +487,7 @@ fn write_moe(wr: &mut StageWriter, dev: &Arc<CudaDevice>, m: &ShortcutMoeDev) ->
     }
     write_dense(wr, dev, &m.shared_w1)?;
     write_dense(wr, dev, &m.shared_w2)?;
+    write_dense_w2_col(wr, dev, m.shared_w2_col.as_ref())?;
     Ok(())
 }
 
@@ -419,19 +503,62 @@ fn read_moe(
     let routed_norm = rd.next_slice::<u16>(dev)?;
     let up_proj = read_dense(rd, dev, vmm, &meta.up_proj)?;
     let experts = match &meta.experts {
-        MoeExpertsMeta::Mxfp4 { d_lat, d_exp, i0, ns } => NemoChonkMoeWeightsDev::Mxfp4 {
-            w1_mx1: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
-            w2_mx1: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
-            geom: NemoChonkExpertGeom {
-                d_lat: *d_lat,
-                d_exp: *d_exp,
-                i0: *i0,
-                ns: *ns,
-            },
-            tier_layer: None,
-            up_offs: None,
-            dn_offs: None,
-        },
+        MoeExpertsMeta::Mxfp4 {
+            d_lat,
+            d_exp,
+            i0,
+            ns,
+            has_alive_mask,
+            has_w2_col,
+            has_w1_bp,
+        } => {
+            let w1_mx1 = WeightBuf::<u8>::from_stage(rd, dev, vmm)?;
+            let w2_mx1 = WeightBuf::<u8>::from_stage(rd, dev, vmm)?;
+            let w1_alive_mask = if *has_alive_mask {
+                Some(rd.next_slice::<u32>(dev)?)
+            } else {
+                None
+            };
+            let w2_col = if *has_w2_col {
+                Some(Mxfp4W2ColDev {
+                    w2_col: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
+                    s2_base: rd.next_slice::<u8>(dev)?,
+                    s2_q2: rd.next_slice::<u8>(dev)?,
+                    s2_esc_off: rd.next_slice::<i32>(dev)?,
+                    s2_esc_kv: rd.next_slice::<u64>(dev)?,
+                })
+            } else {
+                None
+            };
+            let w1_bp = if *has_w1_bp {
+                Some(Mxfp4BpW1Dev {
+                    p32: WeightBuf::<u32>::from_stage(rd, dev, vmm)?,
+                    p1: WeightBuf::<u32>::from_stage(rd, dev, vmm)?,
+                    p0: WeightBuf::<u32>::from_stage(rd, dev, vmm)?,
+                    s1: rd.next_slice::<u8>(dev)?,
+                    rem2: rd.next_slice::<u16>(dev)?,
+                    rem3: rd.next_slice::<u16>(dev)?,
+                })
+            } else {
+                None
+            };
+            NemoChonkMoeWeightsDev::Mxfp4 {
+                w1_mx1,
+                w2_mx1,
+                geom: NemoChonkExpertGeom {
+                    d_lat: *d_lat,
+                    d_exp: *d_exp,
+                    i0: *i0,
+                    ns: *ns,
+                },
+                w1_alive_mask,
+                w2_col,
+                w1_bp,
+                tier_layer: None,
+                up_offs: None,
+                dn_offs: None,
+            }
+        }
         MoeExpertsMeta::Tfq5 {
             up_w_stride,
             dn_w_stride,
@@ -459,6 +586,7 @@ fn read_moe(
     };
     let shared_w1 = read_dense(rd, dev, vmm, &meta.shared_w1)?;
     let shared_w2 = read_dense(rd, dev, vmm, &meta.shared_w2)?;
+    let shared_w2_col = read_dense_w2_col(rd, dev, vmm, meta.shared_w2_col)?;
     Ok(ShortcutMoeDev {
         gate_w,
         router_biases,
@@ -468,6 +596,7 @@ fn read_moe(
         experts,
         shared_w1,
         shared_w2,
+        shared_w2_col,
     })
 }
 
@@ -501,15 +630,25 @@ pub fn stage_fingerprint(
         }
         format!("_pr{}_{h:016x}", cfg.moe.pruned_block_widths.len())
     };
+    let pol = super::weights::resolve_col_sparse_policy(cfg, shard, dense_dtype, enable_mtp);
+    let fr_suffix = match super::weights::resolve_nemochonk_fr_vocab(cfg.vocab_size) {
+        Some((_, h)) => format!("_fr{h:016x}"),
+        None => String::new(),
+    };
     let tag = format!(
-        "nc_v4_{}_{}_mir{}_mtp{}_{}_{}{}",
+        "nc_v5_{}_{}_mir{}_mtp{}_{}_{}_dw{}_mw{}_bp{}_al{}{}{}",
         cfg.pack_kind.as_str(),
         shard.moe_layout.as_str(),
         u8::from(shard.ep_mirror),
         u8::from(enable_mtp),
         dense_dtype.as_str(),
         mtp_prec.as_str(),
-        pruned_suffix
+        u8::from(pol.dense_w2_col),
+        u8::from(pol.moe_w2_col),
+        u8::from(pol.moe_w1_bp),
+        u8::from(pol.alive_mask),
+        pruned_suffix,
+        fr_suffix
     );
     stage_cache::compute_fingerprint(dir, "nemochonk", &words, &tag)
 }
@@ -548,13 +687,23 @@ pub fn try_load(
         let norm = rd.next_slice::<u16>(dev)?;
         let output = read_dense(&mut rd, dev, vmm.as_ref(), &meta.output)?;
         let draft_head = if let Some(ref dhm) = meta.draft_head {
+            let w4_buf = WeightBuf::<u8>::from_stage(&mut rd, dev, vmm.as_ref())?;
+            let gs_row = rd.next_slice::<f32>(dev)?;
+            let local_out_rows = if dhm.has_local_out_rows {
+                Some(rd.next_slice::<i32>(dev)?)
+            } else {
+                None
+            };
+            let fr_global_mask = (!dhm.fr_mask.is_empty()).then(|| std::sync::Arc::new(dhm.fr_mask.clone()));
             Some(NemoChonkDraftHeadDev {
-                w4_buf: WeightBuf::<u8>::from_stage(&mut rd, dev, vmm.as_ref())?,
-                gs_row: rd.next_slice::<f32>(dev)?,
+                w4_buf,
+                gs_row,
                 ntiles: dhm.ntiles,
                 k: dhm.k,
                 n_valid: dhm.n_valid,
                 is_lloyd2: dhm.is_lloyd2,
+                local_out_rows,
+                fr_global_mask,
             })
         } else {
             None
@@ -580,11 +729,12 @@ pub fn try_load(
             };
             let ffn = match &bm.ffn {
                 FfnMeta::None => FfnDev::None,
-                FfnMeta::Dense { w1, w2 } => FfnDev::Dense {
+                FfnMeta::Dense { w1, w2, w2_col } => FfnDev::Dense {
                     conn: read_conn(&mut rd, dev)?,
                     ffn_norm: rd.next_slice::<u16>(dev)?,
                     w1: read_dense(&mut rd, dev, vmm.as_ref(), w1)?,
                     w2: read_dense(&mut rd, dev, vmm.as_ref(), w2)?,
+                    w2_col: read_dense_w2_col(&mut rd, dev, vmm.as_ref(), *w2_col)?,
                 },
                 FfnMeta::ShortcutMoe(sm) => FfnDev::ShortcutMoe {
                     conn: read_conn(&mut rd, dev)?,
@@ -726,9 +876,10 @@ pub fn save(
             },
             ffn: match &b.ffn {
                 FfnDev::None => FfnMeta::None,
-                FfnDev::Dense { w1, w2, .. } => FfnMeta::Dense {
+                FfnDev::Dense { w1, w2, w2_col, .. } => FfnMeta::Dense {
                     w1: dense_meta(w1),
                     w2: dense_meta(w2),
+                    w2_col: w2_col.as_ref().map(|c| (c.k, c.n_valid)),
                 },
                 FfnDev::ShortcutMoe { moe, .. } => FfnMeta::ShortcutMoe(moe_meta(moe)),
             },
@@ -748,6 +899,8 @@ pub fn save(
             k: dh.k,
             n_valid: dh.n_valid,
             is_lloyd2: dh.is_lloyd2,
+            has_local_out_rows: dh.local_out_rows.is_some(),
+            fr_mask: dh.fr_global_mask.as_deref().cloned().unwrap_or_default(),
         }),
         blocks: blocks_meta,
         mtp: mtp_meta,
@@ -810,9 +963,34 @@ fn plan_moe(lens: &mut Vec<usize>, m: &ShortcutMoeDev) {
     push_slice(lens, &m.routed_norm);
     plan_dense(lens, &m.up_proj);
     match &m.experts {
-        NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, .. } => {
+        NemoChonkMoeWeightsDev::Mxfp4 {
+            w1_mx1,
+            w2_mx1,
+            w1_alive_mask,
+            w2_col,
+            w1_bp,
+            ..
+        } => {
             push_wb(lens, w1_mx1);
             push_wb(lens, w2_mx1);
+            if let Some(am) = w1_alive_mask {
+                push_slice(lens, am);
+            }
+            if let Some(wc) = w2_col {
+                push_wb(lens, &wc.w2_col);
+                push_slice(lens, &wc.s2_base);
+                push_slice(lens, &wc.s2_q2);
+                push_slice(lens, &wc.s2_esc_off);
+                push_slice(lens, &wc.s2_esc_kv);
+            }
+            if let Some(bp) = w1_bp {
+                push_wb(lens, &bp.p32);
+                push_wb(lens, &bp.p1);
+                push_wb(lens, &bp.p0);
+                push_slice(lens, &bp.s1);
+                push_slice(lens, &bp.rem2);
+                push_slice(lens, &bp.rem3);
+            }
         }
         NemoChonkMoeWeightsDev::Tfq5 {
             up_w, down_w, up_scales, down_scales, up_su, up_sv, down_su, down_sv, ..
@@ -829,6 +1007,10 @@ fn plan_moe(lens: &mut Vec<usize>, m: &ShortcutMoeDev) {
     }
     plan_dense(lens, &m.shared_w1);
     plan_dense(lens, &m.shared_w2);
+    if let Some(ref c) = m.shared_w2_col {
+        push_wb(lens, &c.buf);
+        push_slice(lens, &c.alive_mask);
+    }
 }
 
 fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
@@ -844,6 +1026,9 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
     if let Some(ref dh) = model.draft_head {
         push_wb(&mut lens, &dh.w4_buf);
         push_slice(&mut lens, &dh.gs_row);
+        if let Some(ref lr) = dh.local_out_rows {
+            push_slice(&mut lens, lr);
+        }
     }
     for b in &model.blocks {
         plan_conn(&mut lens, &b.attn_conn);
@@ -864,11 +1049,15 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
         }
         match &b.ffn {
             FfnDev::None => {}
-            FfnDev::Dense { conn, ffn_norm, w1, w2 } => {
+            FfnDev::Dense { conn, ffn_norm, w1, w2, w2_col } => {
                 plan_conn(&mut lens, conn);
                 push_slice(&mut lens, ffn_norm);
                 plan_dense(&mut lens, w1);
                 plan_dense(&mut lens, w2);
+                if let Some(ref c) = w2_col {
+                    push_wb(&mut lens, &c.buf);
+                    push_slice(&mut lens, &c.alive_mask);
+                }
             }
             FfnDev::ShortcutMoe {
                 conn, ffn_norm, shortcut_read_logit, shortcut_pre_norm, moe,
@@ -912,6 +1101,9 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
     if let Some(ref dh) = model.draft_head {
         dh.w4_buf.write_stage(&mut wr, dev)?;
         wr.write_slice(dev, &dh.gs_row)?;
+        if let Some(ref lr) = dh.local_out_rows {
+            wr.write_slice(dev, lr)?;
+        }
     }
     for b in &model.blocks {
         write_conn(&mut wr, dev, &b.attn_conn)?;
@@ -937,11 +1129,13 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
                 ffn_norm,
                 w1,
                 w2,
+                w2_col,
             } => {
                 write_conn(&mut wr, dev, conn)?;
                 wr.write_slice(dev, ffn_norm)?;
                 write_dense(&mut wr, dev, w1)?;
                 write_dense(&mut wr, dev, w2)?;
+                write_dense_w2_col(&mut wr, dev, w2_col.as_ref())?;
             }
             FfnDev::ShortcutMoe {
                 conn,

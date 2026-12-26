@@ -118,6 +118,12 @@ pub fn mem_available_bytes() -> Option<u64> {
     }
 }
 
+pub fn mem_total_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemTotal:"))?;
+    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+}
+
 pub fn min_available_gb() -> f64 {
     let v = MIN_AVAIL.load(Ordering::Relaxed);
     if v == u64::MAX { f64::NAN } else { v as f64 / 1e9 }
@@ -169,22 +175,35 @@ pub fn is_integrated_uma() -> bool {
     }
     unsafe {
         use cudarc::driver::sys;
-        let mut dev: sys::CUdevice = 0;
-        if sys::cuCtxGetDevice(&mut dev) != sys::CUresult::CUDA_SUCCESS {
-            return true;
+        let query = || -> Option<bool> {
+            let mut dev: sys::CUdevice = 0;
+            if sys::cuCtxGetDevice(&mut dev) != sys::CUresult::CUDA_SUCCESS {
+                let ord = crate::tp::cuda_device_ordinal() as i32;
+                if sys::cuDeviceGet(&mut dev, ord) != sys::CUresult::CUDA_SUCCESS {
+                    return None;
+                }
+            }
+            let mut integ: std::ffi::c_int = 1;
+            if sys::cuDeviceGetAttribute(
+                &mut integ,
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                dev,
+            ) != sys::CUresult::CUDA_SUCCESS
+            {
+                return None;
+            }
+            Some(integ != 0)
+        };
+        if let Some(is_uma) = query() {
+            let _ = UMA.set(is_uma);
+            return is_uma;
         }
-        let mut integ: std::ffi::c_int = 1;
-        if sys::cuDeviceGetAttribute(
-            &mut integ,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
-            dev,
-        ) != sys::CUresult::CUDA_SUCCESS
-        {
-            return true;
+        let _ = sys::cuInit(0);
+        if let Some(is_uma) = query() {
+            let _ = UMA.set(is_uma);
+            return is_uma;
         }
-        let is_uma = integ != 0;
-        let _ = UMA.set(is_uma);
-        is_uma
+        true
     }
 }
 
@@ -255,6 +274,7 @@ pub fn headroom_bytes_for(is_uma: bool, total_vram_bytes: Option<u64>, is_tp_sol
         return base;
     }
     match total_vram_bytes {
+        Some(total) if total > 0 && total <= (17u64 << 30) => 1u64 << 30,
         Some(total) if total > 0 => (total / 8).clamp(1u64 << 30, base),
         _ => base,
     }
@@ -310,14 +330,31 @@ pub fn check_boot_kv_fit(
     check_boot_kv_fit_with_avail(family, lanes, max_seq_len, need_bytes, headroom_bytes, device_available_bytes())
 }
 
+pub(crate) fn watchdog_floor_bytes_for(
+    explicit_gb: Option<f64>,
+    is_uma: bool,
+    total_host_ram_bytes: Option<u64>,
+) -> u64 {
+    if let Some(floor_gb) = explicit_gb {
+        if !floor_gb.is_finite() || floor_gb <= 0.0 {
+            return 0;
+        }
+        return (floor_gb * 1e9) as u64;
+    }
+    if !is_uma {
+        if let Some(tot) = total_host_ram_bytes.filter(|&t| t > 0) {
+            return (tot / 18).clamp(1_000_000_000, 5_000_000_000);
+        }
+    }
+    5_000_000_000
+}
+
 /// Configured watchdog floor in bytes. Zero disables the watchdog.
 pub(crate) fn watchdog_floor_bytes() -> u64 {
-    let floor_gb: f64 = crate::opts::var(crate::opt!("mem-watchdog-gb")).ok()
-        .and_then(|v| v.parse().ok()).unwrap_or(5.0);
-    if !floor_gb.is_finite() || floor_gb <= 0.0 {
-        return 0;
-    }
-    (floor_gb * 1e9) as u64
+    let explicit = crate::opts::var(crate::opt!("mem-watchdog-gb"))
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok());
+    watchdog_floor_bytes_for(explicit, is_integrated_uma(), mem_total_bytes())
 }
 
 /// Start the watchdog thread once per process (idempotent).
@@ -362,11 +399,15 @@ mod tests {
         assert_eq!(headroom_bytes_for(true, None, true), 12u64 << 30);
         assert_eq!(headroom_bytes_for(true, None, false), 8u64 << 30);
         assert_eq!(headroom_bytes_for(false, Some(8 << 30), true), 1u64 << 30);
-        assert_eq!(headroom_bytes_for(false, Some(16 << 30), true), 2u64 << 30);
+        assert_eq!(headroom_bytes_for(false, Some(16 << 30), true), 1u64 << 30);
         assert_eq!(headroom_bytes_for(false, Some(24 << 30), true), 3u64 << 30);
         assert_eq!(headroom_bytes_for(false, Some(32 << 30), true), 4u64 << 30);
         assert_eq!(headroom_bytes_for(false, Some(96 << 30), true), 12u64 << 30);
         assert_eq!(headroom_bytes_for(false, Some(96 << 30), false), 8u64 << 30);
+        assert_eq!(watchdog_floor_bytes_for(None, true, Some(18 << 30)), 5_000_000_000);
+        assert_eq!(watchdog_floor_bytes_for(None, false, Some(18 << 30)), 1 << 30);
+        assert_eq!(watchdog_floor_bytes_for(None, false, Some(128 << 30)), 5_000_000_000);
+        assert_eq!(watchdog_floor_bytes_for(Some(0.0), false, Some(18 << 30)), 0);
     }
 
     #[test]

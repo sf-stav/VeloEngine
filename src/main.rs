@@ -188,7 +188,7 @@ fn main() {
     if is_dwarp_head
         && df2_block_arg.is_none()
         && gb10_inference::dflash2::dwarp_adapt_enabled()
-        && (is_multi_tp || gb10_inference::gpu::is_high_sm_gpu())
+        && (is_multi_tp || gb10_inference::gpu::is_discrete_blackwell_gpu())
     {
         gb10_inference::dflash2::set_block(16)
             .unwrap_or_else(|e| panic!("dwarp-v1 auto block 16: {e}"));

@@ -18,7 +18,8 @@ __device__ __forceinline__ void nc_gdp_conv1d_vec4_step(
         __nv_bfloat16* __restrict__ out_base,     // [M_tot, C]
         __nv_bfloat16* __restrict__ snap_conv,    // nullable [NC_MAX_VERIFY, 3, C]
         int c, int C, int r0, int rlen,
-        const int* __restrict__ tree_parents = nullptr) {
+        const int* __restrict__ tree_parents = nullptr,
+        bool chunked_cont_seq = true) {
     // Load [4][4] BF16 weights (`32` bytes) for 4 adjacent channels in two coalesced 16-byte loads
     const uint4* wp = reinterpret_cast<const uint4*>(weight + (size_t)c * 4);
     const uint4 raw_w0 = wp[0];
@@ -54,9 +55,22 @@ __device__ __forceinline__ void nc_gdp_conv1d_vec4_step(
     };
 
     float s0[4], s1[4], s2[4];
-    load_bf16x4(conv_state + (size_t)0 * C + c, s0);
-    load_bf16x4(conv_state + (size_t)1 * C + c, s1);
-    load_bf16x4(conv_state + (size_t)2 * C + c, s2);
+    if (!chunked_cont_seq || r0 == 0) {
+        load_bf16x4(conv_state + (size_t)0 * C + c, s0);
+        load_bf16x4(conv_state + (size_t)1 * C + c, s1);
+        load_bf16x4(conv_state + (size_t)2 * C + c, s2);
+    } else {
+        auto load_hist = [&](int pos, float (&dst)[4]) {
+            if (pos < 0) {
+                load_bf16x4(conv_state + (size_t)(3 + pos) * C + c, dst);
+            } else {
+                load_bf16x4(x_base + (size_t)pos * x_stride + x_col, dst);
+            }
+        };
+        load_hist(r0 - 3, s0);
+        load_hist(r0 - 2, s1);
+        load_hist(r0 - 1, s2);
+    }
 
     if (tree_parents == nullptr) {
         for (int lt = 0; lt < rlen; ++lt) {
@@ -80,7 +94,7 @@ __device__ __forceinline__ void nc_gdp_conv1d_vec4_step(
             }
         }
         // Read-only during speculative verify (`snap_conv != nullptr`): defer commit to single-launch commit!
-        if (snap_conv == nullptr) {
+        if (snap_conv == nullptr && (!chunked_cont_seq || gridDim.y == 1 || blockIdx.y + 1 == gridDim.y)) {
             store_bf16x4(conv_state + (size_t)0 * C + c, s0);
             store_bf16x4(conv_state + (size_t)1 * C + c, s1);
             store_bf16x4(conv_state + (size_t)2 * C + c, s2);
@@ -212,8 +226,17 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu_fuse
         c = g - (cq + ck); C = cv; x_col = g;
         weight = vw; conv_state = v_state; out = v_out; snap_conv = v_snap;
     }
+    const int n_chunks = (q_snap == nullptr && gridDim.y > 1) ? (int)gridDim.y : 1;
+    int t0 = 0;
+    int rlen = M;
+    if (n_chunks > 1) {
+        const int c_len = (M + n_chunks - 1) / n_chunks;
+        t0 = (int)blockIdx.y * c_len;
+        rlen = min(c_len, max(0, M - t0));
+        if (rlen <= 0) return;
+    }
     nc_gdp_conv1d_vec4_step(
-        qkvz, x_stride, x_col, weight, conv_state, out, snap_conv, c, C, 0, M);
+        qkvz, x_stride, x_col, weight, conv_state, out, snap_conv, c, C, t0, rlen);
 }
 
 // 1c. Multi-lane batched vectorized fused causal conv1d + SiLU (`B` lanes, `M_tot <= 32`).
@@ -270,7 +293,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu_fuse
         out = v_out; snap_conv = v_snap;
     }
     nc_gdp_conv1d_vec4_step(
-        qkvz, x_stride, x_col, weight, conv_state, out, snap_conv, c, C, r0, rlen);
+        qkvz, x_stride, x_col, weight, conv_state, out, snap_conv, c, C, r0, rlen, nullptr, false);
 }
 
 // 1d. Tree-DFlash2 read-only causal depthwise conv1d + SiLU (`M <= 32`, `tree_parents[0] = -1`).
@@ -319,41 +342,48 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu_tree
         qkvz, x_stride, x_col, weight, conv_state, out, snap_conv, c, C, 0, M, tree_parents);
 }
 
-// Helpers for coalesced float4 / LDG.256 GDP state I/O & 4-way warp-first Householder step (`ST-ATTN-068/069/072`).
-__device__ __forceinline__ void nc_gdp_load_state_f4(const float* __restrict__ S_head, int dv_base, float4 (&sr)[4]) {
-    const int tid = threadIdx.x;
-    const int c4 = tid & 3;
-    const int k0 = (tid >> 2) * 4;
-    #pragma unroll
-    for (int kr = 0; kr < 4; ++kr) {
-        sr[kr] = *reinterpret_cast<const float4*>(&S_head[(size_t)(k0 + kr) * 64 + dv_base + c4 * 4]);
-    }
-}
-
-__device__ __forceinline__ void nc_gdp_store_state_f4(float* __restrict__ S_head, int dv_base, const float4 (&sr)[4]) {
-    const int tid = threadIdx.x;
-    const int c4 = tid & 3;
-    const int k0 = (tid >> 2) * 4;
-    #pragma unroll
-    for (int kr = 0; kr < 4; ++kr) {
-        *reinterpret_cast<float4*>(&S_head[(size_t)(k0 + kr) * 64 + dv_base + c4 * 4]) = sr[kr];
-    }
-}
-
-#if __CUDA_ARCH__ >= 1000
+// Helpers for native SM100+ LDG.256 / STG.256 GDP state I/O & 256-bit warp-first Householder step (`ST-ATTN-068/069/072`).
 __device__ __forceinline__ void nc_ldg256_f32(const float* p, float (&o)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
         : "=f"(o[0]),"=f"(o[1]),"=f"(o[2]),"=f"(o[3]),"=f"(o[4]),"=f"(o[5]),"=f"(o[6]),"=f"(o[7]) : "l"(p) : "memory");
+#else
+    const float4 a = *reinterpret_cast<const float4*>(p);
+    const float4 b = *reinterpret_cast<const float4*>(p + 4);
+    o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
+    o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+#endif
 }
+
 __device__ __forceinline__ void nc_stg256_f32(float* p, const float (&in)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};\n"
         :: "l"(p), "f"(in[0]),"f"(in[1]),"f"(in[2]),"f"(in[3]),"f"(in[4]),"f"(in[5]),"f"(in[6]),"f"(in[7]) : "memory");
-}
+#else
+    *reinterpret_cast<float4*>(p)     = make_float4(in[0], in[1], in[2], in[3]);
+    *reinterpret_cast<float4*>(p + 4) = make_float4(in[4], in[5], in[6], in[7]);
 #endif
+}
 
-// Rank-3 Householder step on `float4 sr[4]` with warp-first K reduction (`off=16,8,4` across `k_in_warp`).
-__device__ __forceinline__ void nc_gdp_rank3_step_f4(
-        float4 (&sr)[4],
+__device__ __forceinline__ void nc_gdp_load_state_256(const float* __restrict__ S_head, int dv_base, float (&sr)[2][8]) {
+    const int tid = threadIdx.x;
+    const int c8 = tid & 1;
+    const int k0 = (tid >> 1) * 2;
+    nc_ldg256_f32(&S_head[(size_t)(k0 + 0) * 64 + dv_base + c8 * 8], sr[0]);
+    nc_ldg256_f32(&S_head[(size_t)(k0 + 1) * 64 + dv_base + c8 * 8], sr[1]);
+}
+
+__device__ __forceinline__ void nc_gdp_store_state_256(float* __restrict__ S_head, int dv_base, const float (&sr)[2][8]) {
+    const int tid = threadIdx.x;
+    const int c8 = tid & 1;
+    const int k0 = (tid >> 1) * 2;
+    nc_stg256_f32(&S_head[(size_t)(k0 + 0) * 64 + dv_base + c8 * 8], sr[0]);
+    nc_stg256_f32(&S_head[(size_t)(k0 + 1) * 64 + dv_base + c8 * 8], sr[1]);
+}
+
+// Rank-3 Householder step on 256-bit `float sr[2][8]` (`off = 16, 8, 4, 2`, `c8 = tid & 1`).
+__device__ __forceinline__ void nc_gdp_rank3_step_256(
+        float (&sr)[2][8],
         const float* __restrict__ sk0,
         const float* __restrict__ sk1,
         const float* __restrict__ sk2,
@@ -362,18 +392,21 @@ __device__ __forceinline__ void nc_gdp_rank3_step_f4(
         const float* __restrict__ sv1,
         const float* __restrict__ sv2,
         float alpha, float b0, float b1, float b2,
-        float* __restrict__ log_delta_tok, // nullable `[3, 64]` starting at layer/t/h
-        __nv_bfloat16* __restrict__ out_tok, // `[64]` starting at layer/t/h
+        float* __restrict__ log_delta_tok,
+        __nv_bfloat16* __restrict__ out_tok,
         int dv_base, float (*s_red)[16], float* s_delta) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int c4 = tid & 3;
-    const int k0 = (tid >> 2) * 4;
+    const int c8 = tid & 1;
+    const int k0 = (tid >> 1) * 2;
 
     #pragma unroll
-    for (int kr = 0; kr < 4; ++kr) {
-        sr[kr].x *= alpha; sr[kr].y *= alpha; sr[kr].z *= alpha; sr[kr].w *= alpha;
+    for (int kr = 0; kr < 2; ++kr) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            sr[kr][m] *= alpha;
+        }
     }
 
     const float* sk_ptrs[3] = { sk0, sk1, sk2 };
@@ -383,27 +416,25 @@ __device__ __forceinline__ void nc_gdp_rank3_step_f4(
     #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const float* skj = sk_ptrs[j];
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        const float kv0 = skj[k0 + 0];
+        const float kv1 = skj[k0 + 1];
+        float a[8];
         #pragma unroll
-        for (int kr = 0; kr < 4; ++kr) {
-            const float kv = skj[k0 + kr];
-            a0 = fmaf(sr[kr].x, kv, a0);
-            a1 = fmaf(sr[kr].y, kv, a1);
-            a2 = fmaf(sr[kr].z, kv, a2);
-            a3 = fmaf(sr[kr].w, kv, a3);
+        for (int m = 0; m < 8; ++m) {
+            a[m] = fmaf(sr[0][m], kv0, sr[1][m] * kv1);
         }
         #pragma unroll
-        for (int off = 16; off >= 4; off >>= 1) {
-            a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, off);
-            a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, off);
-            a2 += __shfl_xor_sync(0xFFFFFFFFu, a2, off);
-            a3 += __shfl_xor_sync(0xFFFFFFFFu, a3, off);
+        for (int off = 16; off >= 2; off >>= 1) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                a[m] += __shfl_xor_sync(0xFFFFFFFFu, a[m], off);
+            }
         }
-        if ((lane >> 2) == 0) {
-            s_red[warp][c4 * 4 + 0] = a0;
-            s_red[warp][c4 * 4 + 1] = a1;
-            s_red[warp][c4 * 4 + 2] = a2;
-            s_red[warp][c4 * 4 + 3] = a3;
+        if (lane < 2) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                s_red[warp][c8 * 8 + m] = a[m];
+            }
         }
         __syncthreads();
         if (tid < 16) {
@@ -415,44 +446,156 @@ __device__ __forceinline__ void nc_gdp_rank3_step_f4(
             }
         }
         __syncthreads();
-        const float4 dv = *reinterpret_cast<const float4*>(&s_delta[c4 * 4]);
+        const float* dptr = &s_delta[c8 * 8];
         #pragma unroll
-        for (int kr = 0; kr < 4; ++kr) {
-            const float kv = skj[k0 + kr];
-            sr[kr].x = fmaf(dv.x, kv, sr[kr].x);
-            sr[kr].y = fmaf(dv.y, kv, sr[kr].y);
-            sr[kr].z = fmaf(dv.z, kv, sr[kr].z);
-            sr[kr].w = fmaf(dv.w, kv, sr[kr].w);
+        for (int m = 0; m < 8; ++m) {
+            const float dv = dptr[m];
+            sr[0][m] = fmaf(dv, kv0, sr[0][m]);
+            sr[1][m] = fmaf(dv, kv1, sr[1][m]);
         }
     }
 
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-    #pragma unroll
-    for (int kr = 0; kr < 4; ++kr) {
-        const float qv = sq_row[k0 + kr];
-        o0 = fmaf(sr[kr].x, qv, o0);
-        o1 = fmaf(sr[kr].y, qv, o1);
-        o2 = fmaf(sr[kr].z, qv, o2);
-        o3 = fmaf(sr[kr].w, qv, o3);
+    if (out_tok != nullptr) {
+        const float qv0 = sq_row[k0 + 0];
+        const float qv1 = sq_row[k0 + 1];
+        float o[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            o[m] = fmaf(sr[0][m], qv0, sr[1][m] * qv1);
+        }
+        #pragma unroll
+        for (int off = 16; off >= 2; off >>= 1) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                o[m] += __shfl_xor_sync(0xFFFFFFFFu, o[m], off);
+            }
+        }
+        if (lane < 2) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                s_red[warp][c8 * 8 + m] = o[m];
+            }
+        }
+        __syncthreads();
+        if (tid < 16) {
+            const float o_val = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+            out_tok[dv_base + tid] = __float2bfloat16_rn(o_val);
+        }
     }
-    #pragma unroll
-    for (int off = 16; off >= 4; off >>= 1) {
-        o0 += __shfl_xor_sync(0xFFFFFFFFu, o0, off);
-        o1 += __shfl_xor_sync(0xFFFFFFFFu, o1, off);
-        o2 += __shfl_xor_sync(0xFFFFFFFFu, o2, off);
-        o3 += __shfl_xor_sync(0xFFFFFFFFu, o3, off);
+}
+
+#define NC_GDP_DFS_MAX_M    32u
+#define NC_GDP_DFS_ROOT     32u
+#define NC_GDP_DFS_SLOTS    3u
+#define NC_GDP_DFS_MAX_OPS  128u
+#define NC_GDP_OP_ROOT      0u
+#define NC_GDP_OP_SAVE      1u
+#define NC_GDP_OP_RESTORE   2u
+#define NC_GDP_OP_STEP      3u
+#define NC_GDP_OP_EMIT      4u
+#define NC_GDP_OP_LEAF      5u
+#define NC_GDP_SLOT_NONE    255u
+#define NC_GDP_SLOT_ROOT    254u
+#define NC_GDP_SLOT_RECOMP  253u
+
+struct NcGdpDfsMeta {
+    int32_t  par[NC_GDP_DFS_MAX_M];
+    uint32_t kids[NC_GDP_DFS_MAX_M + 1u];
+    uint32_t rem[NC_GDP_DFS_MAX_M + 1u];
+    uint32_t n_ops;
+    uint8_t  size[NC_GDP_DFS_MAX_M + 1u];
+    uint8_t  node[NC_GDP_DFS_MAX_M + 1u];
+    uint8_t  slot[NC_GDP_DFS_MAX_M + 1u];
+    uint8_t  dirty[NC_GDP_DFS_MAX_M + 1u];
+    uint8_t  path[NC_GDP_DFS_MAX_M + 1u];
+    uint8_t  ops[NC_GDP_DFS_MAX_OPS];
+};
+
+__device__ __forceinline__ void nc_gdp_dfs_push_op(NcGdpDfsMeta* m, uint32_t& n, uint32_t kind, uint32_t x) {
+    if (n < NC_GDP_DFS_MAX_OPS) m->ops[n] = (uint8_t)((kind << 5u) | (x & 31u));
+    n++;
+}
+
+__device__ __forceinline__ uint32_t nc_gdp_dfs_pick(uint32_t rem, const NcGdpDfsMeta* m) {
+    uint32_t best = 0u, best_key = 0xFFFFFFFFu;
+    for (uint32_t mask = rem; mask; mask &= mask - 1u) {
+        const uint32_t c = (uint32_t)__ffs((int)mask) - 1u;
+        const uint32_t key = m->kids[c] ? (uint32_t)m->size[c] : 0u;
+        if (key < best_key) { best_key = key; best = c; }
     }
-    if ((lane >> 2) == 0) {
-        s_red[warp][c4 * 4 + 0] = o0;
-        s_red[warp][c4 * 4 + 1] = o1;
-        s_red[warp][c4 * 4 + 2] = o2;
-        s_red[warp][c4 * 4 + 3] = o3;
+    return best;
+}
+
+__device__ __forceinline__ void nc_gdp_dfs_restore_ops(NcGdpDfsMeta* m, uint32_t& n, uint32_t u, uint8_t slot) {
+    if (slot == NC_GDP_SLOT_ROOT)  { nc_gdp_dfs_push_op(m, n, NC_GDP_OP_ROOT, 0u); return; }
+    if (slot < NC_GDP_DFS_SLOTS)   { nc_gdp_dfs_push_op(m, n, NC_GDP_OP_RESTORE, slot); return; }
+    uint32_t len = 0u;
+    for (int32_t c = (int32_t)u; c >= 0; c = m->par[c]) m->path[len++] = (uint8_t)c;
+    nc_gdp_dfs_push_op(m, n, NC_GDP_OP_ROOT, 0u);
+    while (len) nc_gdp_dfs_push_op(m, n, NC_GDP_OP_STEP, m->path[--len]);
+}
+
+__device__ __forceinline__ void nc_gdp_dfs_build(NcGdpDfsMeta* m, uint32_t M) {
+    for (uint32_t u = 0u; u <= NC_GDP_DFS_ROOT; ++u) { m->kids[u] = 0u; m->size[u] = 1u; }
+    for (uint32_t r = 0u; r < M; ++r) {
+        const int32_t p = m->par[r];
+        m->kids[p < 0 ? NC_GDP_DFS_ROOT : (uint32_t)p] |= (1u << r);
     }
-    __syncthreads();
-    if (tid < 16) {
-        const float o_val = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
-        out_tok[dv_base + tid] = __float2bfloat16_rn(o_val);
+    for (uint32_t r = M; r-- > 0u;) {
+        const int32_t p = m->par[r];
+        m->size[p < 0 ? NC_GDP_DFS_ROOT : (uint32_t)p] =
+            (uint8_t)(m->size[p < 0 ? NC_GDP_DFS_ROOT : (uint32_t)p] + m->size[r]);
     }
+    uint32_t n = 0u, sp = 1u;
+    uint32_t free_slots = (1u << NC_GDP_DFS_SLOTS) - 1u;
+    m->node[0] = (uint8_t)NC_GDP_DFS_ROOT;
+    m->rem[0]  = m->kids[NC_GDP_DFS_ROOT];
+    m->slot[0] = NC_GDP_SLOT_NONE;
+    m->dirty[0] = 0u;
+    while (sp) {
+        const uint32_t f = sp - 1u, u = m->node[f];
+        if (!m->rem[f]) { sp--; continue; }
+        const uint32_t c = nc_gdp_dfs_pick(m->rem[f], m);
+        m->rem[f] &= ~(1u << c);
+        const bool last = (m->rem[f] == 0u);
+        const bool leaf = (m->kids[c] == 0u);
+        if (m->dirty[f]) {
+            nc_gdp_dfs_restore_ops(m, n, u, m->slot[f]);
+            m->dirty[f] = 0u;
+            if (last && m->slot[f] < NC_GDP_DFS_SLOTS) {
+                free_slots |= (1u << m->slot[f]);
+                m->slot[f] = NC_GDP_SLOT_NONE;
+            }
+        }
+        if (leaf && !last) {
+            nc_gdp_dfs_push_op(m, n, NC_GDP_OP_LEAF, c);
+            continue;
+        }
+        if (!last && m->slot[f] == NC_GDP_SLOT_NONE) {
+            if (u == NC_GDP_DFS_ROOT) {
+                m->slot[f] = NC_GDP_SLOT_ROOT;
+            } else if (free_slots) {
+                const uint32_t s = (uint32_t)__ffs((int)free_slots) - 1u;
+                free_slots &= ~(1u << s);
+                m->slot[f] = (uint8_t)s;
+                nc_gdp_dfs_push_op(m, n, NC_GDP_OP_SAVE, s);
+            } else {
+                m->slot[f] = NC_GDP_SLOT_RECOMP;
+            }
+            m->dirty[f] = 1u;
+        } else if (!last) {
+            m->dirty[f] = 1u;
+        }
+        nc_gdp_dfs_push_op(m, n, NC_GDP_OP_EMIT, c);
+        if (!leaf) {
+            m->node[sp]  = (uint8_t)c;
+            m->rem[sp]   = m->kids[c];
+            m->slot[sp]  = NC_GDP_SLOT_NONE;
+            m->dirty[sp] = 0u;
+            sp++;
+        }
+    }
+    m->n_ops = (n < NC_GDP_DFS_MAX_OPS) ? n : NC_GDP_DFS_MAX_OPS;
 }
 
 __device__ __forceinline__ void nc_gdp_recurrent_core(
@@ -469,10 +612,7 @@ __device__ __forceinline__ void nc_gdp_recurrent_core(
         float* __restrict__ log_sk,
         float* __restrict__ log_delta,
         int M, int H_local, int has_lower_bound, float lower_bound,
-        int a_stride, int b_stride,
-        const int* __restrict__ tree_parents = nullptr,
-        const uint32_t* __restrict__ tree_save_mask_ptr = nullptr,
-        float* __restrict__ tree_s_buf = nullptr) {
+        int a_stride, int b_stride) {
     const int h = blockIdx.x >> 2;
     const int tile = blockIdx.x & 3;
     if (h >= H_local) return;
@@ -484,8 +624,6 @@ __device__ __forceinline__ void nc_gdp_recurrent_core(
     const float a_exp = expf(A_log[h]);
     const float dt_b = dt_bias[h];
     const float q_scale = 0.08838834764831845f;
-    const uint32_t save_mask = (tree_parents != nullptr && tree_save_mask_ptr != nullptr)
-        ? *tree_save_mask_ptr : 0u;
 
     __shared__ float sk[3][128];
     __shared__ float sq[128];
@@ -496,16 +634,10 @@ __device__ __forceinline__ void nc_gdp_recurrent_core(
     __shared__ float s_inv[4];
 
     float* S_head = state + (size_t)h * 8192;
-    float4 sr[4];
-    nc_gdp_load_state_f4(S_head, dv_base, sr);
+    float sr[2][8];
+    nc_gdp_load_state_256(S_head, dv_base, sr);
 
     for (int t = 0; t < M; ++t) {
-        if (tree_parents != nullptr && t > 0) {
-            const int par = tree_parents[t];
-            if (par >= 0 && par != t - 1) {
-                nc_gdp_load_state_f4(tree_s_buf + ((size_t)par * H_local + h) * 8192, dv_base, sr);
-            }
-        }
         const float u_dec = __bfloat162float(raw_a[(size_t)t * a_stride + h]) + dt_b;
         const float sp = (u_dec > 20.0f) ? u_dec : log1pf(expf(u_dec));
         float g = -a_exp * sp;
@@ -563,18 +695,15 @@ __device__ __forceinline__ void nc_gdp_recurrent_core(
         float* ld_ptr = (log_delta != nullptr && t < NC_MAX_VERIFY)
             ? (log_delta + (((size_t)t * H_local + h) * 3) * 64)
             : nullptr;
-        nc_gdp_rank3_step_f4(
+        nc_gdp_rank3_step_256(
             sr, sk[0], sk[1], sk[2], sq, sv[0], sv[1], sv[2],
             alpha, b0, b1, b2, ld_ptr, out + ((size_t)t * H_local + h) * 64,
             dv_base, s_red, s_delta);
-        if (tree_parents != nullptr && t < 32 && (save_mask & (1u << t)) != 0u) {
-            nc_gdp_store_state_f4(tree_s_buf + ((size_t)t * H_local + h) * 8192, dv_base, sr);
-        }
         if (t + 1 < M) __syncthreads();
     }
 
-    if (log_alpha == nullptr && tree_parents == nullptr) {
-        nc_gdp_store_state_f4(S_head, dv_base, sr);
+    if (log_alpha == nullptr) {
+        nc_gdp_store_state_256(S_head, dv_base, sr);
     }
 }
 
@@ -600,7 +729,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent(
         a_stride, b_stride);
 }
 
-// 2a-tree. Read-only Tree-DFlash2 GDP Recurrence (`tree_parents[0] = -1`, `tree_save_mask` dynamic in DRAM for CUDA Graphs!).
+// 2a-tree. ST-ATTN-069 Light-First DFS zero-mid_s Read-Only Tree-DFlash2 GDP Recurrence.
+//          Uses 3 thread-private SMEM checkpoint slots (24 KiB -> 0 barriers per SAVE/RESTORE,
+//          0 global `tree_s_buf` reads/writes, 0 recompute for all M <= 29 trees!).
 // grid: (H_local * 4, 1), block: 128
 extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent_tree(
         const __nv_bfloat16* __restrict__ q,
@@ -618,13 +749,153 @@ extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent_tre
         int M, int H_local, int has_lower_bound, float lower_bound,
         int a_stride, int b_stride,
         const int* __restrict__ tree_parents,
-        const uint32_t* __restrict__ tree_save_mask_ptr,
-        float* __restrict__ tree_s_buf) {
+        const uint32_t* __restrict__ /*tree_save_mask_ptr*/,
+        float* __restrict__ /*tree_s_buf*/) {
     NC_PDL_ENTRY();
-    nc_gdp_recurrent_core(
-        q, k, v, raw_a, raw_b, A_log, dt_bias, state, out,
-        log_alpha, log_sk, log_delta, M, H_local, has_lower_bound, lower_bound,
-        a_stride, b_stride, tree_parents, tree_save_mask_ptr, tree_s_buf);
+    const int h = blockIdx.x >> 2;
+    const int tile = blockIdx.x & 3;
+    if (h >= H_local || M <= 0 || M > (int)NC_GDP_DFS_MAX_M) return;
+    const int dv_base = tile * 16;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c8 = tid & 1;
+    const int k0 = (tid >> 1) * 2;
+
+    const float a_exp = expf(A_log[h]);
+    const float dt_b = dt_bias[h];
+    const float q_scale = 0.08838834764831845f;
+
+    __shared__ float s_chk[NC_GDP_DFS_SLOTS][128][16]; // 24 KiB: ZERO barriers per save/restore!
+    __shared__ NcGdpDfsMeta meta;
+    __shared__ float s_alpha[NC_GDP_DFS_MAX_M];
+    __shared__ float s_beta[NC_GDP_DFS_MAX_M][3];
+    __shared__ float sk[3][128];
+    __shared__ float sq[128];
+    __shared__ float sv[3][16];
+    __shared__ float s_red[4][16];
+    __shared__ float s_delta[16];
+    __shared__ float s_norm[4][4];
+    __shared__ float s_inv[4];
+
+    if (tid < M) {
+        meta.par[tid] = tree_parents ? tree_parents[tid] : (tid - 1);
+        const float u_dec = __bfloat162float(raw_a[(size_t)tid * a_stride + h]) + dt_b;
+        const float sp = (u_dec > 20.0f) ? u_dec : log1pf(expf(u_dec));
+        float g = -a_exp * sp;
+        if (has_lower_bound && g < lower_bound) g = lower_bound;
+        const float alpha = expf(g);
+        s_alpha[tid] = alpha;
+        if (log_alpha != nullptr && tile == 0 && tid < NC_MAX_VERIFY) {
+            log_alpha[(size_t)tid * H_local + h] = alpha;
+        }
+        const size_t b_tok_base = (size_t)tid * b_stride + (size_t)h * 3;
+        s_beta[tid][0] = nc_sigmoid(__bfloat162float(raw_b[b_tok_base + 0]));
+        s_beta[tid][1] = nc_sigmoid(__bfloat162float(raw_b[b_tok_base + 1]));
+        s_beta[tid][2] = nc_sigmoid(__bfloat162float(raw_b[b_tok_base + 2]));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        nc_gdp_dfs_build(&meta, (uint32_t)M);
+    }
+    __syncthreads();
+
+    float* S_head = state + (size_t)h * 8192;
+    float sr[2][8];
+    nc_gdp_load_state_256(S_head, dv_base, sr);
+
+    const uint32_t n_ops = meta.n_ops;
+    for (uint32_t oi = 0u; oi < n_ops; ++oi) {
+        const uint8_t enc = meta.ops[oi];
+        const uint32_t op = (uint32_t)(enc >> 5u);
+        const int t = (int)(enc & 31u);
+        if (op == NC_GDP_OP_ROOT) {
+            nc_gdp_load_state_256(S_head, dv_base, sr);
+            continue;
+        }
+        if (op == NC_GDP_OP_SAVE) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                *reinterpret_cast<float4*>(&s_chk[t][k0 + r][c8 * 8 + 0]) =
+                    make_float4(sr[r][0], sr[r][1], sr[r][2], sr[r][3]);
+                *reinterpret_cast<float4*>(&s_chk[t][k0 + r][c8 * 8 + 4]) =
+                    make_float4(sr[r][4], sr[r][5], sr[r][6], sr[r][7]);
+            }
+            continue;
+        }
+        if (op == NC_GDP_OP_RESTORE) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float4 a = *reinterpret_cast<const float4*>(&s_chk[t][k0 + r][c8 * 8 + 0]);
+                const float4 b = *reinterpret_cast<const float4*>(&s_chk[t][k0 + r][c8 * 8 + 4]);
+                sr[r][0] = a.x; sr[r][1] = a.y; sr[r][2] = a.z; sr[r][3] = a.w;
+                sr[r][4] = b.x; sr[r][5] = b.y; sr[r][6] = b.z; sr[r][7] = b.w;
+            }
+            continue;
+        }
+
+        const size_t k_tok_base = ((size_t)t * H_local + h) * 3 * 128;
+        const size_t v_tok_base = ((size_t)t * H_local + h) * 3 * 64;
+        const float kv0 = __bfloat162float(k[k_tok_base + 0 * 128 + tid]);
+        const float kv1 = __bfloat162float(k[k_tok_base + 1 * 128 + tid]);
+        const float kv2 = __bfloat162float(k[k_tok_base + 2 * 128 + tid]);
+        const float qv  = __bfloat162float(q[((size_t)t * H_local + h) * 128 + tid]);
+        const float w0 = nc_warp_sum(kv0 * kv0);
+        const float w1 = nc_warp_sum(kv1 * kv1);
+        const float w2 = nc_warp_sum(kv2 * kv2);
+        const float w3 = nc_warp_sum(qv  * qv);
+        if (lane == 0) {
+            s_norm[0][warp] = w0; s_norm[1][warp] = w1;
+            s_norm[2][warp] = w2; s_norm[3][warp] = w3;
+        }
+        if (tid < 48) {
+            const int jj = tid >> 4;
+            const int cc = tid & 15;
+            sv[jj][cc] = __bfloat162float(v[v_tok_base + (size_t)jj * 64 + dv_base + cc]);
+        }
+        __syncthreads();
+        if (tid < 4) {
+            const float tot = s_norm[tid][0] + s_norm[tid][1] + s_norm[tid][2] + s_norm[tid][3];
+            s_inv[tid] = (tid == 3) ? (rsqrtf(tot + 1e-6f) * q_scale) : rsqrtf(tot + 1e-6f);
+        }
+        __syncthreads();
+        const float kn0 = kv0 * s_inv[0];
+        const float kn1 = kv1 * s_inv[1];
+        const float kn2 = kv2 * s_inv[2];
+        sk[0][tid] = kn0; sk[1][tid] = kn1; sk[2][tid] = kn2;
+        sq[tid]    = qv * s_inv[3];
+        const bool emit_out = (op != NC_GDP_OP_STEP);
+        if (emit_out && log_sk != nullptr && tile == 0 && t < NC_MAX_VERIFY) {
+            const size_t lbase = (((size_t)t * H_local + h) * 3) * 128 + tid;
+            log_sk[lbase + 0 * 128] = kn0;
+            log_sk[lbase + 1 * 128] = kn1;
+            log_sk[lbase + 2 * 128] = kn2;
+        }
+        __syncthreads();
+
+        float* ld_ptr = (emit_out && log_delta != nullptr && t < NC_MAX_VERIFY)
+            ? (log_delta + (((size_t)t * H_local + h) * 3) * 64)
+            : nullptr;
+        __nv_bfloat16* out_tok = emit_out ? (out + ((size_t)t * H_local + h) * 64) : nullptr;
+        if (op == NC_GDP_OP_LEAF) {
+            float sr_leaf[2][8];
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) sr_leaf[r][m] = sr[r][m];
+            }
+            nc_gdp_rank3_step_256(
+                sr_leaf, sk[0], sk[1], sk[2], sq, sv[0], sv[1], sv[2],
+                s_alpha[t], s_beta[t][0], s_beta[t][1], s_beta[t][2],
+                ld_ptr, out_tok, dv_base, s_red, s_delta);
+        } else {
+            nc_gdp_rank3_step_256(
+                sr, sk[0], sk[1], sk[2], sq, sv[0], sv[1], sv[2],
+                s_alpha[t], s_beta[t][0], s_beta[t][1], s_beta[t][2],
+                ld_ptr, out_tok, dv_base, s_red, s_delta);
+        }
+        if (oi + 1u < n_ops) __syncthreads();
+    }
 }
 
 // 2b. Multi-lane batched coalesced float4 Read-Only Verify / Plain GDP Recurrence (`B = 1..32`).
@@ -673,8 +944,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent_bat
     __shared__ float s_inv[4];
 
     float* S_head = reinterpret_cast<float*>(state_ptrs[lane_b]) + (size_t)h * 8192;
-    float4 sr[4];
-    nc_gdp_load_state_f4(S_head, dv_base, sr);
+    float sr[2][8];
+    nc_gdp_load_state_256(S_head, dv_base, sr);
 
     for (int lt = 0; lt < rlen; ++lt) {
         const int t = r0 + lt;
@@ -735,7 +1006,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent_bat
         float* ld_ptr = (log_delta != nullptr && t < NC_MAX_VERIFY)
             ? (log_delta + (((size_t)t * H_local + h) * 3) * 64)
             : nullptr;
-        nc_gdp_rank3_step_f4(
+        nc_gdp_rank3_step_256(
             sr, sk[0], sk[1], sk[2], sq, sv[0], sv[1], sv[2],
             alpha, b0, b1, b2, ld_ptr, out + ((size_t)t * H_local + h) * 64,
             dv_base, s_red, s_delta);
@@ -743,7 +1014,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_gdp_recurrent_bat
     }
 
     if (log_alpha == nullptr) {
-        nc_gdp_store_state_f4(S_head, dv_base, sr);
+        nc_gdp_store_state_256(S_head, dv_base, sr);
     }
 }
 
@@ -782,8 +1053,8 @@ __device__ __forceinline__ void nc_gdp_simt16_body(
     __shared__ float s_red[4][16];
     __shared__ float s_delta[16];
 
-    float4 sr[4];
-    nc_gdp_load_state_f4(S_head, dv_base, sr);
+    float sr[2][8];
+    nc_gdp_load_state_256(S_head, dv_base, sr);
 
     for (int off_t = 0; off_t < rlen; off_t += 16) {
         const int rem = min(16, rlen - off_t);
@@ -858,7 +1129,7 @@ __device__ __forceinline__ void nc_gdp_simt16_body(
             float* ld_ptr = (log_delta != nullptr && t < NC_MAX_VERIFY)
                 ? (log_delta + (((size_t)t * H_local + h) * 3) * 64)
                 : nullptr;
-            nc_gdp_rank3_step_f4(
+            nc_gdp_rank3_step_256(
                 sr, s_K[lt][0], s_K[lt][1], s_K[lt][2], s_Q[lt],
                 s_V[lt][0], s_V[lt][1], s_V[lt][2],
                 s_alpha[lt], s_beta[lt][0], s_beta[lt][1], s_beta[lt][2],
@@ -870,7 +1141,7 @@ __device__ __forceinline__ void nc_gdp_simt16_body(
     }
 
     if (log_alpha == nullptr) {
-        nc_gdp_store_state_f4(S_head, dv_base, sr);
+        nc_gdp_store_state_256(S_head, dv_base, sr);
     }
 }
 
@@ -961,9 +1232,11 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_mamba2_gate_norm
     const float y1 = o1 * nc_silu(z1);
     const float sq = nc_warp_sum(fmaf(y0, y0, y1 * y1));
     const float inv = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    const float w0 = o_norm ? __bfloat162float(o_norm[wbase + lane]) : 1.0f;
+    const float w1 = o_norm ? __bfloat162float(o_norm[wbase + lane + 32]) : 1.0f;
 
-    out[base + lane]      = __float2bfloat16_rn(y0 * inv * __bfloat162float(o_norm[wbase + lane]));
-    out[base + lane + 32] = __float2bfloat16_rn(y1 * inv * __bfloat162float(o_norm[wbase + lane + 32]));
+    out[base + lane]      = __float2bfloat16_rn(y0 * inv * w0);
+    out[base + lane + 32] = __float2bfloat16_rn(y1 * inv * w1);
 }
 
 // 4. Single-launch ZERO-checkpoint 0-ULP deferred commit across ALL GDP layers from live State + Rank-3 journal (`ST-ATTN-017/068/075`).
@@ -976,21 +1249,22 @@ __device__ __forceinline__ void nc_gdp_commit_journal_body(
         const int* __restrict__ path_nodes = nullptr) {
     const int dv_base = tile * 16;
     const int tid = threadIdx.x;
-    const int c4 = tid & 3;
-    const int k0 = (tid >> 2) * 4;
+    const int c8 = tid & 1;
+    const int k0 = (tid >> 1) * 2;
 
     __shared__ float sk[3][128];
     __shared__ float sd[3][16];
 
-    float4 sr[4];
-    nc_gdp_load_state_f4(S_head, dv_base, sr);
+    float sr[2][8];
+    nc_gdp_load_state_256(S_head, dv_base, sr);
 
     for (int lt = 0; lt < n_accept; ++lt) {
         const int t = (path_nodes != nullptr) ? path_nodes[lt] : (log_row_start + lt);
         const float alpha = log_alpha_layer[(size_t)t * H_local + h];
         #pragma unroll
-        for (int kr = 0; kr < 4; ++kr) {
-            sr[kr].x *= alpha; sr[kr].y *= alpha; sr[kr].z *= alpha; sr[kr].w *= alpha;
+        for (int kr = 0; kr < 2; ++kr) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) sr[kr][m] *= alpha;
         }
         const size_t sk_base = (((size_t)t * H_local + h) * 3) * 128 + tid;
         sk[0][tid] = log_sk_layer[sk_base + 0 * 128];
@@ -1004,19 +1278,19 @@ __device__ __forceinline__ void nc_gdp_commit_journal_body(
         __syncthreads();
         #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            const float4 dv = *reinterpret_cast<const float4*>(&sd[j][c4 * 4]);
+            const float* dptr = &sd[j][c8 * 8];
+            const float kv0 = sk[j][k0 + 0];
+            const float kv1 = sk[j][k0 + 1];
             #pragma unroll
-            for (int kr = 0; kr < 4; ++kr) {
-                const float kv = sk[j][k0 + kr];
-                sr[kr].x = fmaf(dv.x, kv, sr[kr].x);
-                sr[kr].y = fmaf(dv.y, kv, sr[kr].y);
-                sr[kr].z = fmaf(dv.z, kv, sr[kr].z);
-                sr[kr].w = fmaf(dv.w, kv, sr[kr].w);
+            for (int m = 0; m < 8; ++m) {
+                const float dv = dptr[m];
+                sr[0][m] = fmaf(dv, kv0, sr[0][m]);
+                sr[1][m] = fmaf(dv, kv1, sr[1][m]);
             }
         }
         if (lt + 1 < n_accept) __syncthreads();
     }
-    nc_gdp_store_state_f4(S_head, dv_base, sr);
+    nc_gdp_store_state_256(S_head, dv_base, sr);
 }
 
 // grid: (H_local * 4, num_gdp_layers), block: 128
@@ -1240,15 +1514,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_gdp_prefill_wy_tc
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             const int c0 = ni * 8 + 2 * tig;
-            const int c1 = c0 + 1;
-            sr[mh][ni][0] = S_head[(size_t)ka * 64 + dv_base + c0];
-            sr[mh][ni][1] = S_head[(size_t)ka * 64 + dv_base + c1];
-            sr[mh][ni][2] = S_head[(size_t)kb * 64 + dv_base + c0];
-            sr[mh][ni][3] = S_head[(size_t)kb * 64 + dv_base + c1];
-            s_S[ka][c0] = __bfloat16_as_ushort(__float2bfloat16_rn(sr[mh][ni][0]));
-            s_S[ka][c1] = __bfloat16_as_ushort(__float2bfloat16_rn(sr[mh][ni][1]));
-            s_S[kb][c0] = __bfloat16_as_ushort(__float2bfloat16_rn(sr[mh][ni][2]));
-            s_S[kb][c1] = __bfloat16_as_ushort(__float2bfloat16_rn(sr[mh][ni][3]));
+            const float2 sa = *reinterpret_cast<const float2*>(&S_head[(size_t)ka * 64 + dv_base + c0]);
+            const float2 sb = *reinterpret_cast<const float2*>(&S_head[(size_t)kb * 64 + dv_base + c0]);
+            sr[mh][ni][0] = sa.x; sr[mh][ni][1] = sa.y;
+            sr[mh][ni][2] = sb.x; sr[mh][ni][3] = sb.y;
+            *reinterpret_cast<uint32_t*>(&s_S[ka][c0]) = nc_pack_u16x2(
+                __bfloat16_as_ushort(__float2bfloat16_rn(sa.x)),
+                __bfloat16_as_ushort(__float2bfloat16_rn(sa.y)));
+            *reinterpret_cast<uint32_t*>(&s_S[kb][c0]) = nc_pack_u16x2(
+                __bfloat16_as_ushort(__float2bfloat16_rn(sb.x)),
+                __bfloat16_as_ushort(__float2bfloat16_rn(sb.y)));
         }
     }
     __syncthreads();
@@ -1561,7 +1836,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_gdp_prefill_wy_tc
         if (t0 + 16 < M) __syncthreads();
     }
 
-    // Store updated FP32 state back to DRAM!
+    // Store updated FP32 state back to DRAM with coalesced 64-bit `float2` stores!
     #pragma unroll
     for (int mh = 0; mh < 2; ++mh) {
         const int ka = warp * 32 + mh * 16 + gid;
@@ -1569,11 +1844,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_gdp_prefill_wy_tc
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             const int c0 = ni * 8 + 2 * tig;
-            const int c1 = c0 + 1;
-            S_head[(size_t)ka * 64 + dv_base + c0] = sr[mh][ni][0];
-            S_head[(size_t)ka * 64 + dv_base + c1] = sr[mh][ni][1];
-            S_head[(size_t)kb * 64 + dv_base + c0] = sr[mh][ni][2];
-            S_head[(size_t)kb * 64 + dv_base + c1] = sr[mh][ni][3];
+            *reinterpret_cast<float2*>(&S_head[(size_t)ka * 64 + dv_base + c0]) =
+                make_float2(sr[mh][ni][0], sr[mh][ni][1]);
+            *reinterpret_cast<float2*>(&S_head[(size_t)kb * 64 + dv_base + c0]) =
+                make_float2(sr[mh][ni][2], sr[mh][ni][3]);
         }
     }
 }

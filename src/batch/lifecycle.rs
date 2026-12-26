@@ -134,8 +134,16 @@ impl BatchScheduler {
             16usize.min(crate::gpu::MAX_VERIFY)
         };
         let per_lane_cap = if df2.is_some() { mtp_depth.max(8) } else { mtp_depth.max(4) };
+        let discrete_20g_cap = if !crate::memwatch::is_integrated_uma()
+            && gpu.tp_world() <= 1
+            && crate::memwatch::device_mem_info().is_some_and(|(_, tot)| tot <= (20u64 << 30))
+        {
+            64usize.min(crate::gpu::MAX_VERIFY)
+        } else {
+            crate::gpu::MAX_VERIFY
+        };
         let max_verify_live_init = if mtp_lanes || (df2.is_some() && max_batch >= 2) {
-            (max_batch * per_lane_cap).clamp(min_verify_live, crate::gpu::MAX_VERIFY)
+            (max_batch * per_lane_cap).clamp(min_verify_live, discrete_20g_cap)
         } else {
             min_verify_live
         };
@@ -149,11 +157,33 @@ impl BatchScheduler {
                       gpu.tp_world());
             false
         } else { audit_on };
-        let kv_pool_req = super::kv_pool::kv_pool_resolve(&gpu, audit_on);
+        let lazy_no_gb_discrete = !crate::memwatch::is_integrated_uma()
+            && gpu.tp_world() <= 1
+            && !audit_on
+            && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy)
+            && crate::kv_vmm::pool_bytes_from_opts().is_none();
+        let mut kv_pool_req = if lazy_no_gb_discrete {
+            Some(crate::gpu::KvPoolRequest {
+                mode: crate::kv_vmm::Mode::Lazy,
+                pool_bytes: None,
+            })
+        } else {
+            super::kv_pool::kv_pool_resolve(&gpu, audit_on)
+        };
         let defer_mtp_kv = mtp_has_head
             && df2.is_some()
             && is_df2_src(mtp.spec_source());
         let boot_headroom = crate::memwatch::default_boot_headroom_bytes(gpu.tp_world() <= 1);
+        // Wave 4D: Allocate `df2_sink_tree` BEFORE discrete lazy-KV sizing so its `MAX_VERIFY`-column
+        // device buffer (~32 MiB) is already reflected in `device_available_bytes()`!
+        let df2_sink_tree = if df2.is_some()
+            && (matches!(mtp.spec_source(), SpecSource::DFlash2Tree)
+                || copy_arm.is_some()
+                || max_batch > 1
+                || crate::opts::var(crate::opt!("df2-ctree")).map(|v| v != "off").unwrap_or(false))
+        {
+            Some(std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY)))
+        } else { None };
         // Zero-checkpoint read-only GDN verify (`gdn_ro` + deferred rank-1 journal): covers all
         // serving chain, 2-branch Pivot-Tree, and uniform/ragged forest verify paths (DWarp-v2,
         // MTP, GaaD, copy-span, DSpark, DFlash v1), letting `s_state` omit the trailing `n_ckpt`
@@ -164,6 +194,100 @@ impl BatchScheduler {
             && step_dump.is_none()
             && !tree_draft
             && !src_is_tree;
+        // Pre-initialize GDN read-only forest replay & deferred journal slabs (~430 MiB on 35B)
+        // UPFRONT before discrete KV-pool sizing so their device footprint is already reflected
+        // in `device_available_bytes()` and can never fail lazily on the first request!
+        if s_state_ro_only {
+            let _ = gpu.gdn_forest_replay();
+        }
+        // On discrete TP=1 GPUs, if eager KV allocation for `max_batch x kv_stride` overflows
+        // usable VRAM (or `--kv-pool lazy` was passed without `--kv-pool-gb`), auto-size a 2 MiB-page
+        // lazy VMM KV pool from the remaining VRAM budget so all 32 concurrent lanes and full 256K+
+        // virtual context windows boot cleanly without eager OOM.
+        if !crate::memwatch::is_integrated_uma()
+            && gpu.tp_world() <= 1
+            && !audit_on
+            && crate::opts::var(crate::opt!("kv-pool")).ok().as_deref() != Some("off")
+        {
+            let need_auto_lazy = match kv_pool_req {
+                Some(crate::gpu::KvPoolRequest { mode: crate::kv_vmm::Mode::Lazy, pool_bytes: None }) => true,
+                None => {
+                    if let Some(avail) = crate::memwatch::device_available_bytes() {
+                        let usable = avail.saturating_sub(boot_headroom);
+                        let n_ck = if has_spec_ckpt {
+                            if uses_full_ckpt_band { max_verify_live_init } else { mtp_depth.saturating_sub(1).max(1) }
+                        } else {
+                            0
+                        };
+                        let p_slots = if prefix_cache { max_batch * (1 + ring_ckpt_k) } else { 0 };
+                        let s_base = max_batch + p_slots;
+                        let n_st = s_base + n_ck;
+                        let n_s_st = if s_state_ro_only { s_base } else { n_st };
+                        let eager_min = gpu.estimate_boot_state_bytes_split(
+                            max_batch, n_st, n_s_st, kv_stride, None, mtp_has_head, defer_mtp_kv, max_batch,
+                        );
+                        eager_min > usable
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if need_auto_lazy {
+                if let Some(avail) = crate::memwatch::device_available_bytes() {
+                    let usable = avail.saturating_sub(boot_headroom);
+                    let n_ck = if has_spec_ckpt {
+                        if uses_full_ckpt_band { max_verify_live_init } else { mtp_depth.saturating_sub(1).max(1) }
+                    } else {
+                        0
+                    };
+                    let p_slots = if prefix_cache { max_batch * (1 + ring_ckpt_k) } else { 0 };
+                    let s_base = max_batch + p_slots;
+                    let n_st = s_base + n_ck;
+                    let n_s_st = if s_state_ro_only { s_base } else { n_st };
+                    let zero_pool = Some(crate::gpu::KvPoolRequest {
+                        mode: crate::kv_vmm::Mode::Lazy,
+                        pool_bytes: Some(0),
+                    });
+                    let non_kv_b = gpu.estimate_boot_state_bytes_split(
+                        max_batch, n_st, n_s_st, kv_stride, zero_pool, mtp_has_head, defer_mtp_kv, max_batch,
+                    );
+                    let eager_b = gpu.estimate_boot_state_bytes_split(
+                        max_batch, n_st, n_s_st, kv_stride, None, mtp_has_head, defer_mtp_kv, max_batch,
+                    );
+                    let full_kv_only = eager_b.saturating_sub(non_kv_b);
+                    // On <= 20 GiB discrete GPUs, `boot_headroom` is already 512 MiB (`Pool` is
+                    // capped at 256 MiB and trimmed between prefill windows); adding 256 MiB slack
+                    // reserves 768 MiB total post-KV headroom (eliminating `Pool` OOM retries across
+                    // 4K prefill chunks & `c=16..32`) while giving `KvVmm` ~0.52-0.70 GiB for
+                    // 45K-80K long-context prompts and `--prefix-cache` aux GDN checkpoints.
+                    let is_tight_discrete = crate::memwatch::device_mem_info()
+                        .map_or(false, |(_, total)| total <= (20u64 << 30));
+                    let slack = if is_tight_discrete {
+                        256u64 << 20
+                    } else {
+                        576u64 << 20
+                    };
+                    let budget_for_pool = usable.saturating_sub(non_kv_b).saturating_sub(slack);
+                    let page = crate::kv_vmm::PAGE as u64;
+                    let auto_bytes = (budget_for_pool.min(full_kv_only) / page) * page;
+                    if auto_bytes >= (64u64 << 20) {
+                        kv_pool_req = Some(crate::gpu::KvPoolRequest {
+                            mode: crate::kv_vmm::Mode::Lazy,
+                            pool_bytes: Some(auto_bytes as usize),
+                        });
+                        crate::boot_report::notice(&format!(
+                            "discrete VRAM: auto-sized --kv-pool lazy to {:.2} GiB ({} lanes x {} ctx virtual planes; \
+                             eager KV would require {:.2} GiB)",
+                            auto_bytes as f64 / (1u64 << 30) as f64,
+                            max_batch,
+                            kv_stride,
+                            full_kv_only as f64 / (1u64 << 30) as f64,
+                        ));
+                    }
+                }
+            }
+        }
         let layout_for = |mv: usize| -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
             let n_ckpt = if has_spec_ckpt {
                 if uses_full_ckpt_band { mv } else { mtp_depth.saturating_sub(1).max(1) }
@@ -350,18 +474,11 @@ impl BatchScheduler {
             println!("Skipping CUDA graphs: PLE table is SSD-resident (host gather inside the forward).");
             usize::MAX
         };
-        // Wave 4D: Attach `df2_sink_tree` BEFORE `capture_decode_graph`/`capture_decode_sample_graph`
+        // Attach `df2_sink_tree` BEFORE `capture_decode_graph`/`capture_decode_sample_graph`
         // so Phase-B `batched_decode` CUDA graphs at `b > df2::block()` also capture causal taps!
-        let df2_sink_tree = if df2.is_some()
-            && (matches!(mtp.spec_source(), SpecSource::DFlash2Tree)
-                || copy_arm.is_some()
-                || max_batch > 1
-                || crate::opts::var(crate::opt!("df2-ctree")).map(|v| v != "off").unwrap_or(false))
-        {
-            let ws = std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY));
+        if let Some(ws) = &df2_sink_tree {
             gpu.set_df2_capture_tree(ws.clone());
-            Some(ws)
-        } else { None };
+        }
         // Phase P3: Unify all per-row `W::Fp8` weights in-place to single `k32` panels BEFORE
         // capturing decode CUDA graphs (0 B duplication, eliminates lazy `fp8e_map` ~3.1 GiB!).
         gpu.unify_fp8_k32_inplace();
@@ -373,13 +490,36 @@ impl BatchScheduler {
                 .context("zero slot_ids_dev for lazy-pool boot capture")?;
             gpu.dev().synchronize().context("sync slot_ids_dev before boot capture")?;
         }
+        // On single-GPU discrete cards with <= 20 GiB total VRAM, instantiating 64 full-model
+        // `cudaGraphExec_t` handles (`32` decode + `32` sample) consumes ~1.12 GiB of driver VRAM.
+        // Capturing the 10 key concurrency buckets `[1, 2, 3, 4, 6, 8, 12, 16, 24, 32]` (plus
+        // `max_batch` if distinct) cuts driver graph footprint to ~350 MiB while keeping every
+        // benchmark and production concurrency bucket CUDA-graphed (`decode.rs` falls back per-step
+        // to resident kernel dispatch for any intermediate ramp size).
+        let selective_low_vram_graphs = gpu.tp_world() <= 1
+            && !crate::memwatch::is_integrated_uma()
+            && crate::memwatch::device_mem_info().is_some_and(|(_, tot)| tot <= (20u64 << 30));
+        let graph_batch_buckets: Vec<usize> = if selective_low_vram_graphs && max_batch > 8 {
+            let mut bs: Vec<usize> = [1usize, 2, 4, 8, 16, 32]
+                .into_iter()
+                .filter(|&b| b <= max_batch)
+                .collect();
+            if max_batch >= 1 && !bs.contains(&max_batch) {
+                bs.push(max_batch);
+                bs.sort_unstable();
+            }
+            bs
+        } else {
+            (1..=max_batch).collect()
+        };
         let mut graphs = std::collections::HashMap::new();
         if smem_bytes <= 48 * 1024 {
             if crate::boot_report::debug() {
-            print!("Attempting CUDA graph capture for batch sizes 1..={}... ", max_batch);
+                print!("Attempting CUDA graph capture for {} batch size(s) (max_batch={})... ",
+                       graph_batch_buckets.len(), max_batch);
             }
             let mut ok = true;
-            for b in 1..=max_batch {
+            for &b in &graph_batch_buckets {
                 match gpu.capture_decode_graph(&mut pool, &mut bufs, &mut state,
                                                  kv_stride, kv_stride, b) {
                     Some(g) => { graphs.insert(b, g); }
@@ -391,8 +531,13 @@ impl BatchScheduler {
             gpu.dev().synchronize().context("sync after decode graph capture")?; // ensure zeroed state visible to non-blocking stream
             if ok {
                 if crate::boot_report::debug() {
-                    println!("captured (smem {} KB).", smem_bytes / 1024);
+                    println!("captured {} decode graph(s) (smem {} KB).", graphs.len(), smem_bytes / 1024);
                 }
+            } else if gpu.tp_world() <= 1 && !graphs.is_empty() {
+                crate::boot_report::notice(&format!(
+                    "CUDA decode graph capture stopped early under tight VRAM; keeping {} captured batch bucket(s)",
+                    graphs.len()
+                ));
             } else {
                 graphs.clear();
                 println!("unsupported (legacy stream); using non-graph decode.");
@@ -408,16 +553,18 @@ impl BatchScheduler {
                                           smem_bytes / 1024));
         }
 
-        // When GPU sampling is enabled, also capture a decode+sample graph per batch size so that
-        // sampling requests get the same graph speedup greedy does. Falls back to the non-graph
-        // sample path if capture is unsupported.
+        // When GPU sampling is enabled, also capture a decode+sample graph per captured decode bucket
+        // so that sampling requests (`temperature > 0`) get the same graph speedup greedy does.
         let gpu_sample = crate::opts::var(crate::opt!("cpu-sample")).is_err();
         let mut sample_graphs: std::collections::HashMap<usize, CudaGraph> = std::collections::HashMap::new();
         if gpu_sample && !graphs.is_empty() {
-            for b in 1..=max_batch {
-                if let Some(g) = gpu.capture_decode_sample_graph(&mut pool, &mut bufs, &mut state,
-                                                                  kv_stride, kv_stride, b) {
-                    sample_graphs.insert(b, g);
+            for &b in &graph_batch_buckets {
+                if !graphs.contains_key(&b) { continue; }
+                match gpu.capture_decode_sample_graph(&mut pool, &mut bufs, &mut state,
+                                                      kv_stride, kv_stride, b) {
+                    Some(g) => { sample_graphs.insert(b, g); }
+                    None if gpu.tp_world() <= 1 => break,
+                    None => {}
                 }
             }
             gpu.zero_state(&mut state);
@@ -425,6 +572,9 @@ impl BatchScheduler {
             if crate::boot_report::debug() {
                 println!("captured {} GPU-sample graph(s).", sample_graphs.len());
             }
+        }
+        if !graphs.is_empty() || !sample_graphs.is_empty() {
+            pool.pin_cached();
         }
         if gpu.kv_pool_lazy(&state) {
             gpu.dev().htod_sync_copy_into(&(0..max_batch as i32).collect::<Vec<_>>(), &mut bufs.slot_ids_dev)
@@ -556,9 +706,10 @@ impl BatchScheduler {
             None => {
                 let is_uma = crate::memwatch::is_integrated_uma();
                 let avail = crate::memwatch::device_available_bytes();
+                let eff_avail = avail.map(|a| a.saturating_add((pool.cached_bytes() / 2) as u64));
                 let local_chunk = Self::auto_prefill_chunk_for_avail_mode(
                     is_uma,
-                    avail,
+                    eff_avail,
                     gpu.has_fused_low_mem_prefill(),
                 );
                 let agreed = Self::tp_prefill_chunk_min_agree(&gpu, local_chunk)?;

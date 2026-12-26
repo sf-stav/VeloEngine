@@ -206,6 +206,33 @@ impl GpuVisualTower {
         Self::new_with_drill(dev, tower, false)
     }
 
+    /// Exact FP32 device byte footprint of `GpuVisualTower` weights for `tower`.
+    pub fn weight_bytes(tower: &VisualTower) -> u64 {
+        let mut elems = tower.patch_embed_w.len()
+            + tower.patch_embed_b.len()
+            + tower.merger_norm_w.len()
+            + tower.merger_norm_b.len()
+            + tower.merger_fc1_w.len()
+            + tower.merger_fc1_b.len()
+            + tower.merger_fc2_w.len()
+            + tower.merger_fc2_b.len();
+        for b in &tower.blocks {
+            elems += b.norm1_w.len()
+                + b.norm1_b.len()
+                + b.norm2_w.len()
+                + b.norm2_b.len()
+                + b.qkv_w.len()
+                + b.qkv_b.len()
+                + b.proj_w.len()
+                + b.proj_b.len()
+                + b.fc1_w.len()
+                + b.fc1_b.len()
+                + b.fc2_w.len()
+                + b.fc2_b.len();
+        }
+        (elems as u64) * (std::mem::size_of::<f32>() as u64)
+    }
+
     /// `new` + the one-shot `--vision-fail-gemm` drill (arms `vision_gemm_drill`).
     pub fn new_with_drill(dev: Arc<CudaDevice>, tower: &VisualTower, fail_first_gemm: bool) -> Result<Self> {
         let stream = fork_blocking_stream(&dev);
@@ -235,23 +262,36 @@ impl GpuVisualTower {
         // Weights: uploaded ONCE here, at boot, through cudarc's legacy-stream helper. This is the
         // only legacy-stream work the tower ever does, and it must stay at construction time (the
         // servers build the tower on the boot thread, before any request can reach a worker).
-        let up = { let dev = dev.clone(); move |v: &[f32]| -> S { dev.htod_sync_copy(v).unwrap() } };
-        let blocks = tower.blocks.iter().map(|b| GpuBlock {
-            norm1_w: up(&b.norm1_w), norm1_b: up(&b.norm1_b),
-            norm2_w: up(&b.norm2_w), norm2_b: up(&b.norm2_b),
-            qkv_w: up(&b.qkv_w), qkv_b: up(&b.qkv_b),
-            proj_w: up(&b.proj_w), proj_b: up(&b.proj_b),
-            fc1_w: up(&b.fc1_w), fc1_b: up(&b.fc1_b),
-            fc2_w: up(&b.fc2_w), fc2_b: up(&b.fc2_b),
-        }).collect();
+        let up = |w: &[f32]| dev.htod_sync_copy(w);
+        let mut blocks = Vec::with_capacity(tower.blocks.len());
+        for b in &tower.blocks {
+            blocks.push(GpuBlock {
+                norm1_w: up(&b.norm1_w)?,
+                norm1_b: up(&b.norm1_b)?,
+                norm2_w: up(&b.norm2_w)?,
+                norm2_b: up(&b.norm2_b)?,
+                qkv_w: up(&b.qkv_w)?,
+                qkv_b: up(&b.qkv_b)?,
+                proj_w: up(&b.proj_w)?,
+                proj_b: up(&b.proj_b)?,
+                fc1_w: up(&b.fc1_w)?,
+                fc1_b: up(&b.fc1_b)?,
+                fc2_w: up(&b.fc2_w)?,
+                fc2_b: up(&b.fc2_b)?,
+            });
+        }
 
         Ok(GpuVisualTower {
-            dev, blas, pool, stream, k, host: tower.clone(),
-            patch_w: up(&tower.patch_embed_w), patch_b: up(&tower.patch_embed_b),
+            patch_w: up(&tower.patch_embed_w)?,
+            patch_b: up(&tower.patch_embed_b)?,
             blocks,
-            merger_norm_w: up(&tower.merger_norm_w), merger_norm_b: up(&tower.merger_norm_b),
-            merger_fc1_w: up(&tower.merger_fc1_w), merger_fc1_b: up(&tower.merger_fc1_b),
-            merger_fc2_w: up(&tower.merger_fc2_w), merger_fc2_b: up(&tower.merger_fc2_b),
+            merger_norm_w: up(&tower.merger_norm_w)?,
+            merger_norm_b: up(&tower.merger_norm_b)?,
+            merger_fc1_w: up(&tower.merger_fc1_w)?,
+            merger_fc1_b: up(&tower.merger_fc1_b)?,
+            merger_fc2_w: up(&tower.merger_fc2_w)?,
+            merger_fc2_b: up(&tower.merger_fc2_b)?,
+            dev, blas, pool, stream, k, host: tower.clone(),
             drill: std::cell::Cell::new(fail_first_gemm),
         })
     }

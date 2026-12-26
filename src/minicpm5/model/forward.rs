@@ -1396,17 +1396,19 @@ impl MiniCpm5GpuEngine {
                                 let g_off = *tf.gt_word_offs.as_ref().expect("tiered gt_word_offs").device_ptr();
                                 let u_off = *tf.up_word_offs.as_ref().expect("tiered up_word_offs").device_ptr();
                                 let d_off = *tf.dn_word_offs.as_ref().expect("tiered dn_word_offs").device_ptr();
-                                let mut ka = KArgs::new();
-                                ka.ptr(mgr.doorbell_dev_ptr())
-                                    .ptr(*self.d_tiles.device_ptr())
-                                    .ptr(*self.d_total_tiles.device_ptr())
-                                    .ptr(g_off)
-                                    .ptr(u_off)
-                                    .ptr(d_off)
-                                    .u32(tier_pos as u32)
-                                    .u32((self.model.rank.e_hi - self.model.rank.e_lo) as u32);
-                                self.kernels.launch_on(st, "mc5_tfq5_tier_doorbell", (1, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                                mgr.drain_if_eager(st)?;
+                                if mgr.uses_doorbell() {
+                                    let mut ka = KArgs::new();
+                                    ka.ptr(mgr.doorbell_dev_ptr())
+                                        .ptr(*self.d_tiles.device_ptr())
+                                        .ptr(*self.d_total_tiles.device_ptr())
+                                        .ptr(g_off)
+                                        .ptr(u_off)
+                                        .ptr(d_off)
+                                        .u32(tier_pos as u32)
+                                        .u32((self.model.rank.e_hi - self.model.rank.e_lo) as u32);
+                                    self.kernels.launch_on(st, "mc5_tfq5_tier_doorbell", (1, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                                    mgr.drain_if_eager(st)?;
+                                }
                                 let base = mgr.l1_base_ptr();
                                 (base, base, base, g_off, u_off, d_off)
                             } else {

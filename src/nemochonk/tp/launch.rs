@@ -21,8 +21,10 @@ use crate::nemochonk::model::{
     commit_mtp_extra_batched, draft_sample_from_rerank, draft_sample_from_rerank_batched,
     forward_mtp_batched_draft_gpu, forward_mtp_batched_lanes, forward_mtp_step,
     forward_mtp_step_graphed, forward_trunk_batched_lanes_prefill,
-    forward_trunk_batched_lanes_with_taps, forward_trunk_prefill_chunk_with_taps,
-    forward_trunk_tokens_with_taps, forward_trunk_tree_with_taps, gpu_verify_lanes_greedy,
+    forward_trunk_batched_lanes_with_taps, forward_trunk_batched_lanes_with_taps_ex,
+    forward_trunk_prefill_chunk_with_taps, forward_trunk_tokens_with_taps,
+    forward_trunk_tokens_with_taps_ex, forward_trunk_tree_with_taps, gpu_verify_lanes_greedy,
+    gpu_verify_lanes_greedy_ex,
     gpu_verify_lanes_vp, gpu_verify_tree_dists, log_softmax_stats_vocab_parallel, mask_eos_rows,
     pen_hist_bump_batch, precapture_decode_graphs_with_taps, rollback_after_verify,
     rollback_tree_after_verify, save_h_final_row_to_slot, stage, sync_pen_hist_clear,
@@ -283,7 +285,7 @@ pub fn run_node(
             su.max_seq_len,
             xport.a2a_ready(),
         )?;
-        let sc = NemoChonkScratch::alloc_with_helix(&dev, &model.cfg, &model.shard, su.max_seq_len, helix_world)?;
+        let mut sc = NemoChonkScratch::alloc_with_helix(&dev, &model.cfg, &model.shard, su.max_seq_len, helix_world)?;
         let df2_bundle = if let Some(dd) = su.draft_dir.as_deref() {
             ensure!(dd.exists(), "nemochonk-node: --draft-dir {} missing on node", dd.display());
             model.ensure_draft_head(&dev, dir)?;
@@ -318,6 +320,7 @@ pub fn run_node(
             helix_world,
         )?;
         let k = NemoChonkKernels::load(&dev)?;
+        sc.init_output_cs(k, &model)?;
         slots[0].apply_l2_pin(&dev, k);
         crate::uma_mem::trim(&dev);
         Ok((model, xport, sc, slots, vmm_pool, df2_bundle))
@@ -335,9 +338,14 @@ pub fn run_node(
         Err(e) => return Err(e.context("nemochonk node barrier closed")),
     }
     let _ = stream.set_nodelay(true);
-    // Pin peer worker to GB10 3.9 GHz Cortex-X925 core 5 (matching head & other TP families;
-    // keeps RDMA proxies on thermal-safe split A725 cores 3/4/13/14).
-    let _ = crate::net::pin_thread(5);
+    // Respect `--cpu-affinity off` + host topology while pinning worker compute away from RDMA cores.
+    crate::cpu_affinity::ensure_worker_mask(&[3, 4, 13, 14]);
+    let worker_core = crate::cpu_affinity::resolve(crate::cpu_affinity::AffinityMode::Auto)
+        .ok()
+        .and_then(|(cpus, _)| cpus)
+        .and_then(|v| v.into_iter().find(|c| !matches!(c, 3 | 4 | 13 | 14)))
+        .unwrap_or(5);
+    let _ = crate::net::pin_thread(worker_core as i32);
     let res = node_loop(
         &dev,
         &model,
@@ -434,14 +442,25 @@ fn node_loop(
         HashMap::new();
     let mut stager: Option<stage::NcStageCtx> = None;
     let mut expected_seq = 0u64;
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
 
     loop {
-        let frame: TpFrame = match crate::cluster::recv_json(stream) {
+        use std::io::Read as _;
+        let mut len_b = [0u8; 4];
+        if let Err(e) = stream.read_exact(&mut len_b) {
+            crate::boot_report::notice(&format!("nemochonk node: head closed ({e:#}) — exiting"));
+            return Ok(());
+        }
+        let n = u32::from_be_bytes(len_b) as usize;
+        ensure!(n > 0 && n <= 64 * 1024 * 1024, "nemochonk TP control message invalid len ({n} B)");
+        rx_buf.resize(n, 0);
+        if let Err(e) = stream.read_exact(&mut rx_buf) {
+            crate::boot_report::notice(&format!("nemochonk node: head closed ({e:#}) — exiting"));
+            return Ok(());
+        }
+        let frame: TpFrame = match super::decode_tp_frame_slice(&rx_buf) {
             Ok(f) => f,
-            Err(e) => {
-                crate::boot_report::notice(&format!("nemochonk node: head closed ({e:#}) — exiting"));
-                return Ok(());
-            }
+            Err(e) => return Err(e.context("nemochonk node decode frame")),
         };
         ensure!(
             frame.seq == expected_seq,
@@ -630,7 +649,11 @@ fn node_loop(
                 h_src,
                 use_graph,
                 k_top,
+                oov_tokens,
             } => {
+                if h_src == 2 {
+                    sc.upload_oov_rows(k, model, &[oov_tokens.as_slice()])?;
+                }
                 let g_opt = if graphs_on && use_graph { Some(&mut graphs) } else { None };
                 forward_mtp_step_graphed(
                     k,
@@ -656,6 +679,7 @@ fn node_loop(
                 eos_mask,
                 want_taps,
                 gpu_vp,
+                cs_argmax,
             } => {
                 crate::l2_pin::set_persisting_l2_phase(dev, true);
                 let g_opt = if graphs_on && use_graph { Some(&mut graphs) } else { None };
@@ -664,7 +688,7 @@ fn node_loop(
                     .then_some(df2_bundle.as_ref())
                     .flatten()
                     .map(|(d, dw, _)| d.tap_spec(dw));
-                forward_trunk_tokens_with_taps(
+                forward_trunk_tokens_with_taps_ex(
                     k,
                     model,
                     xport,
@@ -677,12 +701,13 @@ fn node_loop(
                     slot_idx,
                     None,
                     tap_spec,
+                    cs_argmax,
                 )?;
                 if let Some((ref eos_ids, ref rows)) = eos_mask {
                     mask_eos_rows(k, model, sc, eos_ids, rows)?;
                 }
                 if pure_greedy {
-                    let _ = gpu_verify_lanes_greedy(
+                    let _ = gpu_verify_lanes_greedy_ex(
                         k,
                         model,
                         xport,
@@ -692,6 +717,7 @@ fn node_loop(
                         &[0],
                         &[m as i32],
                         &tok_ids,
+                        cs_argmax,
                     )?;
                 } else if let Some((ref vp, blk_v)) = gpu_vp {
                     let vpi = VpLaneVerifyIn {
@@ -956,7 +982,17 @@ fn node_loop(
                 tok_ids,
                 from_slot_h,
                 k_top,
+                oov_tokens,
             } => {
+                if from_slot_h {
+                    if oov_tokens.len() == slot_idxs.len() {
+                        let refs: Vec<&[u32]> = oov_tokens.iter().map(Vec::as_slice).collect();
+                        sc.upload_oov_rows(k, model, &refs)?;
+                    } else {
+                        let empty = vec![&[][..]; slot_idxs.len()];
+                        sc.upload_oov_rows(k, model, &empty)?;
+                    }
+                }
                 let g_opt = if graphs_on { Some(&mut graphs) } else { None };
                 forward_mtp_batched_lanes(
                     k,
@@ -985,7 +1021,15 @@ fn node_loop(
                 pres_pens,
                 mut rng_states,
                 conf_stop,
+                oov_tokens,
             } => {
+                if oov_tokens.len() == slot_idxs.len() {
+                    let refs: Vec<&[u32]> = oov_tokens.iter().map(Vec::as_slice).collect();
+                    sc.upload_oov_rows(k, model, &refs)?;
+                } else {
+                    let empty = vec![&[][..]; slot_idxs.len()];
+                    sc.upload_oov_rows(k, model, &empty)?;
+                }
                 let g_opt = if graphs_on { Some(&mut graphs) } else { None };
                 let _ = forward_mtp_batched_draft_gpu(
                     k,
@@ -1020,9 +1064,17 @@ fn node_loop(
                 min_ps,
                 top_ks,
                 carry,
+                oov_tokens,
             } => {
                 if let Some((d, dw, dfl)) = df2_bundle.as_mut() {
                     let n = slot_ids.len();
+                    if oov_tokens.len() == n {
+                        let refs: Vec<&[u32]> = oov_tokens.iter().map(Vec::as_slice).collect();
+                        d.set_oov_rows(k, model, dw, &refs)?;
+                    } else {
+                        let empty = vec![&[][..]; n];
+                        d.set_oov_rows(k, model, dw, &empty)?;
+                    }
                     let t_use = if temps.len() == n { temps } else { vec![0.0f32; n] };
                     let tp_use = if top_ps.len() == n { top_ps } else { vec![1.0f32; n] };
                     let mp_use = if min_ps.len() == n { min_ps } else { vec![0.0f32; n] };
@@ -1070,8 +1122,10 @@ fn node_loop(
                 min_p,
                 top_k_sample,
                 carry,
+                oov_tokens,
             } => {
                 if let Some((d, dw, dfl)) = df2_bundle.as_mut() {
+                    d.set_oov_rows(k, model, dw, &[oov_tokens.as_slice()])?;
                     let tp_u = if top_p > 0.0 { top_p } else { 1.0 };
                     let _ = d.draft_tree_ex(
                         k,
@@ -1182,16 +1236,34 @@ fn node_loop(
                     )?;
                 }
                 if !mtp_commit_extra.is_empty() {
-                    forward_mtp_step(
-                        k,
-                        model,
-                        xport,
-                        &mut slots[slot_idx],
-                        sc,
-                        &mtp_commit_extra,
-                        dp(&sc.h_final),
-                        false,
-                    )?;
+                    let contig = path_nodes.iter().enumerate().all(|(i, &p)| i == p);
+                    if contig {
+                        forward_mtp_step(
+                            k,
+                            model,
+                            xport,
+                            &mut slots[slot_idx],
+                            sc,
+                            &mtp_commit_extra,
+                            dp(&sc.h_final),
+                            false,
+                        )?;
+                    } else {
+                        let d_dim = model.cfg.dim;
+                        for (j, &tok) in mtp_commit_extra.iter().enumerate() {
+                            let h_ptr = dp(&sc.h_final) + (path_nodes[j] * d_dim * 2) as u64;
+                            forward_mtp_step(
+                                k,
+                                model,
+                                xport,
+                                &mut slots[slot_idx],
+                                sc,
+                                &[tok],
+                                h_ptr,
+                                false,
+                            )?;
+                        }
+                    }
                 }
                 save_h_final_row_to_slot(k, &slots[slot_idx], sc, save_h_row)?;
                 if !pen_bump.is_empty() {
@@ -1231,6 +1303,7 @@ fn node_loop(
                 eos_mask,
                 want_taps,
                 gpu_vp,
+                cs_argmax,
             } => {
                 crate::l2_pin::set_persisting_l2_phase(dev, true);
                 let m_tot = tokens.len();
@@ -1239,7 +1312,7 @@ fn node_loop(
                     .then_some(df2_bundle.as_ref())
                     .flatten()
                     .map(|(d, dw, _)| d.tap_spec(dw));
-                forward_trunk_batched_lanes_with_taps(
+                forward_trunk_batched_lanes_with_taps_ex(
                     k,
                     model,
                     xport,
@@ -1250,6 +1323,7 @@ fn node_loop(
                     record_journal,
                     g_opt,
                     tap_spec,
+                    cs_argmax,
                 )?;
                 if let Some(ref masks) = row_masks {
                     apply_schema_mask_rows(k, model, sc, masks)?;
@@ -1261,7 +1335,7 @@ fn node_loop(
                     let sidxs: Vec<usize> = lanes.iter().map(|l| l.slot_idx).collect();
                     let starts: Vec<i32> = lanes.iter().map(|l| l.row_start as i32).collect();
                     let lens: Vec<i32> = lanes.iter().map(|l| l.row_len as i32).collect();
-                    let _ = gpu_verify_lanes_greedy(
+                    let _ = gpu_verify_lanes_greedy_ex(
                         k,
                         model,
                         xport,
@@ -1271,6 +1345,7 @@ fn node_loop(
                         &starts,
                         &lens,
                         &tokens,
+                        cs_argmax,
                     )?;
                 } else if let Some((ref vp_lanes, blk_v)) = gpu_vp {
                     let vp_in: Vec<VpLaneVerifyIn<'_>> = vp_lanes

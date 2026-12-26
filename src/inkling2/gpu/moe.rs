@@ -509,21 +509,30 @@ impl MoeLayerDev {
         let router_w = dev.htod_sync_copy(&bf16_bits(st, &format!("{p}gate.weight"))?)?;
         let router_b = dev.htod_sync_copy(&pack.plain(&format!("{p}gate.bias"))?)?;
         let dummy_u32 = || dev.alloc_zeros::<u32>(1);
+        let w1_word_offs = dev.htod_sync_copy(&meta.gt_word_offs)?;
+        let w3_word_offs = dev.htod_sync_copy(&meta.up_word_offs)?;
+        let w2_word_offs = dev.htod_sync_copy(&meta.dn_word_offs)?;
+        mgr.bind_layer_word_offs(
+            meta.tier_pos,
+            dptr(&w1_word_offs, 0),
+            dptr(&w3_word_offs, 0),
+            dptr(&w2_word_offs, 0),
+        );
         let tfq5 = Tfq5ExpertsDev {
             w1_w: dummy_u32()?,
-            w1_word_offs: dev.htod_sync_copy(&meta.gt_word_offs)?,
+            w1_word_offs,
             w1_rx2: dev.htod_sync_copy(&meta.gt_rx2)?,
             w1_scales: dev.htod_sync_copy(&meta.gt_sc)?,
             w1_su: dev.htod_sync_copy(&meta.gt_su)?,
             w1_sv: dev.htod_sync_copy(&meta.gt_sv)?,
             w3_w: dummy_u32()?,
-            w3_word_offs: dev.htod_sync_copy(&meta.up_word_offs)?,
+            w3_word_offs,
             w3_rx2: dev.htod_sync_copy(&meta.up_rx2)?,
             w3_scales: dev.htod_sync_copy(&meta.up_sc)?,
             w3_su: dev.htod_sync_copy(&meta.up_su)?,
             w3_sv: dev.htod_sync_copy(&meta.up_sv)?,
             w2_w: dummy_u32()?,
-            w2_word_offs: dev.htod_sync_copy(&meta.dn_word_offs)?,
+            w2_word_offs,
             w2_rx2: dev.htod_sync_copy(&meta.dn_rx2)?,
             w2_scales: dev.htod_sync_copy(&meta.dn_sc)?,
             w2_su: dev.htod_sync_copy(&meta.dn_su)?,
@@ -1449,7 +1458,7 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
             (mgr.doorbell_dev_ptr(), cbuf_ptr, x, dptr(&sc.ids, 0), dptr(&sc.wts, 0),
              dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w2_word_offs, 0),
              mgr.doorbell_layer_arg_cpu(tp), m as i32, TOPK as i32, h as i32, e0_eff, n_loc as u32,
-             tfq.gate_softcap, tfq.up_softcap))?;
+             tfq.gate_softcap, tfq.up_softcap, mgr.split_uva_l1_words()))?;
         let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
         mgr.drain_if_eager(cur_stream)?;
     }
@@ -1460,14 +1469,22 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
          total_pairs as i32, e0_eff, e1_eff, max_tiles as i32))?;
 
     let (w1_w_ptr, w3_w_ptr, w2_w_ptr) = if let (Some(tp), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
-        if cpu_cold_ctx.is_none() {
+        let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
+        if cpu_cold_ctx.is_none() && mgr.uses_doorbell() {
             ink2_launch!(dev, "ink2_tfq5_tier_doorbell", (1, 1, 1), (256, 1, 1), 0,
                 (mgr.doorbell_dev_ptr(), dptr(&stf.tile_loc, 0), dptr(&stf.ntiles, 0),
                  dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w2_word_offs, 0),
                  mgr.doorbell_layer_arg(tp), n_loc as u32))?;
-            let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
             mgr.drain_if_eager(cur_stream)?;
         }
+        mgr.launch_paged_observe_on_stream(
+            cur_stream,
+            tp,
+            n_loc,
+            dptr(&stf.tile_loc, 0),
+            dptr(&stf.ntiles, 0),
+            dptr(&tfq.w3_word_offs, 0),
+        )?;
         let slab = mgr.l1_base_ptr();
         (slab, slab, slab)
     } else {
@@ -1496,7 +1513,7 @@ pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
          dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0),
          i_eff as i32, tfq.gate_softcap, tfq.up_softcap))?;
     if let (Some(_), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
-        if mgr.split_enabled() {
+        if mgr.uses_doorbell() && mgr.split_enabled() {
             ink2_launch!(dev, "ink2_tfq5_tier_down_wait", (1, 1, 1), (32, 1, 1), 0, (mgr.doorbell_dev_ptr(),))?;
             let cur_stream = super::Ink2Kernels::global(dev)?.stream.get();
             mgr.drain_if_eager(cur_stream)?;

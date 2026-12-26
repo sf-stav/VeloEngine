@@ -850,7 +850,7 @@ fn blob_doorbell_loop(
                                 }
                                 CacheLookup::Miss => None,
                             },
-                            L2HostSlab::Disabled => None,
+                            L2HostSlab::Disabled | L2HostSlab::SplitColdLayers { .. } => None,
                         };
                         drop(l2);
                         if let Some(src_ptr) = l2_src {
@@ -1162,7 +1162,7 @@ fn blob_doorbell_loop(
                             disk_misses.push((key, e_usize, l1_slot));
                         }
                     },
-                    L2HostSlab::Disabled => {
+                    L2HostSlab::Disabled | L2HostSlab::SplitColdLayers { .. } => {
                         disk_misses.push((key, e_usize, l1_slot));
                     }
                 }
@@ -1447,7 +1447,7 @@ impl BlobTierManager {
                     layer_aligned_offs: layer_offs,
                 }
             }
-            TierTopology::DiscreteTieredL2L3 => {
+            TierTopology::DiscreteTieredL2L3 | TierTopology::DiscreteSplitUva => {
                 L2HostSlab::alloc_cache_slots(dev, plan.l2_slots, slot_stride_bytes, total_keys)?
             }
             TierTopology::UmaSingleCopy | TierTopology::DiscreteL1Ssd => L2HostSlab::Disabled,

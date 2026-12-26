@@ -16,7 +16,8 @@ use std::sync::{Arc, OnceLock};
 
 pub use crate::gpu_kit::dp;
 
-pub const NC_MAX_VERIFY: usize = 32;
+pub const NC_MAX_VERIFY: usize = 64;
+pub const NC_MAX_GROUPED: usize = 32;
 pub const NC_MX_MAXR: usize = 320;
 pub const NC_MX_TT: usize = 64;
 const STRIP_BF16_ELEMS: usize = 64 * 1024 * 1024;
@@ -73,6 +74,8 @@ pub const FNS: &[&str] = &[
     "nemochonk_topk64_chunk_f32",
     "nemochonk_topk64_chunk_merge_f32",
     "nemochonk_topk256_shortlist_f32",
+    "nemochonk_topk256_shortlist_strided_f32",
+    "nemochonk_fr_map_inject_oov",
     "nemochonk_sort_rerank_top64_f32",
     "nemochonk_log_softmax_stats_f32",
     "nemochonk_log_softmax_stats_mb_f32",
@@ -85,6 +88,9 @@ pub const FNS: &[&str] = &[
     "nemochonk_vp_tops_chunk_extract_f32",
     "nemochonk_vp_tops_chunk_merge_f32",
     "nemochonk_vp_tops_norm_rows_f32",
+    "nemochonk_vp_nucleus_bins_f32",
+    "nemochonk_vp_nucleus_collect_f32",
+    "nemochonk_vp_nucleus_merge_f32",
     "nemochonk_gpu_greedy_verify_f32",
     "nemochonk_gpu_vp_verify_lanes_f32",
     // 10_dense_bf12_bf16
@@ -171,14 +177,50 @@ pub const FNS: &[&str] = &[
     "nemochonk_nvfp4_b32_splitk_m16",
     "nemochonk_nvfp4_b32_splitk_m32",
     "nemochonk_bf16_gemv_splitk",
+    "nemochonk_bf16_gemv_splitk_f13",
     "nemochonk_bf16_splitk_combine",
+    "nemochonk_dense_w2_col_sparse_m1_bf16",
+    "nemochonk_dense_w2_col_sparse_m1_f32",
+    "nemochonk_dense_w2_col_sparse_m1_f32_add",
+    "nemochonk_dense_w2_col_sparse_m4_bf16",
+    "nemochonk_dense_w2_col_sparse_m4_f32",
+    "nemochonk_dense_w2_col_sparse_m4_f32_add",
+    "nemochonk_dense_w2_col_sparse_m8_bf16",
+    "nemochonk_dense_w2_col_sparse_m8_f32",
+    "nemochonk_dense_w2_col_sparse_m8_f32_add",
+    "nemochonk_bf12_splitk_f13_m8",
+    "nemochonk_bf12_splitk_f13_m16",
+    "nemochonk_bf12_splitk_f13_m32",
+    "nemochonk_bf16_b32_splitk_f13_m8",
+    "nemochonk_bf16_b32_splitk_f13_m16",
+    "nemochonk_bf16_b32_splitk_f13_m32",
+    "nemochonk_mxfp8_b32_splitk_f13_m8",
+    "nemochonk_mxfp8_b32_splitk_f13_m16",
+    "nemochonk_mxfp8_b32_splitk_f13_m32",
+    "nemochonk_nvfp4_b32_splitk_f13_m8",
+    "nemochonk_nvfp4_b32_splitk_f13_m16",
+    "nemochonk_nvfp4_b32_splitk_f13_m32",
+    "nemochonk_bf16_gemm_m16_tc",
+    "nemochonk_bf12_prefill_tc_m64_bf16",
+    "nemochonk_bf12_prefill_tc_m64_f32",
+    "nemochonk_bf12_prefill_tc_m64_relu2",
+    "nemochonk_bf12_prefill_tc_m64_f32_add",
+    "nemochonk_bf12_build_cs_table",
+    "nemochonk_bf12_cs_seed",
+    "nemochonk_bf12_cs_seed_reduce",
+    "nemochonk_bf12_cs_prune_argmax",
+    "nemochonk_bf12_cs_unpack_argmax",
     // 20_wide_res
     "nemochonk_wide_read_norm_bf16",
+    "nemochonk_wide_read_norm_bf16_384",
     "nemochonk_wide_read_dual_norm_bf16",
+    "nemochonk_wide_read_dual_norm_bf16_384",
     "nemochonk_wide_write_bf16",
     "nemochonk_wide_write_f32",
     "nemochonk_wide_write_read_norm_bf16",
+    "nemochonk_wide_write_read_norm_bf16_384",
     "nemochonk_collect_wide_write_norm_bf16",
+    "nemochonk_collect_wide_write_norm_bf16_384",
     // 30_gdp_householder
     "nemochonk_gdp_conv1d_silu",
     "nemochonk_gdp_conv1d_silu_fused",
@@ -210,8 +252,18 @@ pub const FNS: &[&str] = &[
     "nemochonk_dsa_idx_score_tc_wide_h4",
     "nemochonk_dsa_idx_score_tc_wide_h8",
     "nemochonk_dsa_idx_score_tc_wide_h16",
+    "nemochonk_dsa_idx_score_tc_wide_win_h4",
+    "nemochonk_dsa_idx_score_tc_wide_win_h8",
+    "nemochonk_dsa_idx_score_tc_wide_win_h16",
+    "nemochonk_dsa_idx_stream_select_merge",
+    "nemochonk_dsa_idx_score_tc_wide_tree_h4",
+    "nemochonk_dsa_idx_score_tc_wide_tree_h8",
+    "nemochonk_dsa_idx_score_tc_wide_tree_h16",
     "nemochonk_dsa_idx_score_batched",
     "nemochonk_dsa_idx_score_tc_batched",
+    "nemochonk_dsa_idx_score_tc_batched_lane_h4",
+    "nemochonk_dsa_idx_score_tc_batched_lane_h8",
+    "nemochonk_dsa_idx_score_tc_batched_lane_h16",
     "nemochonk_dsa_idx_score_tc_wide_shared_h4",
     "nemochonk_dsa_idx_score_tc_wide_shared_h8",
     "nemochonk_dsa_idx_score_tc_wide_shared_h16",
@@ -231,6 +283,9 @@ pub const FNS: &[&str] = &[
     "nemochonk_dsa_mqa_tc_split",
     "nemochonk_dsa_mqa_tc_split_tree",
     "nemochonk_dsa_mqa_tc_split_batched",
+    "nemochonk_dsa_mqa_hydragen_prefix",
+    "nemochonk_dsa_mqa_tc_split_batched_suf",
+    "nemochonk_dsa_mqa_tc_split_union_g2",
     "nemochonk_dsa_compact_tree_all",
     "nemochonk_dsa_kv_write_helix",
     "nemochonk_dsa_kv_write_batched_helix",
@@ -247,6 +302,7 @@ pub const FNS: &[&str] = &[
     "nemochonk_dsa_helix_merge",
     // 50_moe_mxfp4
     "nemochonk_router_proj_f32",
+    "nemochonk_router_proj_tf32_tc",
     "nemochonk_router_sigmoid_topk",
     "nemochonk_moe_router_rankcast_prefill",
     "nemochonk_mx_act_quant",
@@ -264,6 +320,14 @@ pub const FNS: &[&str] = &[
     "nemochonk_mx_plan_w",
     "nemochonk_mx_up_w",
     "nemochonk_mx_down_w",
+    "nemochonk_mx_up_g_bf16_1",
+    "nemochonk_mx_up_g_bf16_2",
+    "nemochonk_mx_up_g_bf16_3",
+    "nemochonk_mx_up_g_bf16_4",
+    "nemochonk_mx_up_bp_bf16_c1",
+    "nemochonk_mx_up_bp_bf16_c4",
+    "nemochonk_mx_up_bp_bf16_c8",
+    "nemochonk_mx_down_col_det",
     "nemochonk_moe_weighted_combine_f32",
     "nemochonk_rmsnorm_f32_to_bf16",
     "nemochonk_moe_combine_rmsnorm_bf16",
@@ -275,10 +339,12 @@ pub const FNS: &[&str] = &[
     "nemochonk_tfq5_up_g1_fold",
     "nemochonk_tfq5_up_g1_fold_sk2",
     "nemochonk_tfq5_up_sk2_epilogue",
+    "nemochonk_tfq5_up_skn_epilogue",
     "nemochonk_tfq5_down_g1",
     "nemochonk_tfq5_down_g2",
     "nemochonk_tfq5_down_g1_sk2",
     "nemochonk_tfq5_down_sk2_epilogue",
+    "nemochonk_tfq5_down_skn_epilogue",
     "nemochonk_tfq5_up_w_fp8",
     "nemochonk_tfq5_down_w_fp8",
     "nemochonk_tfq5_down_w_fp8_nb2",
@@ -307,6 +373,7 @@ pub const FNS: &[&str] = &[
     "nc_df2_convk_res_norm_f32",
     "nc_df2_swiglu_bf16",
     "nc_df2_ctx_kv_write",
+    "nc_df2_ctx_kv_write_batched",
     "nc_df2_qk_rope_batch",
     "nc_df2_attn_ring_tc",
     "nc_df2_attn_combine",
@@ -315,6 +382,7 @@ pub const FNS: &[&str] = &[
     "nc_df2_lloyd2_draft_head_multi_f32",
     "nc_df2_nvfp4_draft_head_multi_f32",
     "nc_df2_bucket_shortlist_multi_f32",
+    "nc_df2_bucket_shortlist_strided_multi_f32",
     "nc_df2_bf12_rerank_multi_f32",
     "nc_df2_bf16_b32_rerank_multi_f32",
     "nc_df2_mxfp8_b32_rerank_multi_f32",
@@ -333,6 +401,9 @@ pub const FNS: &[&str] = &[
     "nc_df2_v25_add_bf16",
     "nc_df2_v25_conf_eval",
     "nc_df2_v25_lt_prep",
+    "nc_df2_cond_set_if_any_u32",
+    "nc_df2_cond_set_while_lt_u32",
+    "nc_df2_rec_gi_proj",
 ];
 
 // ---- Exact `#[repr(C)]` ABI structs mirrored in `50_moe_mxfp4.cuh` & `55_moe_tfq5.cuh` ----
@@ -526,6 +597,79 @@ const _: () = assert!(std::mem::size_of::<NcMxUpArgs>() == 120);
 const _: () = assert!(std::mem::size_of::<NcMxDownArgs>() == 96);
 const _: () = assert!(std::mem::size_of::<NcMxWideArgs>() == 152);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcMxUpBf16Args {
+    pub w: u64,
+    pub e_stride: u64,
+    pub mt_stride: u64,
+    pub xq: u64,
+    pub xs: u64,
+    pub plan: u64,
+    pub h_bf16: u64,
+    pub active_mask: u64,
+    pub alive_mask: u64,
+    pub e_offs: u64,
+    pub rows: i32,
+    pub top_k: i32,
+    pub e_first: i32,
+    pub n_local: i32,
+    pub nkb: i32,
+    pub slice: i32,
+    pub ldx: i32,
+    pub ldxs: i32,
+    pub ldh: i32,
+    pub clamp_c: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcMxUpBpArgs {
+    pub p32: u64,
+    pub p1: u64,
+    pub p0: u64,
+    pub s1: u64,
+    pub rem2: u64,
+    pub rem3: u64,
+    pub x_bf16: u64,
+    pub plan: u64,
+    pub h_bf16: u64,
+    pub active_mask: u64,
+    pub alive_mask: u64,
+    pub rows: i32,
+    pub top_k: i32,
+    pub nkb: i32,
+    pub slice: i32,
+    pub ldx: i32,
+    pub ldh: i32,
+    pub clamp_c: f32,
+    pub conf_c: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcMxDownColArgs {
+    pub w2_col: u64,
+    pub s2_base: u64,
+    pub s2_q2: u64,
+    pub s2_esc_off: u64,
+    pub s2_esc_kv: u64,
+    pub h_bf16: u64,
+    pub active_mask: u64,
+    pub plan: u64,
+    pub route_out: u64,
+    pub n_local: i32,
+    pub nkb: i32,
+    pub slice: i32,
+    pub dim: i32,
+    pub ldh: i32,
+    pub pad0: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<NcMxUpBf16Args>() == 120);
+const _: () = assert!(std::mem::size_of::<NcMxUpBpArgs>() == 120);
+const _: () = assert!(std::mem::size_of::<NcMxDownColArgs>() == 96);
+
 /// Output epilogue mode for unified dense GEMM dispatch.
 #[derive(Clone, Copy)]
 enum DenseOutMode {
@@ -589,6 +733,23 @@ impl B32Spec {
             (Self::Nvfp4 { .. }, 8) => "nemochonk_nvfp4_b32_splitk_m8",
             (Self::Nvfp4 { .. }, 16) => "nemochonk_nvfp4_b32_splitk_m16",
             (Self::Nvfp4 { .. }, _) => "nemochonk_nvfp4_b32_splitk_m32",
+        }
+    }
+
+    fn f13_splitk_name(self, bm_rows: usize) -> &'static str {
+        match (self, bm_rows) {
+            (Self::Bf12 { .. }, 8) => "nemochonk_bf12_splitk_f13_m8",
+            (Self::Bf12 { .. }, 16) => "nemochonk_bf12_splitk_f13_m16",
+            (Self::Bf12 { .. }, _) => "nemochonk_bf12_splitk_f13_m32",
+            (Self::Bf16B32 { .. }, 8) => "nemochonk_bf16_b32_splitk_f13_m8",
+            (Self::Bf16B32 { .. }, 16) => "nemochonk_bf16_b32_splitk_f13_m16",
+            (Self::Bf16B32 { .. }, _) => "nemochonk_bf16_b32_splitk_f13_m32",
+            (Self::Mxfp8 { .. }, 8) => "nemochonk_mxfp8_b32_splitk_f13_m8",
+            (Self::Mxfp8 { .. }, 16) => "nemochonk_mxfp8_b32_splitk_f13_m16",
+            (Self::Mxfp8 { .. }, _) => "nemochonk_mxfp8_b32_splitk_f13_m32",
+            (Self::Nvfp4 { .. }, 8) => "nemochonk_nvfp4_b32_splitk_f13_m8",
+            (Self::Nvfp4 { .. }, 16) => "nemochonk_nvfp4_b32_splitk_f13_m16",
+            (Self::Nvfp4 { .. }, _) => "nemochonk_nvfp4_b32_splitk_f13_m32",
         }
     }
 
@@ -695,18 +856,7 @@ impl B32Spec {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push_gemm_args(
-        self,
-        ka: &mut KArgs,
-        with_gs: bool,
-        x: u64,
-        y: u64,
-        m: usize,
-        k: usize,
-        n: usize,
-        k_stride: usize,
-    ) {
+    fn push_weight_args(self, ka: &mut KArgs, with_gs: bool) {
         match self {
             Self::Bf12 { buf, esc_off, esc_kv, e_base } => {
                 ka.v(buf).v(esc_off).v(esc_kv).v(e_base);
@@ -721,6 +871,21 @@ impl B32Spec {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_gemm_args(
+        self,
+        ka: &mut KArgs,
+        with_gs: bool,
+        x: u64,
+        y: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        k_stride: usize,
+    ) {
+        self.push_weight_args(ka, with_gs);
         ka.v(x).v(y).v(m as i32).v(k as i32).v(n as i32).v(k_stride as i32);
     }
 
@@ -749,6 +914,7 @@ pub struct NemoChonkKernels {
     strip_bf16: CudaSlice<u16>,
     /// Dual Split-K scratch buffers (`[0]` main stream, `[1]` `side_stream`) preventing fork races.
     splitk_part: [CudaSlice<f32>; 2],
+    splitk_done: [CudaSlice<i32>; 2],
     /// Secondary stream + CUDA events for intra-graph sibling-branch overlap (`ST-GRAPH-006`).
     side_stream: sys::CUstream,
     ev_graph_fork: sys::CUevent,
@@ -808,6 +974,10 @@ impl NemoChonkKernels {
             dev.alloc_zeros::<f32>(SPLITK_PART_FLOATS)?,
             dev.alloc_zeros::<f32>(SPLITK_PART_FLOATS)?,
         ];
+        let splitk_done = [
+            dev.alloc_zeros::<i32>(65536)?,
+            dev.alloc_zeros::<i32>(65536)?,
+        ];
         let mut side_stream: sys::CUstream = std::ptr::null_mut();
         let rs_side = unsafe {
             sys::cuStreamCreate(&mut side_stream, sys::CUstream_flags::CU_STREAM_NON_BLOCKING as u32)
@@ -852,6 +1022,7 @@ impl NemoChonkKernels {
             _blas_ws: blas_ws,
             strip_bf16,
             splitk_part,
+            splitk_done,
             side_stream,
             ev_graph_fork,
             ev_graph_join,
@@ -900,10 +1071,22 @@ impl NemoChonkKernels {
         dp(&self.splitk_part[idx])
     }
 
+    #[inline]
+    fn splitk_done_ptr(&self) -> u64 {
+        let idx = usize::from(self.cur_stream() == self.side_stream);
+        dp(&self.splitk_done[idx])
+    }
+
     pub fn run_on_stream<F: FnOnce() -> Result<()>>(&self, stream: sys::CUstream, f: F) -> Result<()> {
         let prev = self.active_stream.swap(stream, std::sync::atomic::Ordering::Relaxed);
+        if prev != stream {
+            let _ = unsafe { cudarc::cublas::sys::cublasSetStream_v2(self.blas.0, stream as _) };
+        }
         let res = f();
         self.active_stream.store(prev, std::sync::atomic::Ordering::Relaxed);
+        if prev != stream {
+            let _ = unsafe { cudarc::cublas::sys::cublasSetStream_v2(self.blas.0, prev as _) };
+        }
         res
     }
 
@@ -930,6 +1113,11 @@ impl NemoChonkKernels {
         let r1 = unsafe { sys::cuStreamWaitEvent(main_st, self.ev_graph_join, 0) };
         ensure!(r1 == sys::CUresult::CUDA_SUCCESS, "nemochonk cuStreamWaitEvent join: {r1:?}");
         Ok(())
+    }
+
+    #[inline]
+    pub fn on_side_stream(&self) -> bool {
+        self.cur_stream() == self.side_stream
     }
 
     #[inline]
@@ -1305,6 +1493,26 @@ impl NemoChonkKernels {
             let splits = (sms * 2).div_ceil(n.max(1)).min(max_k_sp).min(max_p_sp).min(16).max(1);
             let (y_bf16_arg, y_f32_arg) = if out_f32 { (0u64, y_ptr) } else { (y_ptr, 0u64) };
             let part_ptr = self.splitk_part_ptr();
+            if splits > 1 && m * n <= 65536 && !crate::numerics::numerics_bitwise() {
+                let done_ptr = self.splitk_done_ptr();
+                return self.launch(
+                    "nemochonk_bf16_gemv_splitk_f13",
+                    (n as u32, m as u32, splits as u32),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(x_bf16)
+                        .v(w_ptr)
+                        .v(y_bf16_arg)
+                        .v(y_f32_arg)
+                        .v(part_ptr)
+                        .v(done_ptr)
+                        .v(m as i32)
+                        .v(k as i32)
+                        .v(n as i32)
+                        .v(add_i32),
+                );
+            }
             self.launch(
                 "nemochonk_bf16_gemv_splitk",
                 (n as u32, m as u32, splits as u32),
@@ -1355,6 +1563,24 @@ impl NemoChonkKernels {
                     .v(n as i32),
             );
         }
+        if (5..=16).contains(&m) && (k & 15) == 0 && (k_stride & 7) == 0 && n >= sms * 2 {
+            return self.launch(
+                "nemochonk_bf16_gemm_m16_tc",
+                (n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(x_bf16)
+                    .v(w_ptr)
+                    .v(y_ptr)
+                    .v(m as i32)
+                    .v(k as i32)
+                    .v(n as i32)
+                    .v(k_stride as i32)
+                    .v(i32::from(out_f32))
+                    .v(add_i32),
+            );
+        }
         self.cublas_bf16_gemm_beta(x_bf16, w_ptr, y_ptr, m, n, k, k_stride, n, out_f32, mode.beta())
     }
 
@@ -1393,6 +1619,36 @@ impl NemoChonkKernels {
 
             if splits > 1 {
                 let part_ptr = self.splitk_part_ptr();
+                if ntiles <= 65536 && !crate::numerics::numerics_bitwise() {
+                    let done_ptr = self.splitk_done_ptr();
+                    let out_mode_i32 = match mode {
+                        DenseOutMode::Bf16 => 0i32,
+                        DenseOutMode::F32 => 1i32,
+                        DenseOutMode::Relu2(_) => 2i32,
+                        DenseOutMode::F32Add => 3i32,
+                    };
+                    let mut ka_f13 = KArgs::new();
+                    spec.push_weight_args(&mut ka_f13, false);
+                    ka_f13
+                        .v(x_bf16)
+                        .v(part_ptr)
+                        .v(y_ptr)
+                        .v(spec.gs_ptr())
+                        .v(done_ptr)
+                        .v(m as i32)
+                        .v(k as i32)
+                        .v(n as i32)
+                        .v(k_stride as i32)
+                        .v(out_mode_i32)
+                        .v(mode.clamp_c());
+                    return self.launch(
+                        spec.f13_splitk_name(bm_rows),
+                        (ntiles as u32, 1, splits as u32),
+                        (256, 1, 1),
+                        0,
+                        &mut ka_f13,
+                    );
+                }
                 let sk_name = spec.splitk_name(bm_rows);
                 let mut ka_sk = KArgs::new();
                 spec.push_gemm_args(&mut ka_sk, false, x_bf16, part_ptr, m, k, n, k_stride);
@@ -1449,19 +1705,25 @@ impl NemoChonkKernels {
             return self.launch(kname, (gx, gy, 1), (256, 1, 1), 0, &mut ka);
         }
 
-        // Wide prefill (`m > 32`): inline `bf12` TC across calibrated sweet spot (`65..=512`),
-        // else strip + cuBLAS.
+        // Wide prefill (`m > 32`): inline `bf12` TC across `33..=64` (`BM=64`, `ST-GEMM-026`)
+        // and `65..=512` (`BM=128`), else strip + cuBLAS.
         if let B32Spec::Bf12 { buf, esc_off, esc_kv, e_base } = spec {
-            if (65..=512).contains(&m)
-                && (x_bf16 & 15) == 0
+            if (x_bf16 & 15) == 0
                 && (y_ptr & 3) == 0
                 && (k_stride & 7) == 0
                 && (k & 31) == 0
                 && !crate::numerics::numerics_bitwise()
             {
-                return self.launch_bf12_prefill_tc(
-                    buf, esc_off, esc_kv, e_base, ntiles, x_bf16, y_ptr, m, k, n, k_stride, mode,
-                );
+                if (33..=64).contains(&m) {
+                    return self.launch_bf12_prefill_tc_m64(
+                        buf, esc_off, esc_kv, e_base, ntiles, x_bf16, y_ptr, m, k, n, k_stride, mode,
+                    );
+                }
+                if (65..=512).contains(&m) {
+                    return self.launch_bf12_prefill_tc(
+                        buf, esc_off, esc_kv, e_base, ntiles, x_bf16, y_ptr, m, k, n, k_stride, mode,
+                    );
+                }
             }
         }
 
@@ -1500,6 +1762,48 @@ impl NemoChonkKernels {
             self.clamped_relu2_bf16(y_ptr, y_ptr, m * n, clamp_c)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_bf12_prefill_tc_m64(
+        &self,
+        buf: u64,
+        esc_off: u64,
+        esc_kv: u64,
+        e_base: u32,
+        ntiles: usize,
+        x_bf16: u64,
+        y_ptr: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        k_stride: usize,
+        mode: DenseOutMode,
+    ) -> Result<()> {
+        let kname = match mode {
+            DenseOutMode::Bf16 => "nemochonk_bf12_prefill_tc_m64_bf16",
+            DenseOutMode::F32 => "nemochonk_bf12_prefill_tc_m64_f32",
+            DenseOutMode::Relu2(_) => "nemochonk_bf12_prefill_tc_m64_relu2",
+            DenseOutMode::F32Add => "nemochonk_bf12_prefill_tc_m64_f32_add",
+        };
+        self.launch(
+            kname,
+            (ntiles.div_ceil(4) as u32, m.div_ceil(64) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(buf)
+                .v(esc_off)
+                .v(esc_kv)
+                .v(e_base)
+                .v(x_bf16)
+                .v(y_ptr)
+                .v(m as i32)
+                .v(k as i32)
+                .v(n as i32)
+                .v(k_stride as i32)
+                .v(mode.clamp_c()),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1573,7 +1877,7 @@ impl NemoChonkKernels {
             use cudarc::cublaslt::sys as ltsys;
             let c_lt = if out_f32 { ltsys::cudaDataType_t::CUDA_R_32F } else { ltsys::cudaDataType_t::CUDA_R_16BF };
             return crate::numerics::cublaslt_gemm_canonical(
-                self.ptx.stream.get(),
+                self.cur_stream(),
                 cublasOperation_t::CUBLAS_OP_T,
                 cublasOperation_t::CUBLAS_OP_N,
                 n_out as i32,
@@ -1627,6 +1931,121 @@ impl NemoChonkKernels {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf12_build_cs_table(
+        &self,
+        buf: u64,
+        esc_off: u64,
+        esc_kv: u64,
+        e_base: u32,
+        cs_norms: u64,
+        k: usize,
+        n: usize,
+        ntiles: usize,
+    ) -> Result<()> {
+        self.launch(
+            "nemochonk_bf12_build_cs_table",
+            (ntiles.max(1) as u32, 16, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(buf)
+                .v(esc_off)
+                .v(esc_kv)
+                .v(e_base)
+                .v(cs_norms)
+                .v(k as i32)
+                .v(n as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf12_cs_greedy_argmax(
+        &self,
+        buf: u64,
+        esc_off: u64,
+        esc_kv: u64,
+        e_base: u32,
+        cs_norms: u64,
+        x_bf16: u64,
+        seed_part: u64,
+        g_x_seg: u64,
+        g_best_u64: u64,
+        out_ids: u64,
+        out_vals: u64,
+        ar_pack_dst: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        ntiles: usize,
+        v0_solo: usize,
+    ) -> Result<()> {
+        let seed_tiles = ntiles.min(128).max(1);
+        self.launch(
+            "nemochonk_bf12_cs_seed",
+            (seed_tiles as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(buf)
+                .v(esc_off)
+                .v(esc_kv)
+                .v(e_base)
+                .v(x_bf16)
+                .v(seed_part)
+                .v(g_x_seg)
+                .v(seed_tiles as i32)
+                .v(m as i32)
+                .v(k as i32)
+                .v(n as i32),
+        )?;
+        self.launch(
+            "nemochonk_bf12_cs_seed_reduce",
+            (1, 1, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(seed_part)
+                .v(g_best_u64)
+                .v(seed_tiles as i32)
+                .v(m as i32),
+        )?;
+        if ntiles > seed_tiles {
+            self.launch(
+                "nemochonk_bf12_cs_prune_argmax",
+                ((ntiles - seed_tiles) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(buf)
+                    .v(esc_off)
+                    .v(esc_kv)
+                    .v(e_base)
+                    .v(cs_norms)
+                    .v(x_bf16)
+                    .v(g_x_seg)
+                    .v(g_best_u64)
+                    .v(seed_tiles as i32)
+                    .v(m as i32)
+                    .v(k as i32)
+                    .v(n as i32),
+            )?;
+        }
+        self.launch(
+            "nemochonk_bf12_cs_unpack_argmax",
+            (1, 1, 1),
+            (32, 1, 1),
+            0,
+            KArgs::new()
+                .v(g_best_u64)
+                .v(out_ids)
+                .v(out_vals)
+                .v(ar_pack_dst)
+                .v(m as i32)
+                .v(v0_solo as i32),
+        )
+    }
+
     /// FP32-output LM head (`unemb_logits_in_fp32: true`): `logits_f32[m, vn] = h[m, D] @ W[vn, D]^T`.
     pub fn lm_head_f32(
         &self,
@@ -1646,7 +2065,7 @@ impl NemoChonkKernels {
         y_f32: u64,
         m: usize,
     ) -> Result<()> {
-        if m == 0 {
+        if m == 0 || dh.ntiles == 0 || dh.n_valid == 0 {
             return Ok(());
         }
         let kname = if dh.is_lloyd2 {
@@ -1849,6 +2268,68 @@ impl NemoChonkKernels {
                 .v(out_local_ids)
                 .v(v as i32)
                 .v(k as i32),
+        )
+    }
+
+    pub fn topk256_shortlist_strided_batch_f32(
+        &self,
+        logits: u64,
+        out_local_ids: u64,
+        v: usize,
+        k: usize,
+        out_stride: usize,
+        batch_b: usize,
+    ) -> Result<()> {
+        if batch_b == 0 {
+            return Ok(());
+        }
+        self.launch(
+            "nemochonk_topk256_shortlist_strided_f32",
+            (batch_b as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits)
+                .v(out_local_ids)
+                .v(v as i32)
+                .v(k as i32)
+                .v(out_stride as i32),
+        )
+    }
+
+    /// Translate FR-Spec local candidate indices `[0..n_base)` into `model.output` row IDs and
+    /// append up to `64` per-lane unique `DynOOV` rows in `[n_base..out_stride)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fr_map_inject_oov(
+        &self,
+        cand_ids: u64,
+        local_out_rows: u64,
+        oov_rows: u64,
+        m: usize,
+        n_base: usize,
+        out_stride: usize,
+        n_dh_valid: usize,
+        rows_per_slot: usize,
+        vn: usize,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        self.launch(
+            "nemochonk_fr_map_inject_oov",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(cand_ids)
+                .v(local_out_rows)
+                .v(oov_rows)
+                .v(m as i32)
+                .v(n_base as i32)
+                .v(out_stride as i32)
+                .v(n_dh_valid as i32)
+                .v(rows_per_slot.max(1) as i32)
+                .v(vn as i32),
         )
     }
 
@@ -2156,10 +2637,15 @@ impl NemoChonkKernels {
         d: usize,
         eps: f32,
     ) -> Result<()> {
+        let (kname, bx) = if d == 3072 {
+            ("nemochonk_wide_read_norm_bf16_384", 384u32)
+        } else {
+            ("nemochonk_wide_read_norm_bf16", 256u32)
+        };
         self.launch(
-            "nemochonk_wide_read_norm_bf16",
+            kname,
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (bx, 1, 1),
             0,
             KArgs::new()
                 .v(r_wide)
@@ -2186,10 +2672,15 @@ impl NemoChonkKernels {
         d: usize,
         eps: f32,
     ) -> Result<()> {
+        let (kname, bx) = if d == 3072 {
+            ("nemochonk_wide_read_dual_norm_bf16_384", 384u32)
+        } else {
+            ("nemochonk_wide_read_dual_norm_bf16", 256u32)
+        };
         self.launch(
-            "nemochonk_wide_read_dual_norm_bf16",
+            kname,
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (bx, 1, 1),
             0,
             KArgs::new()
                 .v(r_wide)
@@ -2293,10 +2784,15 @@ impl NemoChonkKernels {
         eps: f32,
     ) -> Result<()> {
         anyhow::ensure!(d % 8 == 0 && d <= 8192, "wide_write_read_norm requires d%8==0 && d<=8192, got {d}");
+        let (kname, bx) = if d == 3072 {
+            ("nemochonk_wide_write_read_norm_bf16_384", 384u32)
+        } else {
+            ("nemochonk_wide_write_read_norm_bf16", 256u32)
+        };
         self.launch(
-            "nemochonk_wide_write_read_norm_bf16",
+            kname,
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (bx, 1, 1),
             0,
             KArgs::new()
                 .v(r_wide)
@@ -2335,12 +2831,27 @@ impl NemoChonkKernels {
         norm_w_b: u64,
         out_b: u64,
         eps: f32,
+        prefetch_w: Option<&NemoChonkDenseDev>,
     ) -> Result<()> {
         anyhow::ensure!(d % 8 == 0 && d <= 8192, "collect_wide_write_norm requires d%8==0 && d<=8192, got {d}");
+        let (kname, bx) = if d == 3072 {
+            ("nemochonk_collect_wide_write_norm_bf16_384", 384u32)
+        } else {
+            ("nemochonk_collect_wide_write_norm_bf16", 256u32)
+        };
+        let (pf_ptr, pf_bytes) = if self.tp_k2_prefetch {
+            prefetch_w.map_or((0u64, 0i32), |w| {
+                let (p, b) = w.vram_ptr_and_bytes();
+                let clamped = (b.min(8 * 1024 * 1024) & !127usize) as i32;
+                if p != 0 && clamped >= 128 { (p, clamped) } else { (0, 0) }
+            })
+        } else {
+            (0, 0)
+        };
         self.launch(
-            "nemochonk_collect_wide_write_norm_bf16",
+            kname,
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (bx, 1, 1),
             0,
             KArgs::new()
                 .v(plan.ctx1)
@@ -2362,7 +2873,9 @@ impl NemoChonkKernels {
                 .v(out_b)
                 .v(eps)
                 .v(i32::from(plan.gpu_recv))
-                .v(plan.rel_ptr),
+                .v(plan.rel_ptr)
+                .v(pf_ptr)
+                .v(pf_bytes),
         )
     }
 
@@ -2502,7 +3015,7 @@ impl NemoChonkKernels {
         y_f32: u64,
         m: usize,
     ) -> Result<()> {
-        if m == 0 {
+        if m == 0 || dh.ntiles == 0 || dh.n_valid == 0 {
             return Ok(());
         }
         let kname = if dh.is_lloyd2 {
@@ -2639,9 +3152,14 @@ impl NemoChonkKernels {
         hn: usize,
     ) -> Result<()> {
         let g_vecs = (hn * 704) / 4;
+        let gy = if q_snap == 0 && m >= 512 {
+            m.div_ceil(256).clamp(1, 32) as u32
+        } else {
+            1
+        };
         self.launch(
             "nemochonk_gdp_conv1d_silu_fused",
-            (g_vecs.div_ceil(256) as u32, 1, 1),
+            (g_vecs.div_ceil(256) as u32, gy, 1),
             (256, 1, 1),
             0,
             KArgs::new()
@@ -3435,19 +3953,6 @@ impl NemoChonkKernels {
         )
     }
 
-    fn zero_hist_async(&self, hist_g: u64, rows: usize) -> Result<()> {
-        if hist_g != 0 && rows > 0 {
-            let r = unsafe {
-                sys::cuMemsetD32Async(hist_g as sys::CUdeviceptr, 0, rows * 256, self.cur_stream())
-            };
-            anyhow::ensure!(
-                r == sys::CUresult::CUDA_SUCCESS,
-                "nemochonk dsa zero_hist_async: {r:?}"
-            );
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn dsa_idx_score(
         &self,
@@ -3463,18 +3968,8 @@ impl NemoChonkKernels {
         s_len: usize,
         s_stride: usize,
     ) -> Result<()> {
-        if pos_ptr == 0 && m >= 16 && (n_i == 4 || n_i == 8 || n_i == 16) && s_len >= 64 {
-            return self.dsa_idx_score_tc_wide(
-                q_fp8, w_eff, idx_k_cache, scores, hist_g, m, n_i, start_pos, s_len, s_stride,
-            );
-        }
-        if (n_i == 4 || n_i == 8 || n_i == 16) && (pos_ptr != 0 || s_len >= 64) {
-            return self.dsa_idx_score_tc(
-                q_fp8, w_eff, idx_k_cache, scores, hist_g, pos_ptr, m, n_i, start_pos, s_len, s_stride,
-            );
-        }
-        self.dsa_idx_score_scalar(
-            q_fp8, w_eff, idx_k_cache, scores, hist_g, pos_ptr, m, n_i, start_pos, s_len, s_stride,
+        self.dsa_idx_score_opt_tree(
+            q_fp8, w_eff, idx_k_cache, scores, hist_g, pos_ptr, m, n_i, start_pos, s_len, s_stride, 0,
         )
     }
 
@@ -3494,7 +3989,19 @@ impl NemoChonkKernels {
         s_stride: usize,
         tree_anc_mask: u64,
     ) -> Result<()> {
-        let can_tc = (n_i == 4 || n_i == 8 || n_i == 16) && (pos_ptr != 0 || s_len >= 64);
+        let tc_heads = n_i == 4 || n_i == 8 || n_i == 16;
+        let can_tc = tc_heads && (pos_ptr != 0 || s_len >= 64);
+        if can_tc && m >= 2 {
+            if pos_ptr == 0 && tree_anc_mask == 0 {
+                return self.dsa_idx_score_tc_wide(
+                    q_fp8, w_eff, idx_k_cache, scores, hist_g, m, n_i, start_pos, s_len, s_stride,
+                );
+            }
+            return self.dsa_idx_score_tc_wide_tree(
+                q_fp8, w_eff, idx_k_cache, scores, hist_g, pos_ptr, m, n_i, start_pos, s_len,
+                s_stride, tree_anc_mask,
+            );
+        }
         if can_tc {
             return self.dsa_idx_score_tc_opt_tree(
                 q_fp8, w_eff, idx_k_cache, scores, hist_g, pos_ptr, m, n_i, start_pos, s_len,
@@ -3523,12 +4030,16 @@ impl NemoChonkKernels {
         s_stride: usize,
         tree_anc_mask: u64,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m)?;
-        let gx = s_len.div_ceil(8).clamp(1, 256) as u32;
         let kname = if tree_anc_mask != 0 {
             "nemochonk_dsa_idx_score_tree"
         } else {
             "nemochonk_dsa_idx_score"
+        };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let gx = if pos_ptr != 0 {
+            (sms * 4).clamp(1, 256) as u32
+        } else {
+            s_len.saturating_sub(start_pos).div_ceil(256).max(1) as u32
         };
         let mut args = KArgs::new();
         args.v(q_fp8)
@@ -3583,7 +4094,6 @@ impl NemoChonkKernels {
         s_stride: usize,
         tree_anc_mask: u64,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m)?;
         let q_per_cta = match n_i {
             4 => 4usize,
             8 => 2usize,
@@ -3654,7 +4164,6 @@ impl NemoChonkKernels {
         s_stride: usize,
     ) -> Result<()> {
         let hg = hist_g;
-        self.zero_hist_async(hg, m)?;
         let name = match n_i {
             4 => "nemochonk_dsa_idx_score_tc_wide_h4",
             8 => "nemochonk_dsa_idx_score_tc_wide_h8",
@@ -3678,6 +4187,186 @@ impl NemoChonkKernels {
                 .v(m as i32)
                 .v(start_pos as i32)
                 .v(s_len as i32)
+                .v(s_stride as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_idx_score_tc_wide_tree(
+        &self,
+        q_fp8: u64,
+        w_eff: u64,
+        idx_k_cache: u64,
+        scores: u64,
+        hist_g: u64,
+        pos_ptr: u64,
+        m: usize,
+        n_i: usize,
+        start_pos: usize,
+        s_len: usize,
+        s_stride: usize,
+        tree_anc_mask: u64,
+    ) -> Result<()> {
+        let name = match n_i {
+            4 => "nemochonk_dsa_idx_score_tc_wide_tree_h4",
+            8 => "nemochonk_dsa_idx_score_tc_wide_tree_h8",
+            _ => "nemochonk_dsa_idx_score_tc_wide_tree_h16",
+        };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let gy = m.div_ceil(16) as u32;
+        let k_tiles = s_len.div_ceil(64).max(1);
+        let gx = if pos_ptr != 0 {
+            (sms * 6).div_ceil(gy as usize).clamp(1, 256) as u32
+        } else {
+            k_tiles.min((sms * 10).div_ceil(gy as usize).max(1)).max(1) as u32
+        };
+        self.launch(
+            name,
+            (gx, gy, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q_fp8)
+                .v(w_eff)
+                .v(idx_k_cache)
+                .v(scores)
+                .v(hist_g)
+                .v(pos_ptr)
+                .v(m as i32)
+                .v(start_pos as i32)
+                .v(s_len as i32)
+                .v(s_stride as i32)
+                .v(tree_anc_mask),
+        )
+    }
+
+    /// ST-ATTN-027 windowed FP8 TC Indexer scoring over `[win_k0 .. win_k1)` into bounded L2 scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_idx_score_tc_wide_win(
+        &self,
+        q_fp8: u64,
+        w_eff: u64,
+        idx_k_cache: u64,
+        win_scores: u64,
+        hist_g: u64,
+        m: usize,
+        n_i: usize,
+        start_pos: usize,
+        win_k0: usize,
+        win_k1: usize,
+        win_stride: usize,
+    ) -> Result<()> {
+        let name = match n_i {
+            4 => "nemochonk_dsa_idx_score_tc_wide_win_h4",
+            8 => "nemochonk_dsa_idx_score_tc_wide_win_h8",
+            _ => "nemochonk_dsa_idx_score_tc_wide_win_h16",
+        };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let gy = m.div_ceil(16).max(1) as u32;
+        let k_tiles = win_k1.saturating_sub(win_k0).div_ceil(64).max(1);
+        let gx = k_tiles.min((sms * 10).div_ceil(gy as usize).max(1)).max(1) as u32;
+        self.launch(
+            name,
+            (gx, gy, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q_fp8)
+                .v(w_eff)
+                .v(idx_k_cache)
+                .v(win_scores)
+                .v(hist_g)
+                .v(m as i32)
+                .v(start_pos as i32)
+                .v(win_k0 as i32)
+                .v(win_k1 as i32)
+                .v(win_stride as i32),
+        )
+    }
+
+    /// ST-ATTN-027 bounded-SMEM window radix select + exact global-index associative Top-K merge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_idx_stream_select_merge(
+        &self,
+        win_scores: u64,
+        hist_g: u64,
+        acc_vals: u64,
+        acc_idx: u64,
+        out_topk: u64,
+        m: usize,
+        start_pos: usize,
+        win_k0: usize,
+        win_k1: usize,
+        win_stride: usize,
+        topk: usize,
+        is_first: bool,
+        is_last: bool,
+    ) -> Result<()> {
+        self.launch(
+            "nemochonk_dsa_idx_stream_select_merge",
+            (m as u32, 1, 1),
+            (1024, 1, 1),
+            0,
+            KArgs::new()
+                .v(win_scores)
+                .v(hist_g)
+                .v(acc_vals)
+                .v(acc_idx)
+                .v(out_topk)
+                .v(m as i32)
+                .v(start_pos as i32)
+                .v(win_k0 as i32)
+                .v(win_k1 as i32)
+                .v(win_stride as i32)
+                .v(topk as i32)
+                .v(i32::from(is_first))
+                .v(i32::from(is_last)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_idx_score_tc_batched_lane(
+        &self,
+        q_fp8: u64,
+        w_eff: u64,
+        idx_k_ptrs: u64,
+        scores: u64,
+        hist_g: u64,
+        lane_starts: u64,
+        lane_lens: u64,
+        row_pos: u64,
+        batch_b: usize,
+        n_i: usize,
+        topk: usize,
+        s0_start: usize,
+        max_slen: usize,
+        s_stride: usize,
+    ) -> Result<()> {
+        let name = match n_i {
+            4 => "nemochonk_dsa_idx_score_tc_batched_lane_h4",
+            8 => "nemochonk_dsa_idx_score_tc_batched_lane_h8",
+            _ => "nemochonk_dsa_idx_score_tc_batched_lane_h16",
+        };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let k_tiles = max_slen.div_ceil(64).max(1);
+        let gx = k_tiles.min((sms * 6).div_ceil(batch_b.max(1)).max(1)).clamp(1, 256) as u32;
+        self.launch(
+            name,
+            (gx, batch_b.max(1) as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q_fp8)
+                .v(w_eff)
+                .v(idx_k_ptrs)
+                .v(scores)
+                .v(hist_g)
+                .v(lane_starts)
+                .v(lane_lens)
+                .v(row_pos)
+                .v(batch_b as i32)
+                .v(topk as i32)
+                .v(s0_start as i32)
                 .v(s_stride as i32),
         )
     }
@@ -4019,7 +4708,6 @@ impl NemoChonkKernels {
         kv_world: usize,
         tree_anc_mask: u64,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m)?;
         let q_per_cta = if n_i == 4 { 4 } else if n_i == 8 { 2 } else { 1 };
         let gy = m.div_ceil(q_per_cta) as u32;
         let sms = crate::gpu::device_sm_count().max(1);
@@ -4064,7 +4752,6 @@ impl NemoChonkKernels {
         kv_rank: usize,
         kv_world: usize,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m_tot)?;
         let sms = crate::gpu::device_sm_count().max(1);
         let gx = (sms * 6).div_ceil(m_tot.max(1)).clamp(1, 256) as u32;
         self.launch(
@@ -4478,11 +5165,8 @@ impl NemoChonkKernels {
         topk: usize,
         s0_start: usize,
         s_stride: usize,
-        zero_hist: bool,
+        _zero_hist: bool,
     ) -> Result<()> {
-        if zero_hist {
-            self.zero_hist_async(hist_g, m_tot)?;
-        }
         let sms = crate::gpu::device_sm_count().max(1);
         let gx = (sms * 6).div_ceil(m_tot.max(1)).clamp(1, 256) as u32;
         self.launch(
@@ -4522,7 +5206,6 @@ impl NemoChonkKernels {
         shared_len: usize,
         s_stride: usize,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m_tot)?;
         let name = match n_i {
             4 => "nemochonk_dsa_idx_score_tc_wide_shared_h4",
             8 => "nemochonk_dsa_idx_score_tc_wide_shared_h8",
@@ -4880,7 +5563,6 @@ impl NemoChonkKernels {
         max_slen: usize,
         s_stride: usize,
     ) -> Result<()> {
-        self.zero_hist_async(hist_g, m_tot)?;
         let gx = max_slen.div_ceil(8).clamp(1, 256) as u32;
         self.launch(
             "nemochonk_dsa_idx_score_batched",
@@ -4988,6 +5670,151 @@ impl NemoChonkKernels {
         )
     }
 
+    /// ST-ATTN-041 Hydragen dense shared-prefix `[0..shared_prefix)` + unique-suffix MQA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_hydragen_prefix_and_suf(
+        &self,
+        q: u64,
+        kv_ptrs: u64,
+        partial_out: u64,
+        partial_m: u64,
+        partial_l: u64,
+        out: u64,
+        row_lane: u64,
+        row_pos: u64,
+        m_tot: usize,
+        n_heads_local: usize,
+        shared_prefix: usize,
+        n_pref_splits: usize,
+        n_suf_splits: usize,
+        kv_mode: i32,
+        q_stride: usize,
+    ) -> Result<()> {
+        let n_tot_splits = n_pref_splits + n_suf_splits;
+        let gx_pref = m_tot.div_ceil(16).max(1) as u32;
+        self.launch(
+            "nemochonk_dsa_mqa_hydragen_prefix",
+            (gx_pref, n_pref_splits as u32, n_heads_local as u32),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q)
+                .v(kv_ptrs)
+                .v(partial_out)
+                .v(partial_m)
+                .v(partial_l)
+                .v(m_tot as i32)
+                .v(n_heads_local as i32)
+                .v(shared_prefix as i32)
+                .v(n_pref_splits as i32)
+                .v(n_tot_splits as i32)
+                .v(kv_mode)
+                .v(q_stride as i32),
+        )?;
+        let gz = n_heads_local.div_ceil(16) as u32;
+        self.launch(
+            "nemochonk_dsa_mqa_tc_split_batched_suf",
+            (m_tot as u32, n_suf_splits as u32, gz),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q)
+                .v(kv_ptrs)
+                .v(partial_out)
+                .v(partial_m)
+                .v(partial_l)
+                .v(row_lane)
+                .v(row_pos)
+                .v(m_tot as i32)
+                .v(n_heads_local as i32)
+                .v(shared_prefix as i32)
+                .v(n_pref_splits as i32)
+                .v(n_suf_splits as i32)
+                .v(kv_mode)
+                .v(q_stride as i32),
+        )?;
+        self.launch(
+            "nemochonk_dsa_mqa_attn_reduce",
+            (n_heads_local as u32, m_tot as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(partial_out)
+                .v(partial_m)
+                .v(partial_l)
+                .v(out)
+                .v(m_tot as i32)
+                .v(n_heads_local as i32)
+                .v(n_tot_splits as i32),
+        )
+    }
+
+    /// G=2 Union Sparse MQA + Cascade-DSA shared-prefix pair dedup (`n_heads_local <= 8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_mqa_tc_split_union_g2(
+        &self,
+        q: u64,
+        kv_single: u64,
+        kv_ptrs: u64,
+        topk_idx: u64,
+        partial_out: u64,
+        partial_m: u64,
+        partial_l: u64,
+        out: u64,
+        pos_ptr: u64,
+        row_lane: u64,
+        row_pos: u64,
+        m: usize,
+        n_heads_local: usize,
+        start_pos: usize,
+        topk: usize,
+        shared_prefix: usize,
+        n_splits: usize,
+        kv_mode: i32,
+        q_stride: usize,
+    ) -> Result<()> {
+        let gx = m.div_ceil(2).max(1) as u32;
+        self.launch(
+            "nemochonk_dsa_mqa_tc_split_union_g2",
+            (gx, n_splits as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q)
+                .v(kv_single)
+                .v(kv_ptrs)
+                .v(topk_idx)
+                .v(partial_out)
+                .v(partial_m)
+                .v(partial_l)
+                .v(pos_ptr)
+                .v(row_lane)
+                .v(row_pos)
+                .v(m as i32)
+                .v(n_heads_local as i32)
+                .v(start_pos as i32)
+                .v(topk as i32)
+                .v(shared_prefix as i32)
+                .v(n_splits as i32)
+                .v(kv_mode)
+                .v(q_stride as i32),
+        )?;
+        self.launch(
+            "nemochonk_dsa_mqa_attn_reduce",
+            (n_heads_local as u32, m as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(partial_out)
+                .v(partial_m)
+                .v(partial_l)
+                .v(out)
+                .v(m as i32)
+                .v(n_heads_local as i32)
+                .v(n_splits as i32),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dsa_mqa_attn_batched(
         &self,
@@ -5055,6 +5882,21 @@ impl NemoChonkKernels {
         e: usize,
         h: usize,
     ) -> Result<()> {
+        if (6..=32).contains(&rows) && !crate::numerics::numerics_bitwise() {
+            return self.launch(
+                "nemochonk_router_proj_tf32_tc",
+                (e.div_ceil(64) as u32, rows.div_ceil(16) as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(x)
+                    .v(gate_w_t)
+                    .v(logits)
+                    .v(rows as i32)
+                    .v(e as i32)
+                    .v(h as i32),
+            );
+        }
         self.launch(
             "nemochonk_router_proj_f32",
             (e.div_ceil(8) as u32, rows.div_ceil(8) as u32, 1),
@@ -5287,6 +6129,105 @@ impl NemoChonkKernels {
         )
     }
 
+    pub fn mx_up_g_bf16(&self, mut args: NcMxUpBf16Args) -> Result<()> {
+        let rows = args.rows as usize;
+        let name = if rows <= 8 {
+            "nemochonk_mx_up_g_bf16_1"
+        } else if rows <= 16 {
+            "nemochonk_mx_up_g_bf16_2"
+        } else if rows <= 24 {
+            "nemochonk_mx_up_g_bf16_3"
+        } else {
+            "nemochonk_mx_up_g_bf16_4"
+        };
+        let nitems = (rows * args.top_k as usize).min(args.n_local as usize) * (args.slice as usize / 32);
+        let gx = nitems.clamp(1, 2048) as u32;
+        self.launch_struct(name, (gx, 1, 1), (64, 1, 1), 0, &mut args)
+    }
+
+    pub fn mx_up_bp_bf16(&self, mut args: NcMxUpBpArgs) -> Result<()> {
+        let rows = args.rows as usize;
+        let name = if rows <= 1 {
+            "nemochonk_mx_up_bp_bf16_c1"
+        } else if rows <= 4 {
+            "nemochonk_mx_up_bp_bf16_c4"
+        } else {
+            "nemochonk_mx_up_bp_bf16_c8"
+        };
+        let max_dist = (rows * args.top_k as usize).min(512).max(1);
+        let gx = (max_dist * (args.slice as usize / 32).max(1)) as u32;
+        self.launch_struct(name, (gx, 1, 1), (256, 1, 1), 0, &mut args)
+    }
+
+    pub fn mx_down_col_det(&self, mut args: NcMxDownColArgs, max_dist: usize) -> Result<()> {
+        let gy = (args.dim as usize).div_ceil(128).max(1) as u32;
+        self.launch_struct(
+            "nemochonk_mx_down_col_det",
+            (max_dist.max(1) as u32, gy, 1),
+            (128, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_w2_col_sparse(
+        &self,
+        w2_col: u64,
+        alive_mask: u64,
+        x_bf16: u64,
+        y_ptr: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        out_f32: bool,
+        add_inplace: bool,
+    ) -> Result<()> {
+        let (max_m, m_tag) = if m <= 1 {
+            (1usize, "m1")
+        } else if m <= 4 {
+            (4usize, "m4")
+        } else {
+            (8usize, "m8")
+        };
+        let out_tag = if out_f32 && add_inplace {
+            "f32_add"
+        } else if out_f32 {
+            "f32"
+        } else {
+            "bf16"
+        };
+        let kname = format!("nemochonk_dense_w2_col_sparse_{m_tag}_{out_tag}");
+        let ntiles = n.div_ceil(128).max(1);
+        let sms = crate::gpu::device_sm_count().max(1);
+        let max_k_sp = (k / 256).max(1);
+        let max_p_sp = (SPLITK_PART_FLOATS / (ntiles * max_m * 128).max(1)).max(1);
+        let splits = (sms * 2)
+            .div_ceil(ntiles)
+            .min(max_k_sp)
+            .min(max_p_sp)
+            .clamp(1, 8);
+        let splits = if splits > 1 && ntiles <= 65536 { splits } else { 1 };
+        let part_ptr = self.splitk_part_ptr();
+        let done_ptr = self.splitk_done_ptr();
+        self.launch(
+            &kname,
+            (ntiles as u32, 1, splits as u32),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(w2_col)
+                .v(alive_mask)
+                .v(x_bf16)
+                .v(y_ptr)
+                .v(part_ptr)
+                .v(done_ptr)
+                .v(m as i32)
+                .v(k as i32)
+                .v(n as i32),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_weighted_combine_f32(
         &self,
@@ -5426,6 +6367,12 @@ impl NemoChonkKernels {
             Ok("2") => true,
             _ => m <= 8 && nbr <= 4,
         };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let z_splits = if sms > 64 && allow_sk2 && m <= 8 && nbc >= 4 {
+            (sms / (max_dist.max(1) * nbr).max(1)).clamp(2, 4).min(nbc / 2).max(2)
+        } else {
+            2
+        };
         if allow_sk2 && m <= 8 && nbc >= 2 {
             if let Some(part_ptr) = sk2_part {
                 let kname = if fold_x {
@@ -5437,18 +6384,40 @@ impl NemoChonkKernels {
                 a_sk.act_rot = part_ptr;
                 self.launch_struct(
                     kname,
-                    (max_dist.max(1) as u32, nbr as u32, 2),
+                    (max_dist.max(1) as u32, nbr as u32, z_splits as u32),
                     (256, 1, 1),
                     0,
                     &mut a_sk,
                 )?;
-                return self.launch_tfq5_sk2_epilogue(
-                    "nemochonk_tfq5_up_sk2_epilogue",
-                    part_ptr,
-                    &mut args,
-                    max_dist,
-                    nbr,
-                );
+                if z_splits == 2 {
+                    return self.launch_tfq5_sk2_epilogue(
+                        "nemochonk_tfq5_up_sk2_epilogue",
+                        part_ptr,
+                        &mut args,
+                        max_dist,
+                        nbr,
+                    );
+                }
+                let mut pa = part_ptr;
+                let mut zs_i32 = z_splits as i32;
+                let mut ep_ptrs: [*mut c_void; 3] = [
+                    &mut pa as *mut u64 as *mut c_void,
+                    &mut args as *mut NcTfq5UpArgs as *mut c_void,
+                    &mut zs_i32 as *mut i32 as *mut c_void,
+                ];
+                let f_ep = self.ptx.func("nemochonk_tfq5_up_skn_epilogue")?;
+                self.ptx.bind_ctx()?;
+                return unsafe {
+                    result::launch_kernel(
+                        f_ep,
+                        (max_dist.max(1) as u32, nbr as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        self.cur_stream(),
+                        &mut ep_ptrs,
+                    )
+                    .map_err(|e| anyhow!("launch nemochonk_tfq5_up_skn_epilogue failed: {e:?}"))
+                };
             }
         }
         if fold_x {
@@ -5482,24 +6451,52 @@ impl NemoChonkKernels {
             Ok("2") => true,
             _ => m <= 8 && nbr <= 8,
         };
+        let sms = crate::gpu::device_sm_count().max(1);
+        let z_splits = if sms > 64 && allow_sk2 && m <= 8 && nbc >= 4 {
+            (sms / (max_dist.max(1) * nbr).max(1)).clamp(2, 4).min(nbc / 2).max(2)
+        } else {
+            2
+        };
         if allow_sk2 && m <= 8 && nbc >= 2 {
             if let Some(part_ptr) = sk2_part {
                 let mut a_sk = args;
                 a_sk.route_out = part_ptr;
                 self.launch_struct(
                     "nemochonk_tfq5_down_g1_sk2",
-                    (max_dist.max(1) as u32, nbr as u32, 2),
+                    (max_dist.max(1) as u32, nbr as u32, z_splits as u32),
                     (256, 1, 1),
                     0,
                     &mut a_sk,
                 )?;
-                return self.launch_tfq5_sk2_epilogue(
-                    "nemochonk_tfq5_down_sk2_epilogue",
-                    part_ptr,
-                    &mut args,
-                    max_dist,
-                    nbr,
-                );
+                if z_splits == 2 {
+                    return self.launch_tfq5_sk2_epilogue(
+                        "nemochonk_tfq5_down_sk2_epilogue",
+                        part_ptr,
+                        &mut args,
+                        max_dist,
+                        nbr,
+                    );
+                }
+                let mut pa = part_ptr;
+                let mut zs_i32 = z_splits as i32;
+                let mut ep_ptrs: [*mut c_void; 3] = [
+                    &mut pa as *mut u64 as *mut c_void,
+                    &mut args as *mut NcTfq5DownArgs as *mut c_void,
+                    &mut zs_i32 as *mut i32 as *mut c_void,
+                ];
+                let f_ep = self.ptx.func("nemochonk_tfq5_down_skn_epilogue")?;
+                self.ptx.bind_ctx()?;
+                return unsafe {
+                    result::launch_kernel(
+                        f_ep,
+                        (max_dist.max(1) as u32, nbr as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        self.cur_stream(),
+                        &mut ep_ptrs,
+                    )
+                    .map_err(|e| anyhow!("launch nemochonk_tfq5_down_skn_epilogue failed: {e:?}"))
+                };
             }
         }
         let (name, gy) = if nbr >= 8 {
@@ -6183,6 +7180,7 @@ impl NemoChonkKernels {
         out_p_vals: u64,
         out_p_cnt: u64,
         out_row_overflow: u64,
+        relax_top_k: usize,
     ) -> Result<()> {
         self.launch(
             "nemochonk_vp_tops_norm_rows_f32",
@@ -6196,6 +7194,136 @@ impl NemoChonkKernels {
                 .v(k_loc as i32)
                 .v(tops_stride as i32)
                 .v(rank_stride_f32 as i32)
+                .v(row_temps)
+                .v(row_top_ps)
+                .v(row_min_ps)
+                .v(row_top_ks)
+                .v(out_p_ids)
+                .v(out_p_vals)
+                .v(out_p_cnt)
+                .v(out_row_overflow)
+                .v(relax_top_k as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vp_nucleus_bins_f32(
+        &self,
+        logits: u64,
+        miss_rows: u64,
+        rank_packs: u64,
+        world: usize,
+        tops_stride: usize,
+        rank_stride_f32: usize,
+        row_temps: u64,
+        out_bins: u64,
+        out_gmax: u64,
+        out_gse: u64,
+        n_miss: usize,
+        vn: usize,
+    ) -> Result<()> {
+        self.launch(
+            "nemochonk_vp_nucleus_bins_f32",
+            (n_miss as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits)
+                .v(miss_rows)
+                .v(rank_packs)
+                .v(world as i32)
+                .v(tops_stride as i32)
+                .v(rank_stride_f32 as i32)
+                .v(row_temps)
+                .v(out_bins)
+                .v(out_gmax)
+                .v(out_gse)
+                .v(n_miss as i32)
+                .v(vn as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vp_nucleus_collect_f32(
+        &self,
+        logits: u64,
+        miss_rows: u64,
+        miss_thresh: u64,
+        miss_gmax: u64,
+        miss_gse: u64,
+        world: usize,
+        n_miss: usize,
+        v0: usize,
+        vn: usize,
+        row_temps: u64,
+        row_top_ps: u64,
+        row_min_ps: u64,
+        row_top_ks: u64,
+        out_nuc_pack: u64,
+        out_p_ids: u64,
+        out_p_vals: u64,
+        out_p_cnt: u64,
+        out_row_overflow: u64,
+    ) -> Result<()> {
+        self.launch(
+            "nemochonk_vp_nucleus_collect_f32",
+            (n_miss as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits)
+                .v(miss_rows)
+                .v(miss_thresh)
+                .v(miss_gmax)
+                .v(miss_gse)
+                .v(world as i32)
+                .v(n_miss as i32)
+                .v(v0 as i32)
+                .v(vn as i32)
+                .v(row_temps)
+                .v(row_top_ps)
+                .v(row_min_ps)
+                .v(row_top_ks)
+                .v(out_nuc_pack)
+                .v(out_p_ids)
+                .v(out_p_vals)
+                .v(out_p_cnt)
+                .v(out_row_overflow),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vp_nucleus_merge_f32(
+        &self,
+        rank_nuc_packs: u64,
+        miss_rows: u64,
+        miss_gmax: u64,
+        miss_gse: u64,
+        world: usize,
+        n_miss: usize,
+        nuc_rank_stride_f32: usize,
+        row_temps: u64,
+        row_top_ps: u64,
+        row_min_ps: u64,
+        row_top_ks: u64,
+        out_p_ids: u64,
+        out_p_vals: u64,
+        out_p_cnt: u64,
+        out_row_overflow: u64,
+    ) -> Result<()> {
+        self.launch(
+            "nemochonk_vp_nucleus_merge_f32",
+            (n_miss as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(rank_nuc_packs)
+                .v(miss_rows)
+                .v(miss_gmax)
+                .v(miss_gse)
+                .v(world as i32)
+                .v(n_miss as i32)
+                .v(nuc_rank_stride_f32 as i32)
                 .v(row_temps)
                 .v(row_top_ps)
                 .v(row_min_ps)
@@ -6273,6 +7401,7 @@ impl NemoChonkKernels {
         out_nkeep: u64,
         out_emitted: u64,
         out_overflow: u64,
+        relax_packed: i64,
     ) -> Result<()> {
         self.launch(
             "nemochonk_gpu_vp_verify_lanes_f32",
@@ -6299,7 +7428,8 @@ impl NemoChonkKernels {
                 .v(dim as i32)
                 .v(out_nkeep)
                 .v(out_emitted)
-                .v(out_overflow),
+                .v(out_overflow)
+                .v(relax_packed),
         )
     }
 
@@ -7959,6 +9089,79 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_dsa_topk_tie_overflow_and_nan_safety_gpu() {
+        let dev = CudaDevice::new(0).expect("CUDA dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
+        let dpf = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr();
+        let dpi = |s: &cudarc::driver::CudaSlice<i32>| *s.device_ptr();
+        let dpu = |s: &cudarc::driver::CudaSlice<u32>| *s.device_ptr();
+        let dpb = |s: &cudarc::driver::CudaSlice<u8>| *s.device_ptr();
+        let topk = 2048usize;
+        let slen = 55_473usize;
+        let max_pages = slen.div_ceil(256);
+        let dpos = dev.htod_sync_copy(&[(slen - 1) as i32]).unwrap();
+        let d_ps = dev.htod_sync_copy(&vec![1u8; max_pages]).unwrap();
+        let dst = dev.alloc_zeros::<i32>(topk).unwrap();
+        let hist = dev.alloc_zeros::<u32>(256).unwrap();
+
+        // Case 1: `1000` top keys (score 10.0) + `1048` > 512 ties (score 5.0) so `s_tie_cnt == rem_ties > 512`.
+        // Note indices are spread across pages so both OOB `s_ties[>=512]` and page-scan fallback are exercised.
+        let mut sc = vec![1.0f32; slen];
+        let mut expected = Vec::with_capacity(topk);
+        for i in 0..1000 {
+            let idx = i * 23 + 3;
+            sc[idx] = 10.0f32;
+            expected.push(idx as i32);
+        }
+        let mut tie_cnt = 0usize;
+        let mut cur = 17usize;
+        while tie_cnt < 1048 {
+            if sc[cur] < 2.0f32 {
+                sc[cur] = 5.0f32;
+                expected.push(cur as i32);
+                tie_cnt += 1;
+            }
+            cur += 19;
+        }
+        expected.sort_unstable();
+        let d_sc = dev.htod_sync_copy(&sc).unwrap();
+        k.dsa_select_topk_radix_pruned(dpf(&d_sc), dpi(&dpos), 0, dpb(&d_ps), dpi(&dst), 1, 0, slen, max_pages, topk).unwrap();
+        k.sync().unwrap();
+        let out1 = dev.dtoh_sync_copy(&dst).unwrap();
+        assert_eq!(out1, expected, "radix_pruned >512 ties (1000+1048=2048) mismatch");
+
+        // Case 2: All 2048 winners tie on exact 22-bit prefix (`0 + 2048 == rem_ties > 512`).
+        let mut sc2 = vec![-1.0f32; slen];
+        let mut expected2 = Vec::with_capacity(topk);
+        for i in 0..2048 {
+            let idx = i * 13 + 5;
+            sc2[idx] = 3.5f32;
+            expected2.push(idx as i32);
+        }
+        let d_sc2 = dev.htod_sync_copy(&sc2).unwrap();
+        k.dsa_select_topk_radix_pruned(dpf(&d_sc2), dpi(&dpos), 0, dpb(&d_ps), dpi(&dst), 1, 0, slen, max_pages, topk).unwrap();
+        k.sync().unwrap();
+        let out2 = dev.dtoh_sync_copy(&dst).unwrap();
+        assert_eq!(out2, expected2, "radix_pruned 2048-way tie mismatch");
+
+        // Case 3: Sparse NaN / unpruned deficit (< topk finite elements) in both radix_pruned and hist selectors.
+        let mut sc3 = vec![f32::NAN; slen];
+        for i in 0..100 {
+            sc3[i * 31 + 1] = 2.0f32;
+        }
+        let d_sc3 = dev.htod_sync_copy(&sc3).unwrap();
+        k.dsa_select_topk_radix_pruned(dpf(&d_sc3), dpi(&dpos), 0, dpb(&d_ps), dpi(&dst), 1, 0, slen, max_pages, topk).unwrap();
+        k.sync().unwrap();
+        let out3 = dev.dtoh_sync_copy(&dst).unwrap();
+        assert!(out3.iter().all(|&x| x >= 0 && (x as usize) < slen), "radix_pruned NaN deficit produced OOB index");
+
+        k.dsa_select_topk(dpf(&d_sc3), dpu(&hist), dpi(&dst), dpi(&dpos), 1, 0, slen, topk).unwrap();
+        k.sync().unwrap();
+        let out4 = dev.dtoh_sync_copy(&dst).unwrap();
+        assert!(out4.iter().all(|&x| x >= 0 && (x as usize) < slen), "hist NaN deficit produced OOB index");
+    }
+
+    #[test]
     fn nemochonk_gdp_ro_verify_and_simt16_gpu_parity() {
         let dev = CudaDevice::new(0).expect("CUDA dev 0");
         let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
@@ -8063,16 +9266,16 @@ mod tests {
         let mut ref_st: Vec<_> = (0..b_cnt).map(|_| dev.alloc_zeros::<f32>(ng * hn * 128 * 64).unwrap()).collect();
         let _ = &mut ref_st;
 
-        let mut pq = vec![0u64; ng * 32];
-        let mut pk = vec![0u64; ng * 32];
-        let mut pv = vec![0u64; ng * 32];
-        let mut ps = vec![0u64; ng * 32];
+        let mut pq = vec![0u64; ng * NC_MAX_VERIFY];
+        let mut pk = vec![0u64; ng * NC_MAX_VERIFY];
+        let mut pv = vec![0u64; ng * NC_MAX_VERIFY];
+        let mut ps = vec![0u64; ng * NC_MAX_VERIFY];
         for g in 0..ng {
             for b in 0..b_cnt {
-                pq[g * 32 + b] = dp(&slot_cq[b]) + (g * 3 * hn * 128 * 2) as u64;
-                pk[g * 32 + b] = dp(&slot_ck[b]) + (g * 3 * hn * 384 * 2) as u64;
-                pv[g * 32 + b] = dp(&slot_cv[b]) + (g * 3 * hn * 192 * 2) as u64;
-                ps[g * 32 + b] = dpf(&slot_st[b]) + (g * hn * 128 * 64 * 4) as u64;
+                pq[g * NC_MAX_VERIFY + b] = dp(&slot_cq[b]) + (g * 3 * hn * 128 * 2) as u64;
+                pk[g * NC_MAX_VERIFY + b] = dp(&slot_ck[b]) + (g * 3 * hn * 384 * 2) as u64;
+                pv[g * NC_MAX_VERIFY + b] = dp(&slot_cv[b]) + (g * 3 * hn * 192 * 2) as u64;
+                ps[g * NC_MAX_VERIFY + b] = dpf(&slot_st[b]) + (g * hn * 128 * 64 * 4) as u64;
             }
         }
         let dp_q = dev.htod_sync_copy(&pq).unwrap();
@@ -8083,30 +9286,30 @@ mod tests {
         let gk = dev.alloc_zeros::<u16>(m_tot * hn * 384).unwrap();
         let gv = dev.alloc_zeros::<u16>(m_tot * hn * 192).unwrap();
         let go = dev.alloc_zeros::<u16>(m_tot * hn * 64).unwrap();
-        let la = dev.alloc_zeros::<f32>(ng * 32 * hn).unwrap();
-        let lsk = dev.alloc_zeros::<f32>(ng * 32 * hn * 3 * 128).unwrap();
-        let ld = dev.alloc_zeros::<f32>(ng * 32 * hn * 3 * 64).unwrap();
-        let sq = dev.alloc_zeros::<u16>(ng * 32 * 3 * hn * 128).unwrap();
-        let sk = dev.alloc_zeros::<u16>(ng * 32 * 3 * hn * 384).unwrap();
-        let sv = dev.alloc_zeros::<u16>(ng * 32 * 3 * hn * 192).unwrap();
+        let la = dev.alloc_zeros::<f32>(ng * NC_MAX_VERIFY * hn).unwrap();
+        let lsk = dev.alloc_zeros::<f32>(ng * NC_MAX_VERIFY * hn * 3 * 128).unwrap();
+        let ld = dev.alloc_zeros::<f32>(ng * NC_MAX_VERIFY * hn * 3 * 64).unwrap();
+        let sq = dev.alloc_zeros::<u16>(ng * NC_MAX_VERIFY * 3 * hn * 128).unwrap();
+        let sk = dev.alloc_zeros::<u16>(ng * NC_MAX_VERIFY * 3 * hn * 384).unwrap();
+        let sv = dev.alloc_zeros::<u16>(ng * NC_MAX_VERIFY * 3 * hn * 192).unwrap();
 
         for g in 0..ng {
-            let off32 = (g * 32 * 8) as u64;
+            let off = (g * NC_MAX_VERIFY * 8) as u64;
             k.gdp_conv1d_silu_fused_batched(
                 dp(&d_qkvz), dp(&d_qw), dp(&d_kw), dp(&d_vw),
-                dpq(&dp_q) + off32, dpq(&dp_k) + off32, dpq(&dp_v) + off32,
+                dpq(&dp_q) + off, dpq(&dp_k) + off, dpq(&dp_v) + off,
                 dp(&gq), dp(&gk), dp(&gv),
-                dp(&sq) + (g * 32 * 3 * hn * 128 * 2) as u64,
-                dp(&sk) + (g * 32 * 3 * hn * 384 * 2) as u64,
-                dp(&sv) + (g * 32 * 3 * hn * 192 * 2) as u64,
+                dp(&sq) + (g * NC_MAX_VERIFY * 3 * hn * 128 * 2) as u64,
+                dp(&sk) + (g * NC_MAX_VERIFY * 3 * hn * 384 * 2) as u64,
+                dp(&sv) + (g * NC_MAX_VERIFY * 3 * hn * 192 * 2) as u64,
                 dpi(&d_starts), dpi(&d_lens), b_cnt, hn,
             ).unwrap();
             k.gdp_simt16_batched(
                 dp(&gq), dp(&gk), dp(&gv), dp(&d_ab), dp(&d_ab) + (hn * 2) as u64,
-                dpf(&al), dpf(&dt), dpq(&dp_s) + off32, dp(&go),
-                dpf(&la) + (g * 32 * hn * 4) as u64,
-                dpf(&lsk) + (g * 32 * hn * 3 * 128 * 4) as u64,
-                dpf(&ld) + (g * 32 * hn * 3 * 64 * 4) as u64,
+                dpf(&al), dpf(&dt), dpq(&dp_s) + off, dp(&go),
+                dpf(&la) + (g * NC_MAX_VERIFY * hn * 4) as u64,
+                dpf(&lsk) + (g * NC_MAX_VERIFY * hn * 3 * 128 * 4) as u64,
+                dpf(&ld) + (g * NC_MAX_VERIFY * hn * 3 * 64 * 4) as u64,
                 dpi(&d_starts), dpi(&d_lens), b_cnt, hn, Some(-2.0), hn * 4, hn * 4,
             ).unwrap();
         }

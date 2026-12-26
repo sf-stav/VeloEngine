@@ -558,8 +558,8 @@ pub const REG: &[Opt] = &[
           help: "EXL3 prefill bench warmup" },
     Opt { flag: "prefix-grid-reuse", env: "GB10_PREFIX_GRID_REUSE", ty: Ty::Bool, def: "on", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "prefix-cache grid reuse" },
-    Opt { flag: "prefix-tail-ckpt", env: "GB10_PREFIX_TAIL_CKPT", ty: Ty::Choice(&["0", "1", "2"]), def: "1", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
-          help: "tail (message-boundary) prefix checkpoints (tunable prefix.tail_ckpt override; owner default 1)" },
+    Opt { flag: "prefix-tail-ckpt", env: "GB10_PREFIX_TAIL_CKPT", ty: Ty::Choice(&["0", "1", "2", "3"]), def: "1", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "tail (message-boundary) prefix checkpoints (0=off, 1=tail, 2=extra, 3=zero-extra-split)" },
     Opt { flag: "psk", env: "GB10_PSK", ty: Ty::Bool, def: "off", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "PSK opt-in (tunable override)" },
     Opt { flag: "psk-g", env: "GB10_PSK_G", ty: Ty::Text, def: "0 (auto)", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
@@ -2018,6 +2018,24 @@ pub const REG: &[Opt] = &[
           help: "QSA pooled block-key plane dtype: auto (q8 under --kv-cache nvfp4, bf16 otherwise), bf16 (256 B/block, 0-ULP exact), or q8 (128 B/block + f32 scale, 2x smaller)" },
     Opt { flag: "qsa-fused-topk", env: "", ty: Ty::Bool, def: "on", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "Fused in-register QSA Score+Top-K for decode and verify (on/off, default on; eliminates score-buffer DRAM round-trip, 0-ULP exact)" },
+    // ---- NemoChonk Lossless Frontier optimizations ----
+    Opt { flag: "cs-lm-head", env: "", ty: Ty::Choice(&["auto", "on", "off"]), def: "auto", cat: Cat::Spec, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Exact 0-ULP 16-segment Cauchy-Schwarz Bf12 greedy LM head pruning (auto|on|off)" },
+    Opt { flag: "dense-w2-col", env: "", ty: Ty::Choice(&["auto", "on", "off"]), def: "auto", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Column-sparse W2 skipping exact zero ReLU^2 neurons across Dense FFN, Shared MoE W2, and MTP Shared W2 (auto|on|off, 0-ULP lossless)" },
+    Opt { flag: "moe-w1-alive-mask", env: "", ty: Ty::Bool, def: "on", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Static dead-neuron bitmask gating neurons whose W1 row or W2 column is all zero (default on, 0-KL lossless)" },
+    Opt { flag: "moe-w1-bp", env: "", ty: Ty::Choice(&["auto", "on", "off"]), def: "auto", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Bijective conformal Bit-Plane MXFP4 W1 progressive pruning at M<=8 (auto|on|off)" },
+    Opt { flag: "moe-w1-conf", env: "", ty: Ty::Float, def: "1.008", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Cauchy-Schwarz conformal multiplier for Bit-Plane W1 (>= 1.0 strict 0.0000 KL default; < 1.0 opt-in reduced precision)" },
+    Opt { flag: "moe-w2-col", env: "", ty: Ty::Choice(&["auto", "dual", "off"]), def: "auto", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Routed MXFP4 column-sparse W2 skipping dynamic zero ReLU^2 neurons at decode (auto|dual|off, 0-KL lossless)" },
+    // ---- Low-VRAM discrete GPU embedding & PLE cache overrides ----
+    Opt { flag: "embed-vram", env: "", ty: Ty::Bool, def: "off", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Keep untied BF16 embed_tokens.weight in device VRAM on <= 24 GiB single-GPU discrete cards (off = zero-copy Host-RAM DEVICEMAP offload freeing ~970 MiB VRAM for L1 hot experts; on = force VRAM)" },
+    Opt { flag: "ple-gpu-cache-rows", env: "", ty: Ty::Int, def: "auto", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Explicit row capacity override for the pinned Host-RAM PLE DEVICEMAP GPU cache on discrete GPUs (auto = size from spare Host RAM after MoE spillover; 0 = disable pinned GPU cache)" },
 ];
 
 /// Environment variables that were read once and are gone (merged into an existing flag, or dead):

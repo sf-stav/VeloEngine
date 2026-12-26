@@ -1081,6 +1081,16 @@ impl ModelWeights {
                         let gt_rx2 = meta.gt_rx2.first().copied().unwrap_or(5) as i32;
                         let up_rx2 = meta.up_rx2.first().copied().unwrap_or(6) as i32;
                         let dn_rx2 = meta.dn_rx2.first().copied().unwrap_or(7) as i32;
+                        use cudarc::driver::DevicePtr;
+                        let gt_wo = dev.htod_sync_copy(&meta.gt_word_offs)?;
+                        let up_wo = dev.htod_sync_copy(&meta.up_word_offs)?;
+                        let dn_wo = dev.htod_sync_copy(&meta.dn_word_offs)?;
+                        mgr.bind_layer_word_offs(
+                            meta.tier_pos,
+                            *gt_wo.device_ptr(),
+                            *up_wo.device_ptr(),
+                            *dn_wo.device_ptr(),
+                        );
                         *routed = RoutedExpertsWeight::Tfq5 {
                             lut_fp16: Arc::clone(lut),
                             gt_w: dev.alloc_zeros::<u32>(1)?,
@@ -1106,9 +1116,9 @@ impl ModelWeights {
                             ni: meta.moe_ni,
                             k: meta.hidden,
                             tier_layer: Some(meta.tier_pos),
-                            gt_word_offs: Some(dev.htod_sync_copy(&meta.gt_word_offs)?),
-                            up_word_offs: Some(dev.htod_sync_copy(&meta.up_word_offs)?),
-                            dn_word_offs: Some(dev.htod_sync_copy(&meta.dn_word_offs)?),
+                            gt_word_offs: Some(gt_wo),
+                            up_word_offs: Some(up_wo),
+                            dn_word_offs: Some(dn_wo),
                         };
                     }
                 }

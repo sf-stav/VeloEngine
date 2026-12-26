@@ -5534,11 +5534,11 @@ struct alignas(64) Tfq5CpuColdBuf {
     unsigned int cpu_abort;
     unsigned int _pad1[12];
 
-    int top_ids[32];
-    float top_wts[32];
-    unsigned int cpu_skip_eids[32];
-    unsigned int x_raw[2 * 8192];
-    float y_f32[2 * 8192];
+    int top_ids[256];
+    float top_wts[256];
+    unsigned int cpu_skip_eids[256];
+    unsigned int x_raw[16 * 8192];
+    float y_f32[16 * 8192];
 };
 
 extern "C" __global__ __launch_bounds__(256, 1) void tfq5_tier_doorbell_cpu_b(
@@ -5555,27 +5555,65 @@ extern "C" __global__ __launch_bounds__(256, 1) void tfq5_tier_doorbell_cpu_b(
         int top_k,
         int hidden,
         int e0,
-        unsigned int e_local) {
+        unsigned int e_local,
+        unsigned long long split_l1_words) {
+    __shared__ unsigned int s_u;
     __shared__ unsigned int s_np;
     __shared__ unsigned int s_nskip;
-    __shared__ unsigned int s_skip[32];
+    __shared__ unsigned int s_skip[256];
     const unsigned int tid = threadIdx.x;
     const unsigned int total_u32 = (unsigned int)((m_tokens * hidden + 1) >> 1);
     const unsigned int total_p = (unsigned int)(m_tokens * top_k);
     const unsigned int* x_u32 = reinterpret_cast<const unsigned int*>(x_bf16);
 
+    // Step 1: deduplicate routed experts (on `DiscreteSplitUva` where `split_l1_words > 0`,
+    // filter strictly to live cold UVA misses `up_word_offs[loc] >= split_l1_words` and fast-exit
+    // in < 0.3 us with zero `x_raw` PCIe traffic and zero CPU wakeup whenever `u_cold <= 1`!).
+    if (tid == 0u) {
+        s_np = 0u;
+        s_nskip = 0u;
+        unsigned int u = 0u;
+        for (unsigned int p = 0u; p < total_p && p < 256u; ++p) {
+            const int loc = ids[p] - e0;
+            if (loc >= 0 && (unsigned int)loc < e_local) {
+                if (split_l1_words > 0ull && up_word_offs[loc] < split_l1_words) {
+                    continue;
+                }
+                bool dup = false;
+                for (unsigned int j = 0u; j < u; ++j) {
+                    if (s_skip[j] == (unsigned int)loc) { dup = true; break; }
+                }
+                if (!dup && u < 256u) {
+                    s_skip[u] = (unsigned int)loc;
+                    u += 1u;
+                }
+            }
+        }
+        s_u = u;
+        if ((split_l1_words > 0ull && u <= 1u) || u == 0u) {
+            tfq5_st_sys_u32(&cbuf->cpu_n_skip, 0u);
+        }
+    }
+    __syncthreads();
+
+    const unsigned int u_req = s_u;
+    if ((split_l1_words > 0ull && u_req <= 1u) || u_req == 0u) {
+        return;
+    }
+
     for (unsigned int i = tid; i < total_u32; i += 256u) {
         tfq5_st_sys_u32(&cbuf->x_raw[i], x_u32[i]);
     }
-    if (tid < total_p && tid < 32u) {
+    if (tid < total_p && tid < 256u) {
         tfq5_st_sys_u32((unsigned int*)&cbuf->top_ids[tid], (unsigned int)ids[tid]);
         tfq5_st_sys_u32((unsigned int*)&cbuf->top_wts[tid], __float_as_uint(wts[tid]));
+    }
+    if (tid < u_req) {
+        tfq5_st_sys_u32(&db->req_experts[tid], s_skip[tid]);
     }
     __syncthreads();
 
     if (tid == 0u) {
-        s_np = 0u;
-        s_nskip = 0u;
         tfq5_st_sys_u32(&cbuf->x_dtype, 1u);
         tfq5_st_sys_u32(&cbuf->m_tokens, (unsigned int)m_tokens);
         tfq5_st_sys_u32(&cbuf->hidden, (unsigned int)hidden);
@@ -5586,50 +5624,31 @@ extern "C" __global__ __launch_bounds__(256, 1) void tfq5_tier_doorbell_cpu_b(
         tfq5_st_sys_u32((unsigned int*)&cbuf->act_p0, 0u);
         tfq5_st_sys_u32((unsigned int*)&cbuf->act_p1, 0u);
 
-        unsigned int u = 0u;
-        for (unsigned int p = 0u; p < total_p && p < 32u; ++p) {
-            const int loc = ids[p] - e0;
-            if (loc >= 0 && (unsigned int)loc < e_local) {
-                bool dup = false;
-                for (unsigned int j = 0u; j < u; ++j) {
-                    if (s_skip[j] == (unsigned int)loc) { dup = true; break; }
-                }
-                if (!dup && u < 32u) {
-                    s_skip[u] = (unsigned int)loc;
-                    tfq5_st_sys_u32(&db->req_experts[u], (unsigned int)loc);
-                    u += 1u;
-                }
-            }
+        tfq5_st_sys_u32(&db->layer_id, layer_id_flags);
+        tfq5_st_sys_u32(&db->n_req, u_req);
+        const unsigned long long next_seq = db->gpu_seq + 1ull;
+        db->gpu_seq = next_seq;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= next_seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+            __nanosleep(64);
         }
-        if (u > 0u) {
-            tfq5_st_sys_u32(&db->layer_id, layer_id_flags);
-            tfq5_st_sys_u32(&db->n_req, u);
-            const unsigned long long next_seq = db->gpu_seq + 1ull;
-            db->gpu_seq = next_seq;
-            asm volatile("st.release.sys.global.u64 [%0], %1;"
-                         :: "l"(&db->req_seq), "l"(next_seq) : "memory");
-            for (;;) {
-                unsigned long long ack = 0ull;
-                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                             : "=l"(ack) : "l"(&db->ack_seq) : "memory");
-                if (ack >= next_seq) break;
-                unsigned int ab = 0u;
-                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                             : "=r"(ab) : "l"(&db->abort_flag) : "memory");
-                if (ab != 0u) break;
-                __nanosleep(64);
-            }
-            unsigned int np = tfq5_ld_sys_u32(&db->n_patches);
-            if (np > TFQ5_TIER_MAX_EXPERTS) np = TFQ5_TIER_MAX_EXPERTS;
-            s_np = np;
-            unsigned int nsk = tfq5_ld_sys_u32(&cbuf->cpu_n_skip);
-            if (nsk > 32u) nsk = 32u;
-            s_nskip = nsk;
-            for (unsigned int j = 0u; j < nsk; ++j) {
-                s_skip[j] = tfq5_ld_sys_u32(&cbuf->cpu_skip_eids[j]);
-            }
-        } else {
-            tfq5_st_sys_u32(&cbuf->cpu_n_skip, 0u);
+        unsigned int np = tfq5_ld_sys_u32(&db->n_patches);
+        if (np > TFQ5_TIER_MAX_EXPERTS) np = TFQ5_TIER_MAX_EXPERTS;
+        s_np = np;
+        unsigned int nsk = tfq5_ld_sys_u32(&cbuf->cpu_n_skip);
+        if (nsk > 256u) nsk = 256u;
+        s_nskip = nsk;
+        for (unsigned int j = 0u; j < nsk; ++j) {
+            s_skip[j] = tfq5_ld_sys_u32(&cbuf->cpu_skip_eids[j]);
         }
     }
     __syncthreads();
@@ -5644,7 +5663,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void tfq5_tier_doorbell_cpu_b(
         }
     }
     const unsigned int nsk = s_nskip;
-    if (nsk > 0u && tid < total_p && tid < 32u) {
+    if (nsk > 0u && tid < total_p && tid < 256u) {
         const int loc = ids[tid] - e0;
         if (loc >= 0) {
             for (unsigned int j = 0u; j < nsk; ++j) {
@@ -5692,5 +5711,109 @@ extern "C" __global__ __launch_bounds__(256, 1) void tfq5_tier_cpu_add_bf16_b(
         const unsigned int bits = tfq5_ld_sys_u32((const unsigned int*)&cbuf->y_f32[i]);
         const float cur = __bfloat162float(out_bf16[i]);
         out_bf16[i] = f2b(__fadd_rn(cur, __uint_as_float(bits)));
+    }
+}
+
+// ---- Hardware-Tracked Two-Zone Async Expert Pager Observer (`0` GPU stall) ----
+// ABI MUST match `src/moe_tier/pager.rs::PagedMissRing` byte-for-byte!
+#define TFQ5_PAGED_RING_SIZE 4096u
+#define TFQ5_PAGED_RING_MASK 4095u
+#define TFQ5_PAGED_MAX_SLOTS 8192u
+
+struct alignas(64) Tfq5PagedMissRing {
+    unsigned long long write_idx;
+    unsigned long long gpu_epoch;
+    unsigned long long l1_hit_count;
+    unsigned long long uva_miss_count;
+    unsigned char _pad0[32];
+    unsigned char slot_hit[TFQ5_PAGED_MAX_SLOTS];
+    unsigned int entries[TFQ5_PAGED_RING_SIZE];
+};
+
+extern "C" __global__ __launch_bounds__(128, 1) void tfq5_paged_observe_b(
+        Tfq5PagedMissRing* __restrict__ ring,
+        const int* __restrict__ tile_experts,
+        const int* __restrict__ total_tiles_ptr,
+        const unsigned long long* __restrict__ up_word_offs,
+        unsigned long long l1_total_words,
+        unsigned int slot_stride_words,
+        unsigned int dynamic_slots,
+        unsigned int layer_meta_packed) {
+    __shared__ unsigned int s_misses[64];
+    __shared__ unsigned int s_miss_cnt;
+    __shared__ unsigned int s_hit_cnt;
+    __shared__ unsigned long long s_base;
+    const unsigned int tid = threadIdx.x;
+    if (tid == 0u) {
+        s_miss_cnt = 0u;
+        s_hit_cnt = 0u;
+    }
+    __syncthreads();
+
+    const int nt = *total_tiles_ptr;
+    const unsigned int layer_pos = layer_meta_packed & 0x3FFFu;
+    const bool bump_epoch = (layer_meta_packed & 0x4000u) != 0u;
+    const unsigned int e_local = layer_meta_packed >> 16;
+    const unsigned long long dyn_words =
+        (unsigned long long)dynamic_slots * (unsigned long long)slot_stride_words;
+
+    unsigned int local_hits = 0u;
+    for (int t = (int)tid; t < nt; t += 128) {
+        const int e = tile_experts[t];
+        if (t > 0 && tile_experts[t - 1] == e) continue;
+        if (e >= 0 && (unsigned int)e < e_local) {
+            const unsigned long long wo = up_word_offs[e];
+            if (wo < l1_total_words) {
+                local_hits += 1u;
+                if (wo < dyn_words && slot_stride_words > 0u) {
+                    const unsigned int slot = (unsigned int)(wo / (unsigned long long)slot_stride_words);
+                    if (slot < TFQ5_PAGED_MAX_SLOTS) {
+                        ring->slot_hit[slot] = 1u;
+                    }
+                }
+            } else {
+                const unsigned int idx = atomicAdd(&s_miss_cnt, 1u);
+                if (idx < 64u) {
+                    s_misses[idx] = (layer_pos << 16) | (unsigned int)e;
+                }
+            }
+        }
+    }
+    if (local_hits > 0u) {
+        atomicAdd(&s_hit_cnt, local_hits);
+    }
+    __syncthreads();
+
+    const unsigned int raw_misses = s_miss_cnt;
+    const unsigned int n = (raw_misses <= 64u) ? raw_misses : 64u;
+    if (tid == 0u && n > 0u) {
+        s_base = ring->write_idx;
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        tfq5_st_sys_u32(
+            &ring->entries[(s_base + (unsigned long long)tid) & TFQ5_PAGED_RING_MASK],
+            s_misses[tid]
+        );
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        if (s_hit_cnt > 0u) {
+            ring->l1_hit_count += (unsigned long long)s_hit_cnt;
+        }
+        if (raw_misses > 0u) {
+            ring->uva_miss_count += (unsigned long long)raw_misses;
+        }
+        if (n > 0u) {
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&ring->write_idx), "l"(s_base + (unsigned long long)n) : "memory");
+        }
+        if (bump_epoch) {
+            const unsigned long long next_ep = ring->gpu_epoch + 1ull;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&ring->gpu_epoch), "l"(next_ep) : "memory");
+        }
     }
 }

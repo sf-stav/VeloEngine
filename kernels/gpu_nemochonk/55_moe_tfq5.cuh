@@ -538,13 +538,14 @@ __device__ __forceinline__ void nc_tfq5_up_g_body(const NcTfq5UpArgs& A, NcTfq5D
     const int nbr = A.moe_ns >> 7;
     if (br_base >= nbr) return;
     const int z = SK2 ? (int)blockIdx.z : 0;
+    const int z_sp = SK2 ? max(1, (int)gridDim.z) : 1;
 
     const int e = (int)A.plan->dist_e[d];
     const int st = (int)A.plan->start[d];
     const int cnt = (int)A.plan->cnt[d];
     const int nbc = A.hidden >> 7;
-    const int bc0 = SK2 ? ((z * nbc) >> 1) : 0;
-    const int bc1 = SK2 ? (((z + 1) * nbc) >> 1) : nbc;
+    const int bc0 = SK2 ? ((z * nbc) / z_sp) : 0;
+    const int bc1 = SK2 ? (((z + 1) * nbc) / z_sp) : nbc;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint32_t r_lo = lane >> 2, r_hi = r_lo + 8u;
     const uint32_t c_lo = warp * 16u + ((lane & 3u) << 1);
@@ -687,7 +688,7 @@ __device__ __forceinline__ void nc_tfq5_up_g_body(const NcTfq5UpArgs& A, NcTfq5D
             if constexpr (SK2) {
                 for (int m = (int)warp; m < nb; m += 8) {
                     const int slot = (int)A.plan->sorted[st + m_off + m];
-                    float* dst = partial + ((size_t)slot * 2 + z) * A.moe_ns + off128;
+                    float* dst = partial + ((size_t)slot * z_sp + z) * A.moe_ns + off128;
                     *reinterpret_cast<float4*>(dst + 4u * lane) =
                         *reinterpret_cast<const float4*>(sm_buf.out + m * 128 + 4u * lane);
                 }
@@ -751,6 +752,45 @@ extern "C" __global__ void __launch_bounds__(32) nemochonk_tfq5_up_sk2_epilogue(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(32) nemochonk_tfq5_up_skn_epilogue(
+    const float* __restrict__ partial, NcTfq5UpArgs A, int z_splits
+) {
+    NC_PDL_ENTRY();
+    const int d = (int)blockIdx.x;
+    if (d >= A.plan->n_dist) return;
+    const int br = (int)blockIdx.y;
+    const int nbr = A.moe_ns >> 7;
+    if (br >= nbr) return;
+
+    const int e = (int)A.plan->dist_e[d];
+    const int st = (int)A.plan->start[d];
+    const int cnt = (int)A.plan->cnt[d];
+    const uint32_t lane = threadIdx.x & 31u;
+    const int off128 = br * 128;
+    const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(&A.up_sv[(size_t)e * A.moe_ns + off128 + 4u * lane]));
+    const __half* sv_h = reinterpret_cast<const __half*>(&sv_u2);
+    const float sv0 = __half2float(sv_h[0]), sv1 = __half2float(sv_h[1]),
+                sv2 = __half2float(sv_h[2]), sv3 = __half2float(sv_h[3]);
+    const uint2 ds_u2 = __ldg(reinterpret_cast<const uint2*>(&A.down_su[(size_t)e * A.moe_ns + off128 + 4u * lane]));
+    const __half* ds_h = reinterpret_cast<const __half*>(&ds_u2);
+    const float ds0 = __half2float(ds_h[0]), ds1 = __half2float(ds_h[1]),
+                ds2 = __half2float(ds_h[2]), ds3 = __half2float(ds_h[3]);
+
+    for (int m = 0; m < cnt; ++m) {
+        const int slot = (int)A.plan->sorted[st + m];
+        float4 u = *reinterpret_cast<const float4*>(partial + ((size_t)slot * z_splits) * A.moe_ns + off128 + 4u * lane);
+        for (int sp = 1; sp < z_splits; ++sp) {
+            const float4 ps = *reinterpret_cast<const float4*>(partial + ((size_t)slot * z_splits + sp) * A.moe_ns + off128 + 4u * lane);
+            u.x = __fadd_rn(u.x, ps.x); u.y = __fadd_rn(u.y, ps.y);
+            u.z = __fadd_rn(u.z, ps.z); u.w = __fadd_rn(u.w, ps.w);
+        }
+        nc_tfq5_up_activate_store(
+            u, sv0, sv1, sv2, sv3, ds0, ds1, ds2, ds3, A.clamp_c,
+            A.act_rot + (size_t)slot * A.moe_ns + off128,
+            &A.act_scale[(size_t)slot * nbr + br], lane);
+    }
+}
+
 template <int NB, int RATE_X2, bool SK2 = false>
 __device__ __forceinline__ void nc_tfq5_down_g_body(const NcTfq5DownArgs& A, NcTfq5DecSm& sm) {
     constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
@@ -760,13 +800,14 @@ __device__ __forceinline__ void nc_tfq5_down_g_body(const NcTfq5DownArgs& A, NcT
     const int nbr = A.hidden >> 7;
     if (br_base >= nbr) return;
     const int z = SK2 ? (int)blockIdx.z : 0;
+    const int z_sp = SK2 ? max(1, (int)gridDim.z) : 1;
 
     const int e = (int)A.plan->dist_e[d];
     const int st = (int)A.plan->start[d];
     const int cnt = (int)A.plan->cnt[d];
     const int nbc = A.moe_ns >> 7;
-    const int bc0 = SK2 ? ((z * nbc) >> 1) : 0;
-    const int bc1 = SK2 ? (((z + 1) * nbc) >> 1) : nbc;
+    const int bc0 = SK2 ? ((z * nbc) / z_sp) : 0;
+    const int bc1 = SK2 ? (((z + 1) * nbc) / z_sp) : nbc;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint32_t r_lo = lane >> 2, r_hi = r_lo + 8u;
     const uint32_t c_lo = warp * 16u + ((lane & 3u) << 1);
@@ -879,7 +920,7 @@ __device__ __forceinline__ void nc_tfq5_down_g_body(const NcTfq5DownArgs& A, NcT
             if constexpr (SK2) {
                 for (int m = (int)warp; m < nb; m += 8) {
                     const int slot = (int)A.plan->sorted[st + m_off + m];
-                    float* dst = A.route_out + ((size_t)slot * 2 + z) * A.hidden + off128;
+                    float* dst = A.route_out + ((size_t)slot * z_sp + z) * A.hidden + off128;
                     *reinterpret_cast<float4*>(dst + 4u * lane) =
                         *reinterpret_cast<const float4*>(sm_buf.out + m * 128 + 4u * lane);
                 }
@@ -930,6 +971,42 @@ extern "C" __global__ void __launch_bounds__(32) nemochonk_tfq5_down_sk2_epilogu
         const float4 p1 = *reinterpret_cast<const float4*>(partial + ((size_t)slot * 2 + 1) * A.hidden + off128 + 4u * lane);
         float4 y = make_float4(__fadd_rn(p0.x, p1.x), __fadd_rn(p0.y, p1.y),
                                __fadd_rn(p0.z, p1.z), __fadd_rn(p0.w, p1.w));
+        nc_fwht128_contig_warp(y);
+        float* dst = A.route_out + (size_t)slot * A.hidden + off128;
+        *reinterpret_cast<float4*>(dst + 4u * lane) = make_float4(
+            __fmul_rn(y.x, sv0), __fmul_rn(y.y, sv1),
+            __fmul_rn(y.z, sv2), __fmul_rn(y.w, sv3));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) nemochonk_tfq5_down_skn_epilogue(
+    const float* __restrict__ partial, NcTfq5DownArgs A, int z_splits
+) {
+    NC_PDL_ENTRY();
+    const int d = (int)blockIdx.x;
+    if (d >= A.plan->n_dist) return;
+    const int br = (int)blockIdx.y;
+    const int nbr = A.hidden >> 7;
+    if (br >= nbr) return;
+
+    const int e = (int)A.plan->dist_e[d];
+    const int st = (int)A.plan->start[d];
+    const int cnt = (int)A.plan->cnt[d];
+    const uint32_t lane = threadIdx.x & 31u;
+    const int off128 = br * 128;
+    const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(&A.down_sv[(size_t)e * A.hidden + off128 + 4u * lane]));
+    const __half* sv_h = reinterpret_cast<const __half*>(&sv_u2);
+    const float sv0 = __half2float(sv_h[0]), sv1 = __half2float(sv_h[1]),
+                sv2 = __half2float(sv_h[2]), sv3 = __half2float(sv_h[3]);
+
+    for (int m = 0; m < cnt; ++m) {
+        const int slot = (int)A.plan->sorted[st + m];
+        float4 y = *reinterpret_cast<const float4*>(partial + ((size_t)slot * z_splits) * A.hidden + off128 + 4u * lane);
+        for (int sp = 1; sp < z_splits; ++sp) {
+            const float4 ps = *reinterpret_cast<const float4*>(partial + ((size_t)slot * z_splits + sp) * A.hidden + off128 + 4u * lane);
+            y.x = __fadd_rn(y.x, ps.x); y.y = __fadd_rn(y.y, ps.y);
+            y.z = __fadd_rn(y.z, ps.z); y.w = __fadd_rn(y.w, ps.w);
+        }
         nc_fwht128_contig_warp(y);
         float* dst = A.route_out + (size_t)slot * A.hidden + off128;
         *reinterpret_cast<float4*>(dst + 4u * lane) = make_float4(

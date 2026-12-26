@@ -479,8 +479,10 @@ impl BatchScheduler {
                             let k = first_ring - l.main_pos - 1;
                             let j = super::admission::pick_ring_slot_idx(first_ring, &self.slot_ring_len[l.phys], &mut self.ring_cursor[l.phys]);
                             let dst_slot = self.ring_ckpt_slot + l.phys * self.ring_ckpt_k + j;
-                            ckpt_packed = ((k as i32) << 16) | (dst_slot as i32 & 0xFFFF);
-                            mid_ring_updates.push((l.phys, j, first_ring, snapshot + l.start + k));
+                            if self.gpu.kv_pool_ensure_aux_gdn_slot(&self.state, dst_slot) {
+                                ckpt_packed = ((k as i32) << 16) | (dst_slot as i32 & 0xFFFF);
+                                mid_ring_updates.push((l.phys, j, first_ring, snapshot + l.start + k));
+                            }
                         } else {
                             end_ring_updates.push((l.phys, first_ring));
                         }

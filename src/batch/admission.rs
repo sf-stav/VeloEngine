@@ -187,7 +187,9 @@ impl BatchScheduler {
     pub(super) fn record_ring_ckpt(&mut self, phys: usize, src_slot: usize, len: usize) {
         if !self.prefix_cache || len == 0 || len % RING_CKPT_STRIDE != 0 { return; }
         let j = pick_ring_slot_idx(len, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
-        self.gpu.copy_gdn_slot(&self.state, src_slot, self.ring_ckpt_slot + phys * self.ring_ckpt_k + j);
+        let dst = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
+        if !self.kv_pool_ensure_aux_gdn(&[phys], dst) { return; }
+        self.gpu.copy_gdn_slot(&self.state, src_slot, dst);
         self.slot_ring_len[phys][j] = len;
     }
 
@@ -255,8 +257,10 @@ impl BatchScheduler {
                     let k = first_ring - main_pos - 1;
                     let j = pick_ring_slot_idx(first_ring, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
                     let dst_slot = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
-                    ckpt_packed = ((k as i32) << 16) | (dst_slot as i32 & 0xFFFF);
-                    mid_ring = Some((j, first_ring, k));
+                    if self.gpu.kv_pool_ensure_aux_gdn_slot(&self.state, dst_slot) {
+                        ckpt_packed = ((k as i32) << 16) | (dst_slot as i32 & 0xFFFF);
+                        mid_ring = Some((j, first_ring, k));
+                    }
                 } else {
                     end_ring = Some(first_ring);
                 }
@@ -304,8 +308,10 @@ impl BatchScheduler {
                     let k = first_ring - main_pos - 1;
                     let j = pick_ring_slot_idx(first_ring, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
                     let dst_slot = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
-                    ckpt_rel = Some((k, dst_slot));
-                    mid_ring = Some((j, first_ring, path[k]));
+                    if self.gpu.kv_pool_ensure_aux_gdn_slot(&self.state, dst_slot) {
+                        ckpt_rel = Some((k, dst_slot));
+                        mid_ring = Some((j, first_ring, path[k]));
+                    }
                 } else {
                     end_ring = Some(first_ring);
                 }
@@ -524,7 +530,11 @@ impl BatchScheduler {
         //      or re-render tool turns; matches `prompt_rings[phys]` at ANY length.
         //   2) verbatim live frontier (`slot_cache[phys]`): hits when clients replay replies verbatim.
         let mut cands: Vec<(Vec<u32>, Vec<ImageIdentity>, usize, Option<u32>, Option<Vec<half::bf16>>)> = Vec::with_capacity(2);
-        if self.slot_ckpt_seq[phys].len() >= MIN_POOL_TOKS {
+        if self.slot_ckpt_seq[phys].len() >= MIN_POOL_TOKS
+            && self
+                .gpu
+                .kv_pool_gdn_slot_mapped(&self.state, self.prompt_ckpt_slot + phys)
+        {
             cands.push((
                 self.slot_ckpt_seq[phys].clone(),
                 self.slot_ckpt_images[phys].clone(),
@@ -535,6 +545,7 @@ impl BatchScheduler {
         }
         if self.slot_cache[phys].len() >= MIN_POOL_TOKS
             && self.slot_cache[phys] != self.slot_ckpt_seq[phys]
+            && self.gpu.kv_pool_gdn_slot_mapped(&self.state, phys)
         {
             cands.push((
                 self.slot_cache[phys].clone(),
@@ -560,15 +571,23 @@ impl BatchScheduler {
                 let anchor_base = ring_anchor_base(self.ring_ckpt_k);
                 let mut entries: Vec<(usize, usize)> = Vec::new();
                 for (j, &rlen) in self.slot_ring_len[phys].iter().enumerate().take(anchor_base) {
-                    if rlen > 0 && rlen < toks.len() {
-                        entries.push((rlen, self.ring_ckpt_slot + phys * self.ring_ckpt_k + j));
+                    let rslot = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
+                    if rlen > 0 && rlen < toks.len() && self.gpu.kv_pool_gdn_slot_mapped(&self.state, rslot) {
+                        entries.push((rlen, rslot));
                     }
                 }
                 if let Some((j_tail, &rlen_tail)) = self.slot_ring_len[phys]
                     .iter()
                     .enumerate()
                     .skip(anchor_base)
-                    .filter(|&(_, &rl)| rl > 0 && rl < toks.len())
+                    .filter(|&(j, &rl)| {
+                        rl > 0
+                            && rl < toks.len()
+                            && self.gpu.kv_pool_gdn_slot_mapped(
+                                &self.state,
+                                self.ring_ckpt_slot + phys * self.ring_ckpt_k + j,
+                            )
+                    })
                     .max_by_key(|&(_, &rl)| rl)
                 {
                     if !entries.iter().any(|&(rl, _)| rl == rlen_tail) {
@@ -992,6 +1011,12 @@ impl BatchScheduler {
                             false
                         };
                         if parts_ok {
+                            ring_plan.retain(|&(j, _, _)| {
+                                self.gpu.kv_pool_ensure_aux_gdn_slot(
+                                    &self.state,
+                                    self.ring_ckpt_slot + s * self.ring_ckpt_k + j,
+                                )
+                            });
                             let ring_restore_refs: Vec<(usize, &crate::gpu::RingStateSnap)> = ring_plan
                                 .iter()
                                 .map(|&(j, _, rs_idx)| (self.ring_ckpt_slot + s * self.ring_ckpt_k + j, &e.buf.snap.ring_snaps[rs_idx]))
@@ -1099,18 +1124,28 @@ impl BatchScheduler {
                             t_start: t_res,
                         });
                     } else {
-                        self.gpu.copy_gdn_slot(&self.state, s, self.prompt_ckpt_slot + s);
-                        self.gpu.save_qsa_ckpt_tail(&mut self.state, s, pat);
+                        let p_ok = self.kv_pool_ensure_aux_gdn(&[s], self.prompt_ckpt_slot + s);
+                        if p_ok {
+                            self.gpu.copy_gdn_slot(&self.state, s, self.prompt_ckpt_slot + s);
+                            self.gpu.save_qsa_ckpt_tail(&mut self.state, s, pat);
+                        }
                         crate::metrics::pfx_pool_hit(pat as u64, t_res.elapsed().as_micros() as u64);
                     }
                     self.slot_cache[s] = toks_restored.clone();
                     self.slot_cache_images[s] = imgs_restored.clone();
-                    self.slot_ckpt_seq[s] = toks_restored;
-                    self.slot_ckpt_images[s] = imgs_restored;
+                    if self.gpu.kv_pool_gdn_slot_mapped(&self.state, self.prompt_ckpt_slot + s) {
+                        self.slot_ckpt_seq[s] = toks_restored;
+                        self.slot_ckpt_images[s] = imgs_restored;
+                        self.slot_ckpt_first_tok[s] = first_tok_restored;
+                        self.slot_ckpt_mtp_h[s] = mtp_h_restored;
+                    } else {
+                        self.slot_ckpt_seq[s].clear();
+                        self.slot_ckpt_images[s].clear();
+                        self.slot_ckpt_first_tok[s] = None;
+                        self.slot_ckpt_mtp_h[s] = None;
+                    }
                     self.slot_segs[s] = segs_restored;
                     self.slot_gen[s] = 0;
-                    self.slot_ckpt_first_tok[s] = first_tok_restored;
-                    self.slot_ckpt_mtp_h[s] = mtp_h_restored;
                     self.slot_ring_len[s].fill(0);
                     self.ring_cursor[s] = 0;
                     for (j, rlen) in restored_rings {
@@ -1158,7 +1193,10 @@ impl BatchScheduler {
                             // P0-5: flush deferred GDN journal before copying live/checkpoint GDN state.
                             self.gpu.flush_gdn_journal_slots(&mut self.state, &[fork.gdn_slot]);
                             self.gpu.copy_gdn_slot(&self.state, fork.gdn_slot, dst);
-                            self.gpu.copy_gdn_slot(&self.state, dst, self.prompt_ckpt_slot + dst);
+                            let p_dst_ok = self.kv_pool_ensure_aux_gdn(&[fork.src, dst], self.prompt_ckpt_slot + dst);
+                            if p_dst_ok {
+                                self.gpu.copy_gdn_slot(&self.state, dst, self.prompt_ckpt_slot + dst);
+                            }
                             self.gpu.copy_qsa_fork_tail(
                                 &mut self.state, fork.src, dst, fork.reuse,
                                 fork.gdn_slot == self.prompt_ckpt_slot + fork.src,
@@ -1167,11 +1205,12 @@ impl BatchScheduler {
                             self.ring_cursor[dst] = 0;
                             for rj in 0..self.ring_ckpt_k {
                                 let rlen = self.slot_ring_len[fork.src][rj];
-                                if rlen > 0 && rlen <= fork.reuse {
+                                let dst_r = self.ring_ckpt_slot + dst * self.ring_ckpt_k + rj;
+                                if rlen > 0 && rlen <= fork.reuse && self.kv_pool_ensure_aux_gdn(&[fork.src, dst], dst_r) {
                                     self.gpu.copy_gdn_slot(
                                         &self.state,
                                         self.ring_ckpt_slot + fork.src * self.ring_ckpt_k + rj,
-                                        self.ring_ckpt_slot + dst * self.ring_ckpt_k + rj,
+                                        dst_r,
                                     );
                                     self.slot_ring_len[dst][rj] = rlen;
                                 }
@@ -1181,8 +1220,13 @@ impl BatchScheduler {
                                 .filter(|x| x.start < fork.reuse).copied().collect();
                             self.slot_cache[dst] = toks_cut.clone();
                             self.slot_cache_images[dst] = imgs_cut.clone();
-                            self.slot_ckpt_seq[dst] = toks_cut;
-                            self.slot_ckpt_images[dst] = imgs_cut;
+                            if p_dst_ok {
+                                self.slot_ckpt_seq[dst] = toks_cut;
+                                self.slot_ckpt_images[dst] = imgs_cut;
+                            } else {
+                                self.slot_ckpt_seq[dst].clear();
+                                self.slot_ckpt_images[dst].clear();
+                            }
                             self.slot_segs[dst] = self.slot_lineage_at(fork.src, fork.reuse);
                             self.slot_gen[dst] = 0;
                             self.slot_ckpt_first_tok[dst] = None;
@@ -1259,17 +1303,21 @@ impl BatchScheduler {
                         if privatized && self.kv_pool_room_keep(dst_sl, l, &[dst_sl, sl], None)
                             && self.gpu.copy_prefix_slot_range(&mut self.state, sl, dst_sl, self.kv_stride, l).is_ok() {
                             self.gpu.copy_gdn_slot(&self.state, self.ring_ckpt_slot + sl * self.ring_ckpt_k + ring_j, dst_sl);
-                            self.gpu.copy_gdn_slot(&self.state, dst_sl, self.prompt_ckpt_slot + dst_sl);
-                            self.gpu.save_qsa_ckpt_tail(&mut self.state, dst_sl, l);
+                            let p_dst_ok = self.kv_pool_ensure_aux_gdn(&[sl, dst_sl], self.prompt_ckpt_slot + dst_sl);
+                            if p_dst_ok {
+                                self.gpu.copy_gdn_slot(&self.state, dst_sl, self.prompt_ckpt_slot + dst_sl);
+                                self.gpu.save_qsa_ckpt_tail(&mut self.state, dst_sl, l);
+                            }
                             self.slot_ring_len[dst_sl].fill(0);
                             self.ring_cursor[dst_sl] = 0;
                             for rj in 0..self.ring_ckpt_k {
                                 let rlen = self.slot_ring_len[sl][rj];
-                                if rlen > 0 && rlen <= l {
+                                let dst_r = self.ring_ckpt_slot + dst_sl * self.ring_ckpt_k + rj;
+                                if rlen > 0 && rlen <= l && self.kv_pool_ensure_aux_gdn(&[sl, dst_sl], dst_r) {
                                     self.gpu.copy_gdn_slot(
                                         &self.state,
                                         self.ring_ckpt_slot + sl * self.ring_ckpt_k + rj,
-                                        self.ring_ckpt_slot + dst_sl * self.ring_ckpt_k + rj,
+                                        dst_r,
                                     );
                                     self.slot_ring_len[dst_sl][rj] = rlen;
                                 }
@@ -1279,8 +1327,13 @@ impl BatchScheduler {
                                 .filter(|x| x.start < l).copied().collect();
                             self.slot_cache[dst_sl] = toks_cut.clone();
                             self.slot_cache_images[dst_sl] = imgs_cut.clone();
-                            self.slot_ckpt_seq[dst_sl] = toks_cut;
-                            self.slot_ckpt_images[dst_sl] = imgs_cut;
+                            if p_dst_ok {
+                                self.slot_ckpt_seq[dst_sl] = toks_cut;
+                                self.slot_ckpt_images[dst_sl] = imgs_cut;
+                            } else {
+                                self.slot_ckpt_seq[dst_sl].clear();
+                                self.slot_ckpt_images[dst_sl].clear();
+                            }
                             self.slot_segs[dst_sl] = self.slot_lineage_at(sl, l);
                             self.slot_gen[dst_sl] = 0;
                             self.slot_ckpt_first_tok[dst_sl] = None;
@@ -1979,8 +2032,15 @@ impl BatchScheduler {
             let _ = self.gpu.finish_host_prefix_restore(
                 &mut self.state, phys, self.kv_stride, hr.pat, hr.sealkv_seal_end,
             );
-            self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
-            self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, hr.pat);
+            if self.kv_pool_ensure_aux_gdn(&[phys], self.prompt_ckpt_slot + phys) {
+                self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
+                self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, hr.pat);
+            } else {
+                self.slot_ckpt_seq[phys].clear();
+                self.slot_ckpt_images[phys].clear();
+                self.slot_ckpt_first_tok[phys] = None;
+                self.slot_ckpt_mtp_h[phys] = None;
+            }
             crate::metrics::pfx_pool_hit(hr.pat as u64, hr.t_start.elapsed().as_micros() as u64);
         }
         let (plen, w0) = (c.plen, c.w0);
@@ -2055,7 +2115,11 @@ impl BatchScheduler {
                     w0, w1, self.ring_ckpt_slot + phys * self.ring_ckpt_k,
                     &self.slot_ring_len[phys], self.ring_cursor[phys], snap_grid,
                 );
-                if snaps.is_empty() { (snaps, None, 0) } else { (snaps, Some(nl), nc) }
+                if snaps.is_empty() || !snaps.iter().all(|&(_, ds)| self.kv_pool_ensure_aux_gdn(&[phys], ds)) {
+                    (Vec::new(), None, 0)
+                } else {
+                    (snaps, Some(nl), nc)
+                }
             } else {
                 (Vec::new(), None, 0)
             };
@@ -2209,6 +2273,9 @@ impl BatchScheduler {
                 }
             }
         }
+        if self.pool.cached_bytes() > (256 << 20) {
+            self.pool.trim();
+        }
         if c.will_use_df2 && c.df2_primed_ok {
             // S5F + Wave 3 (#3): prime the DFlash2 ring with THIS window's taps. Under chunked
             // prefill interleaved with concurrent decode steps, another lane may have swapped into
@@ -2240,13 +2307,23 @@ impl BatchScheduler {
 
         // Snapshot the GDN state at the message boundary (prefix cache), before the next window.
         if Some(w1) == c.ckpt_at {
-            self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
-            self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, w1);
-            self.slot_ckpt_seq[phys] = c.prompt[..w1].to_vec();
-            self.slot_ckpt_images[phys] = c.req_imgs.iter()
-                .filter(|x| x.start < w1).copied().collect();
-            self.slot_ckpt_first_tok[phys] = None;
-            self.slot_ckpt_mtp_h[phys] = None;
+            if self.kv_pool_ensure_aux_gdn(&[phys], self.prompt_ckpt_slot + phys) {
+                self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
+                self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, w1);
+                self.slot_ckpt_seq[phys] = c.prompt[..w1].to_vec();
+                self.slot_ckpt_images[phys] = c.req_imgs.iter()
+                    .filter(|x| x.start < w1).copied().collect();
+                self.slot_ckpt_first_tok[phys] = None;
+                self.slot_ckpt_mtp_h[phys] = None;
+            } else {
+                self.slot_ckpt_seq[phys].clear();
+                self.slot_ckpt_images[phys].clear();
+                self.slot_ckpt_first_tok[phys] = None;
+                self.slot_ckpt_mtp_h[phys] = None;
+            }
+        }
+        if self.pool.cached_bytes() > (256 << 20) {
+            self.pool.trim();
         }
         // A6: two-tier ring checkpoint at every 512-aligned boundary (including w1 == plen when
         // plen is an exact multiple of 512 so Turn 2 hits plen on the grid instead of plen - 512)
@@ -2254,9 +2331,11 @@ impl BatchScheduler {
         let end_grid = if bw { bitwise_pf_grid(self.prefill_chunk) } else { RING_CKPT_STRIDE };
         if self.prefix_cache && w1 > 0 && w1 % end_grid == 0 {
             let j = pick_ring_slot_idx(w1, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
-            self.gpu.copy_gdn_slot(&self.state, phys,
-                self.ring_ckpt_slot + phys * self.ring_ckpt_k + j);
-            self.slot_ring_len[phys][j] = w1;
+            let dst_r = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
+            if self.kv_pool_ensure_aux_gdn(&[phys], dst_r) {
+                self.gpu.copy_gdn_slot(&self.state, phys, dst_r);
+                self.slot_ring_len[phys][j] = w1;
+            }
             if crate::opts::var(crate::opt!("dump-pfhash")).is_ok() && (w1 % 1024 == 0 || w1 >= plen - 512) {
                 // Phase-8 [pfhash]: what the ring entry ACTUALLY holds at snapshot time, plus
                 // the live slot state it was copied from — both hashed after the copy lands.
@@ -2297,17 +2376,24 @@ impl BatchScheduler {
             // No boundary snapshot fired inside the suffix (a raw/non-chat request, or — grid
             // reuse on a >512 prompt — a boundary that is not a window end). Snapshot where we
             // ended; it is the prompt-end boundary for THIS prompt, enabling instant verbatim replay.
-            self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
-            self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, c.plen);
-            self.slot_ckpt_seq[phys] = c.prompt.clone();
-            self.slot_ckpt_images[phys] = c.req_imgs.clone();
-            self.slot_ckpt_first_tok[phys] = Some(c.first_tok);
-            self.slot_ckpt_mtp_h[phys] = if c.will_use_mtp && c.mtp_primed_ok {
-                self.gpu.sync_stream();
-                self.gpu.dev().dtoh_sync_copy(&self.mtp_h_prev[phys]).ok()
+            if self.kv_pool_ensure_aux_gdn(&[phys], self.prompt_ckpt_slot + phys) {
+                self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
+                self.gpu.save_qsa_ckpt_tail(&mut self.state, phys, c.plen);
+                self.slot_ckpt_seq[phys] = c.prompt.clone();
+                self.slot_ckpt_images[phys] = c.req_imgs.clone();
+                self.slot_ckpt_first_tok[phys] = Some(c.first_tok);
+                self.slot_ckpt_mtp_h[phys] = if c.will_use_mtp && c.mtp_primed_ok {
+                    self.gpu.sync_stream();
+                    self.gpu.dev().dtoh_sync_copy(&self.mtp_h_prev[phys]).ok()
+                } else {
+                    None
+                };
             } else {
-                None
-            };
+                self.slot_ckpt_seq[phys].clear();
+                self.slot_ckpt_images[phys].clear();
+                self.slot_ckpt_first_tok[phys] = None;
+                self.slot_ckpt_mtp_h[phys] = None;
+            }
         }
         self.slot_mtp_primed_len[phys] = if c.will_use_mtp && c.mtp_primed_ok { c.plen } else { 0 };
 

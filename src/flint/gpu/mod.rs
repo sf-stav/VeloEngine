@@ -677,22 +677,32 @@ impl FlintKernels {
                         let gt_wo = dp(gt_word_offs.as_ref().expect("tiered flint gt_word_offs"));
                         let up_wo = dp(up_word_offs.as_ref().expect("tiered flint up_word_offs"));
                         let dn_wo = dp(dn_word_offs.as_ref().expect("tiered flint dn_word_offs"));
-                        self.launch(
-                            "flint_tfq5_tier_doorbell",
-                            (1, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            KArgs::new()
-                                .v(mgr.doorbell_dev_ptr())
-                                .v(tile_e)
-                                .v(total_tiles)
-                                .v(gt_wo)
-                                .v(up_wo)
-                                .v(dn_wo)
-                                .v(mgr.doorbell_layer_arg(tl))
-                                .v(e_local),
+                        if mgr.uses_doorbell() {
+                            self.launch(
+                                "flint_tfq5_tier_doorbell",
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                KArgs::new()
+                                    .v(mgr.doorbell_dev_ptr())
+                                    .v(tile_e)
+                                    .v(total_tiles)
+                                    .v(gt_wo)
+                                    .v(up_wo)
+                                    .v(dn_wo)
+                                    .v(mgr.doorbell_layer_arg(tl))
+                                    .v(e_local),
+                            )?;
+                            mgr.drain_if_eager(self.stream.get())?;
+                        }
+                        mgr.launch_paged_observe_on_stream(
+                            self.stream.get(),
+                            tl,
+                            e_local as usize,
+                            tile_e,
+                            total_tiles,
+                            up_wo,
                         )?;
-                        mgr.drain_if_eager(self.stream.get())?;
                         let l1_base = mgr.l1_base_ptr();
                         self.launch(
                             "flint_tfq5_gu_part",
@@ -722,7 +732,7 @@ impl FlintKernels {
                                 .v(tfq5_act_rot).v(tfq5_act_sc)
                                 .v(*ni as i32).v(sk_n),
                         )?;
-                        if mgr.split_enabled() {
+                        if mgr.uses_doorbell() && mgr.split_enabled() {
                             self.launch(
                                 "flint_tfq5_tier_down_wait",
                                 (1, 1, 1),

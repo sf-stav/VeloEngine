@@ -324,6 +324,7 @@ pub fn moe(
             let mut db_ptr = mgr.doorbell_dev_ptr();
             let mut layer_cpu_u32 = mgr.doorbell_layer_arg_cpu(tp);
             let mut e_local_u32 = tfq.n_local as u32;
+            let mut split_l1_words = mgr.split_uva_l1_words();
             launch_raw(
                 "d41_tfq5_tier_doorbell_cpu",
                 (1, 1, 1),
@@ -348,6 +349,7 @@ pub fn moe(
                     arg(&mut e0_i),
                     arg(&mut e_local_u32),
                     arg(&mut limit_f),
+                    arg(&mut split_l1_words),
                 ],
             )?;
             mgr.drain_if_eager(l.stream as cudarc::driver::sys::CUstream)?;
@@ -378,7 +380,8 @@ pub fn moe(
         // Phase 3 tiered expert streaming: ring mapped doorbell & patch `w1/w3/w2_offs` in-place
         // inside captured CUDA graphs (`0` recaptures, `0-ULP` exact, `0.00%` overhead when resident).
         if let (Some(tp), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
-            if cpu_cold_ctx.is_none() {
+            let cu_st = l.stream as cudarc::driver::sys::CUstream;
+            if cpu_cold_ctx.is_none() && mgr.uses_doorbell() {
                 let mut db_ptr = mgr.doorbell_dev_ptr();
                 let mut layer_u32 = mgr.doorbell_layer_arg(tp);
                 let mut e_local_u32 = tfq.n_local as u32;
@@ -400,8 +403,16 @@ pub fn moe(
                         arg(&mut e_local_u32),
                     ],
                 )?;
-                mgr.drain_if_eager(l.stream as cudarc::driver::sys::CUstream)?;
+                mgr.drain_if_eager(cu_st)?;
             }
+            mgr.launch_paged_observe_on_stream(
+                cu_st,
+                tp,
+                tfq.n_local,
+                p_tloc,
+                p_ntiles,
+                w3_offs,
+            )?;
             let slab = mgr.l1_base_ptr();
             w1_slab = slab;
             w3_slab = slab;
@@ -501,7 +512,7 @@ pub fn moe(
         )?;
 
         if let (Some(_), Some(mgr)) = (tfq.tier_layer, tfq.moe_tier.as_ref()) {
-            if mgr.split_enabled() {
+            if mgr.uses_doorbell() && mgr.split_enabled() {
                 let mut db_ptr = mgr.doorbell_dev_ptr();
                 launch_raw(
                     "d41_tfq5_tier_down_wait",

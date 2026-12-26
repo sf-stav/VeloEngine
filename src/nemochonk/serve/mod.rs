@@ -8,6 +8,7 @@
 //!   2. Bundled 1-layer MoE `MTP` (`depth = 1..=3`, default `3`, BF16 KV, `mtp_reprobe::ReProbe`)
 
 pub mod http;
+pub(super) mod int_draft;
 pub mod metrics;
 pub mod policy;
 pub mod sample;
@@ -227,12 +228,9 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     } else {
         None
     };
-    let df2_block = Some(
-        arg("--df2-block")
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|b| b.clamp(2, 16))
-            .unwrap_or(6),
-    );
+    let df2_block = arg("--df2-block")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|b| b.clamp(2, 16));
     let df2_norm_tap = matches!(
         crate::opt_or_arg(args, "--df2-norm-tap")
             .map(|s| s.trim().to_ascii_lowercase())
@@ -501,6 +499,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         su.max_seq_len,
         helix_world,
     )?;
+    scratch.init_output_cs(kernels, &model)?;
     let mut df2_bundle: Option<(NemoChonkDFlash2, Df2Work, Vec<Option<Df2Lane>>)> = match df2_loaded {
         Some(df2) => {
             let dfw = df2.new_work(&model, scratch.max_m)?;
@@ -531,7 +530,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
 
     crate::uma_mem::trim(&dev);
     crate::thermal::start();
-    let _ = crate::cpu_affinity::apply_for_serve(args, &[5], "nemochonk")?;
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[3, 4, 13, 14], "nemochonk")?;
 
     metrics::mark_start();
     metrics::set(&metrics::SERVING, 1);
@@ -592,8 +591,13 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             let _ = dev.bind_to_thread();
             let _ = kernels.ptx.bind_ctx();
             crate::memwatch::record_current_cuda_ctx();
-            crate::cpu_affinity::ensure_worker_mask(&[5]);
-            crate::net::pin_thread(5);
+            crate::cpu_affinity::ensure_worker_mask(&[3, 4, 13, 14]);
+            let worker_core = crate::cpu_affinity::resolve(crate::cpu_affinity::AffinityMode::Auto)
+                .ok()
+                .and_then(|(cpus, _)| cpus)
+                .and_then(|v| v.into_iter().find(|c| !matches!(c, 3 | 4 | 13 | 14)))
+                .unwrap_or(5);
+            crate::net::pin_thread(worker_core as i32);
             if tp_coord.is_some() {
                 crate::kv_vmm::note_tp_role();
             }
@@ -650,6 +654,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             let mut graphs = crate::cuda_graph::GraphCache::new(graph_cap);
             let spec_lanes_mode = self::policy::SpecLanesMode::from_cli();
             let spec_policy = self::policy::SpecPolicy::new(40.0, 2.2, 1.5);
+            let int_tbl = self::int_draft::NcAsciiIntTable::build(&tok_worker);
 
             let mut ctx = WorkerCtx {
                 dev: &dev,
@@ -691,6 +696,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 chunk_mode,
                 spec_lanes_mode,
                 spec_policy,
+                int_tbl,
             };
             run_continuous_scheduler(&mut ctx, &mut job_rx);
 

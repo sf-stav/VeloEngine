@@ -10,8 +10,9 @@ use crate::nemochonk::config::{
     NemoChonkPackKind,
 };
 use crate::nemochonk::pack::{
-    pack_bf12_b32, pack_mxfp8_w8a16_b32, pack_nemochonk_mxfp4_w1, pack_nemochonk_mxfp4_w2,
-    NemoChonkExpertGeom,
+    compute_mxfp4_alive_mask, pack_bf12_b32, pack_dense_w2_col_bf16, pack_mxfp8_w8a16_b32,
+    pack_nemochonk_mxfp4_w1, pack_nemochonk_mxfp4_w1_bp, pack_nemochonk_mxfp4_w2,
+    pack_nemochonk_mxfp4_w2_col, NemoChonkExpertGeom,
 };
 use crate::nemochonk::tfq5::{load_pwv5_tables, tfp5_layer_path, tfp5_mtp_path};
 use crate::ergo::tfq5::Tfq5LayerReader;
@@ -75,6 +76,109 @@ pub struct NemoChonkDraftHeadDev {
     pub k: usize,
     pub n_valid: usize,
     pub is_lloyd2: bool,
+    pub local_out_rows: Option<CudaSlice<i32>>,
+    pub fr_global_mask: Option<std::sync::Arc<Vec<u32>>>,
+}
+
+/// Default Tekken Frequency-Ranked speculative draft vocabulary target size (`ST-SPEC-047 FR-Spec`).
+pub const NC_FR_VOCAB_TARGET: usize = 32_768;
+
+/// Check whether `tok_id` belongs to the Frequency-Ranked static shortlist bitmask.
+#[inline]
+pub fn is_in_fr_mask(mask: &[u32], tok_id: u32) -> bool {
+    let idx = tok_id as usize;
+    let w = idx >> 5;
+    w < mask.len() && ((mask[w] >> (idx & 31)) & 1) != 0
+}
+
+/// Track up to 64 MRU unique out-of-FR-vocab token IDs (oldest at index 0, MRU at end) for
+/// lossless zero-recall-loss `DynOOV-64` injection on the draft shortlist.
+pub fn track_oov_token(
+    ring: &mut Vec<u32>,
+    tok_id: u32,
+    fr_mask: Option<&[u32]>,
+    vocab_size: usize,
+) {
+    if (tok_id as usize) >= vocab_size {
+        return;
+    }
+    if fr_mask.is_some_and(|m| is_in_fr_mask(m, tok_id)) {
+        return;
+    }
+    if let Some(pos) = ring.iter().position(|&x| x == tok_id) {
+        ring.remove(pos);
+    } else if ring.len() >= 64 {
+        ring.remove(0);
+    }
+    ring.push(tok_id);
+}
+
+/// Project the global `DynOOV-64` ring onto a TP vocab shard `[v0 .. v0 + vn)` (MRU-first, `-1`-padded).
+pub fn extract_oov_local_rows(ring: &[u32], v0: usize, vn: usize) -> [i32; 64] {
+    let mut out = [-1i32; 64];
+    let v1 = v0.saturating_add(vn);
+    let mut k = 0usize;
+    for &gid in ring.iter().rev() {
+        let g = gid as usize;
+        if g >= v0 && g < v1 {
+            out[k] = (g - v0) as i32;
+            k += 1;
+            if k >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Build the sorted, 16-aligned Frequency-Ranked Tekken token ID subset (preserving `[0..1000)` byte/
+/// special tokens, lower merge-rank BPE tokens, and `[vocab_size - 512 .. vocab_size)` control tail)
+/// together with its deterministic 64-bit stage-cache fingerprint.
+pub fn build_tekken_fr_rows(target: usize, vocab_size: usize) -> (Vec<u32>, u64) {
+    let aligned_target = target.max(16).next_multiple_of(16).min(vocab_size);
+    let rows = if vocab_size <= aligned_target {
+        (0..vocab_size as u32).collect()
+    } else {
+        let tail_start = vocab_size.saturating_sub(512);
+        let head_end = aligned_target
+            .saturating_sub(vocab_size - tail_start)
+            .max(1024)
+            .min(tail_start);
+        let mut r = Vec::with_capacity(head_end + (vocab_size - tail_start));
+        for id in 0..head_end {
+            r.push(id as u32);
+        }
+        for id in tail_start..vocab_size {
+            r.push(id as u32);
+        }
+        let rem = r.len() % 16;
+        if rem != 0 {
+            let need = 16 - rem;
+            let extra_lo = head_end;
+            let extra_hi = (head_end + need).min(tail_start);
+            r.splice(head_end..head_end, (extra_lo..extra_hi).map(|id| id as u32));
+        }
+        r
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &id in &rows {
+        h ^= id as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (vocab_size as u64) | ((rows.len() as u64) << 32);
+    if h == 0 {
+        h = 1;
+    }
+    (rows, h)
+}
+
+/// Resolve the active `FR-Spec` draft vocabulary subset for `vocab_size`, returning `None` under
+/// `--numerics-bitwise` or tiny vocabularies (`<= 32_768`).
+pub fn resolve_nemochonk_fr_vocab(vocab_size: usize) -> Option<(Vec<u32>, u64)> {
+    if crate::numerics::numerics_bitwise() || vocab_size <= NC_FR_VOCAB_TARGET {
+        return None;
+    }
+    Some(build_tekken_fr_rows(NC_FR_VOCAB_TARGET, vocab_size))
 }
 
 impl NemoChonkDraftHeadDev {
@@ -87,7 +191,87 @@ impl NemoChonkDraftHeadDev {
         n: usize,
         k: usize,
     ) -> Result<(Self, u64)> {
+        Self::quantize_and_upload_inner(dev, arena, bf16_rowmajor, n, k, None, None)
+    }
+
+    /// Quantize and upload the shard-filtered `FR-Spec` 2-bit Lloyd-Max draft head for `[v0 .. v0 + vn)`.
+    pub fn quantize_and_upload_fr(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        bf16_shard: &[u16],
+        v0: usize,
+        vn: usize,
+        k: usize,
+        vocab_size: usize,
+    ) -> Result<(Self, u64)> {
+        ensure!(bf16_shard.len() == vn * k && k % 32 == 0, "draft head shard shape {vn}x{k}");
+        if let Some((fr_rows, _)) = resolve_nemochonk_fr_vocab(vocab_size) {
+            let mut fr_mask = vec![0u32; vocab_size.div_ceil(32)];
+            for &g in &fr_rows {
+                if (g as usize) < vocab_size {
+                    fr_mask[(g as usize) >> 5] |= 1u32 << ((g as usize) & 31);
+                }
+            }
+            let mask_arc = std::sync::Arc::new(fr_mask);
+            let local_g: Vec<usize> = fr_rows
+                .iter()
+                .copied()
+                .map(|g| g as usize)
+                .filter(|&g| g >= v0 && g < v0 + vn)
+                .collect();
+            let mut local_out_i32 = Vec::with_capacity(local_g.len());
+            let mut sub_bf16 = Vec::with_capacity(local_g.len() * k);
+            for g in local_g {
+                let loc = g - v0;
+                local_out_i32.push(loc as i32);
+                sub_bf16.extend_from_slice(&bf16_shard[loc * k..(loc + 1) * k]);
+            }
+            let local_out_dev = if local_out_i32.is_empty() {
+                None
+            } else {
+                Some(dev.htod_sync_copy(&local_out_i32)?)
+            };
+            let n_sub = local_out_i32.len();
+            return Self::quantize_and_upload_inner(
+                dev,
+                arena,
+                &sub_bf16,
+                n_sub,
+                k,
+                local_out_dev,
+                Some(mask_arc),
+            );
+        }
+        Self::quantize_and_upload(dev, arena, bf16_shard, vn, k)
+    }
+
+    fn quantize_and_upload_inner(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        bf16_rowmajor: &[u16],
+        n: usize,
+        k: usize,
+        local_out_rows: Option<CudaSlice<i32>>,
+        fr_global_mask: Option<std::sync::Arc<Vec<u32>>>,
+    ) -> Result<(Self, u64)> {
         ensure!(bf16_rowmajor.len() == n * k && k % 32 == 0, "draft head shape {n}x{k}");
+        if n == 0 {
+            let w4_buf = WeightBuf::upload(dev, arena, &[0u8; 4])?;
+            let gs_row = dev.htod_sync_copy(&[1.0f32])?;
+            return Ok((
+                Self {
+                    w4_buf,
+                    gs_row,
+                    ntiles: 0,
+                    k,
+                    n_valid: 0,
+                    is_lloyd2: true,
+                    local_out_rows,
+                    fr_global_mask,
+                },
+                0,
+            ));
+        }
         let ntiles = n.div_ceil(16);
         let g_cnt = k / 32;
         let mut w2_all = vec![0u8; ntiles * g_cnt * 160];
@@ -217,6 +401,8 @@ impl NemoChonkDraftHeadDev {
                 k,
                 n_valid: n,
                 is_lloyd2: true,
+                local_out_rows,
+                fr_global_mask,
             },
             bytes,
         ))
@@ -423,11 +609,112 @@ pub enum MixerDev {
     Dsa(DsaMixerDev),
 }
 
+pub struct DenseW2ColDev {
+    pub buf: WeightBuf<u16>,
+    pub alive_mask: CudaSlice<u32>,
+    pub k: usize,
+    pub n_valid: usize,
+}
+
+pub struct Mxfp4W2ColDev {
+    pub w2_col: WeightBuf<u8>,
+    pub s2_base: CudaSlice<u8>,
+    pub s2_q2: CudaSlice<u8>,
+    pub s2_esc_off: CudaSlice<i32>,
+    pub s2_esc_kv: CudaSlice<u64>,
+}
+
+pub struct Mxfp4BpW1Dev {
+    pub p32: WeightBuf<u32>,
+    pub p1: WeightBuf<u32>,
+    pub p0: WeightBuf<u32>,
+    pub s1: CudaSlice<u8>,
+    pub rem2: CudaSlice<u16>,
+    pub rem3: CudaSlice<u16>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColSparseLoadPolicy {
+    pub alive_mask: bool,
+    pub moe_w2_col: bool,
+    pub moe_w1_bp: bool,
+    pub dense_w2_col: bool,
+}
+
+pub(crate) fn resolve_col_sparse_policy(
+    cfg: &NemoChonkConfig,
+    shard: &NemoChonkShard,
+    _dense_dtype: NemoChonkDenseDtype,
+    load_mtp: bool,
+) -> ColSparseLoadPolicy {
+    if crate::numerics::numerics_bitwise() {
+        return ColSparseLoadPolicy {
+            alive_mask: false,
+            moe_w2_col: false,
+            moe_w1_bp: false,
+            dense_w2_col: false,
+        };
+    }
+    let alive_mask = !matches!(
+        crate::opts::lookup("moe-w1-alive-mask").and_then(crate::opts::get).as_deref(),
+        Some("off" | "0" | "false")
+    );
+    let is_uma = crate::memwatch::is_integrated_uma();
+    let avail0 = crate::memwatch::device_available_bytes().unwrap_or(64u64 << 30);
+    let n_moe = cfg.num_moe_layers + usize::from(load_mtp && cfg.mtp.is_some());
+    let n_dense = cfg.num_dense_ffn_layers;
+    let d_lat = cfg.moe.expert_latent_dim;
+    let moe_bytes_per_layer = if cfg.pack_kind == NemoChonkPackKind::Mxfp4Native {
+        (shard.n_local_experts * shard.moe_ns * d_lat) as u64
+    } else {
+        (shard.n_local_experts * shard.moe_ns * d_lat * 5 / 4) as u64
+    };
+    let dense_non_moe = (cfg.blocks.len() as u64) * ((cfg.dim * cfg.dim) as u64) * 4
+        + (cfg.vocab_size * cfg.dim * 2) as u64;
+    let base_est = dense_non_moe + (n_moe as u64) * moe_bytes_per_layer;
+    let dense_col_est = ((n_dense * shard.ff_ns + n_moe * shard.sh_ns) * cfg.dim * 2) as u64;
+    let moe_w2_col_est = (n_moe * shard.n_local_experts * shard.moe_ns * (d_lat / 2 + d_lat / 128)) as u64;
+    let moe_w1_bp_est = (n_moe * shard.n_local_experts * shard.moe_ns * ((d_lat / 32) * 17 + 4)) as u64;
+
+    let dense_w2_col = match crate::opts::lookup("dense-w2-col").and_then(crate::opts::get).as_deref() {
+        Some("off" | "0" | "false") => false,
+        Some("on" | "1" | "true") => true,
+        _ => false,
+    };
+    let moe_w2_col = if cfg.pack_kind != NemoChonkPackKind::Mxfp4Native {
+        false
+    } else {
+        match crate::opts::lookup("moe-w2-col").and_then(crate::opts::get).as_deref() {
+            Some("off" | "0" | "false") => false,
+            Some("dual" | "on" | "1" | "true") => true,
+            _ => false,
+        }
+    };
+    let moe_w1_bp = if cfg.pack_kind != NemoChonkPackKind::Mxfp4Native || d_lat > 1536 {
+        false
+    } else {
+        match crate::opts::lookup("moe-w1-bp").and_then(crate::opts::get).as_deref() {
+            Some("off" | "0" | "false") => false,
+            Some("on" | "1" | "true") => true,
+            _ => false,
+        }
+    };
+    ColSparseLoadPolicy {
+        alive_mask,
+        moe_w2_col,
+        moe_w1_bp,
+        dense_w2_col,
+    }
+}
+
 pub enum NemoChonkMoeWeightsDev {
     Mxfp4 {
         w1_mx1: WeightBuf<u8>,
         w2_mx1: WeightBuf<u8>,
         geom: NemoChonkExpertGeom,
+        w1_alive_mask: Option<CudaSlice<u32>>,
+        w2_col: Option<Mxfp4W2ColDev>,
+        w1_bp: Option<Mxfp4BpW1Dev>,
         /// When `Some(tl)`, routed experts live in `NemoChonkModelDev.blob_tier` (`L1/L2/L3`),
         /// `w1_mx1`/`w2_mx1` are 1-byte dummies, and `up_offs`/`dn_offs` are patched by doorbell.
         tier_layer: Option<usize>,
@@ -465,6 +752,7 @@ pub struct ShortcutMoeDev {
     pub experts: NemoChonkMoeWeightsDev,
     pub shared_w1: NemoChonkDenseDev,        // [sh_ns, D]
     pub shared_w2: NemoChonkDenseDev,        // [D, sh_ns]
+    pub shared_w2_col: Option<DenseW2ColDev>,
 }
 
 pub enum FfnDev {
@@ -474,6 +762,7 @@ pub enum FfnDev {
         ffn_norm: CudaSlice<u16>,
         w1: NemoChonkDenseDev, // [ff_ns, D]
         w2: NemoChonkDenseDev, // [D, ff_ns]
+        w2_col: Option<DenseW2ColDev>,
     },
     ShortcutMoe {
         conn: WideConnDev,
@@ -719,6 +1008,61 @@ fn load_dense_cols(
     )
 }
 
+fn load_dense_cols_with_w2col(
+    dev: &Arc<CudaDevice>,
+    arena: Option<&Arc<VmmArena>>,
+    idx: &NemoChonkIndex,
+    name: &str,
+    c0: usize,
+    cn: usize,
+    dtype: NemoChonkDenseDtype,
+    want_col: bool,
+) -> Result<(NemoChonkDenseDev, Option<DenseW2ColDev>, u64)> {
+    let (bits, shape) = idx.read_bf16_u16(name)?;
+    ensure!(shape.len() == 2, "expected 2D `{name}`, got {shape:?}");
+    let eff_c0 = if shape[1] == cn { 0 } else { c0 };
+    let nv4_gs = if matches!(dtype, NemoChonkDenseDtype::Nvfp4Safe) && shape[1] > cn {
+        let full_f32: Vec<f32> = bits
+            .iter()
+            .map(|&u| crate::nemochonk::config::bf16_to_f32(u))
+            .collect();
+        Some(crate::ergo::pack::nvfp4_row_global_scales_per_row(&full_f32, shape[0], shape[1]))
+    } else {
+        None
+    };
+    let qscale = if matches!(dtype, NemoChonkDenseDtype::Mxfp8) {
+        read_opt_qscale_cols(idx, name, shape[0], shape[1], c0, cn)?
+    } else {
+        None
+    };
+    let sliced = slice_bf16_cols(&bits, shape[0], shape[1], eff_c0, cn);
+    let (dense, mut b) = NemoChonkDenseDev::pack_and_upload_ex(
+        dev,
+        arena,
+        &sliced,
+        shape[0],
+        cn,
+        dtype,
+        qscale.as_deref(),
+        nv4_gs.as_deref(),
+    )?;
+    let w2_col = if want_col && cn >= 32 {
+        let col = pack_dense_w2_col_bf16(&sliced, shape[0], cn)?;
+        let buf = WeightBuf::upload(dev, arena, &col.buf)?;
+        let alive_mask = dev.htod_sync_copy(&col.alive_mask)?;
+        b += (col.buf.len() * 2 + col.alive_mask.len() * 4) as u64;
+        Some(DenseW2ColDev {
+            buf,
+            alive_mask,
+            k: cn,
+            n_valid: shape[0],
+        })
+    } else {
+        None
+    };
+    Ok((dense, w2_col, b))
+}
+
 fn read_dense_rows_u16(idx: &NemoChonkIndex, name: &str, r0: usize, rn: usize) -> Result<(Vec<u16>, usize)> {
     let e = idx.entry(name)?;
     ensure!(e.shape.len() == 2, "expected 2D `{name}`, got {:?}", e.shape);
@@ -880,7 +1224,58 @@ fn load_gdp_mixer(
     bytes += b;
     drop(ab_h);
 
-    let (wo, b) = load_dense_cols(dev, arena, idx, &format!("{pfx}.wo.weight"), h0 * dv, hn * dv, dtype)?;
+    let (o_norm_all, _) = idx.read_bf16_u16(&format!("{pfx}.o_norm.weight"))?;
+    let on_off = if o_norm_all.len() == hn * dv { 0 } else { h0 * dv };
+    let o_norm_slice = &o_norm_all[on_off..on_off + hn * dv];
+
+    // Under quantized dense formats (`nvfp4` / `mxfp8`), fold `o_norm` into `wo` columns BEFORE
+    // quantization so channel variance tightens cleanly; keep strict `0-ULP` separated on `Bf12`/`Bf16`.
+    let fold_onorm = matches!(
+        dtype,
+        NemoChonkDenseDtype::Nvfp4Safe | NemoChonkDenseDtype::Mxfp8
+    );
+    let (wo, b) = if fold_onorm {
+        let (bits, shape) = idx.read_bf16_u16(&format!("{pfx}.wo.weight"))?;
+        let cn = hn * dv;
+        ensure!(shape.len() == 2 && shape[1] >= cn, "bad GDP wo shape {shape:?}");
+        let eff_c0 = if shape[1] == cn { 0 } else { h0 * dv };
+        let nv4_gs = if matches!(dtype, NemoChonkDenseDtype::Nvfp4Safe) && shape[1] > cn {
+            let mut full_f32: Vec<f32> = bits
+                .iter()
+                .map(|&u| crate::nemochonk::config::bf16_to_f32(u))
+                .collect();
+            if o_norm_all.len() == shape[1] {
+                for r in 0..shape[0] {
+                    for c in 0..shape[1] {
+                        full_f32[r * shape[1] + c] *= crate::nemochonk::config::bf16_to_f32(o_norm_all[c]);
+                    }
+                }
+            }
+            Some(crate::ergo::pack::nvfp4_row_global_scales_per_row(&full_f32, shape[0], shape[1]))
+        } else {
+            None
+        };
+        let mut sliced = slice_bf16_cols(&bits, shape[0], shape[1], eff_c0, cn);
+        for r in 0..shape[0] {
+            for c in 0..cn {
+                let w_f = crate::nemochonk::config::bf16_to_f32(sliced[r * cn + c]);
+                let s_f = crate::nemochonk::config::bf16_to_f32(o_norm_slice[c]);
+                sliced[r * cn + c] = crate::nemochonk::config::f32_to_bf16_rne(w_f * s_f);
+            }
+        }
+        NemoChonkDenseDev::pack_and_upload_ex(
+            dev,
+            arena,
+            &sliced,
+            shape[0],
+            cn,
+            dtype,
+            None,
+            nv4_gs.as_deref(),
+        )?
+    } else {
+        load_dense_cols(dev, arena, idx, &format!("{pfx}.wo.weight"), h0 * dv, hn * dv, dtype)?
+    };
     bytes += b;
 
     let q_conv_name = format!("{pfx}.q_conv1d.weight");
@@ -894,17 +1289,20 @@ fn load_gdp_mixer(
     let v_conv_h = idx.read_bf16_rows_u16(&v_conv_name, vr0, vr0 + hn * j * dv)?;
     let (a_log_all, _) = idx.read_as_f32(&format!("{pfx}.decay.A_log"))?;
     let (dt_bias_all, _) = idx.read_as_f32(&format!("{pfx}.decay.dt_bias"))?;
-    let (o_norm_all, _) = idx.read_bf16_u16(&format!("{pfx}.o_norm.weight"))?;
 
     let q_conv1d = dev.htod_sync_copy(&q_conv_h)?;
     let k_conv1d = dev.htod_sync_copy(&k_conv_h)?;
     let v_conv1d = dev.htod_sync_copy(&v_conv_h)?;
     let al_off = if a_log_all.len() == hn { 0 } else { h0 };
     let dt_off = if dt_bias_all.len() == hn { 0 } else { h0 };
-    let on_off = if o_norm_all.len() == hn * dv { 0 } else { h0 * dv };
     let a_log = dev.htod_sync_copy(&a_log_all[al_off..al_off + hn])?;
     let dt_bias = dev.htod_sync_copy(&dt_bias_all[dt_off..dt_off + hn])?;
-    let o_norm = dev.htod_sync_copy(&o_norm_all[on_off..on_off + hn * dv])?;
+    let o_norm = if fold_onorm {
+        let ones = vec![0x3F80u16; hn * dv];
+        dev.htod_sync_copy(&ones)?
+    } else {
+        dev.htod_sync_copy(o_norm_slice)?
+    };
 
     bytes += ((q_conv_h.len() + k_conv_h.len() + v_conv_h.len() + hn * dv) * 2 + hn * 8) as u64;
 
@@ -931,22 +1329,59 @@ fn load_mxfp4_experts(
     pfx: &str,
     shard: &NemoChonkShard,
     d_exp_layer: usize,
+    pol: ColSparseLoadPolicy,
 ) -> Result<(NemoChonkMoeWeightsDev, u64)> {
     let geom = shard.expert_geom_for(d_exp_layer)?;
     geom.validate()?;
     let n_loc = shard.n_local_experts;
     let w1_eb = geom.w1_bytes();
     let w2_eb = geom.w2_bytes();
+    let nkb = geom.ns / 32;
+    let d_lat = geom.d_lat;
+    let w1_nkb = d_lat / 32;
 
     let mut w1_host = vec![0u8; n_loc * w1_eb];
     let mut w2_host = vec![0u8; n_loc * w2_eb];
+    let mut alive_host = if pol.alive_mask { vec![0u32; n_loc * nkb] } else { Vec::new() };
+
+    let w2_col_eb = geom.ns * (d_lat / 2);
+    let s2_b_eb = nkb * (d_lat / 32);
+    let s2_q2_eb = nkb * (d_lat / 4);
+    let mut w2_col_host = if pol.moe_w2_col { vec![0u8; n_loc * w2_col_eb] } else { Vec::new() };
+    let mut s2_b_host = if pol.moe_w2_col { vec![0u8; n_loc * s2_b_eb] } else { Vec::new() };
+    let mut s2_q2_host = if pol.moe_w2_col { vec![0u8; n_loc * s2_q2_eb] } else { Vec::new() };
+    let mut s2_esc_lists: Vec<Vec<u64>> = if pol.moe_w2_col { vec![Vec::new(); n_loc] } else { Vec::new() };
+
+    let bp_p32_eb = geom.ns * w1_nkb * 2;
+    let bp_p1_eb = geom.ns * w1_nkb;
+    let bp_s1_eb = geom.ns * w1_nkb;
+    let mut bp_p32_host = if pol.moe_w1_bp { vec![0u32; n_loc * bp_p32_eb] } else { Vec::new() };
+    let mut bp_p1_host = if pol.moe_w1_bp { vec![0u32; n_loc * bp_p1_eb] } else { Vec::new() };
+    let mut bp_p0_host = if pol.moe_w1_bp { vec![0u32; n_loc * bp_p1_eb] } else { Vec::new() };
+    let mut bp_s1_host = if pol.moe_w1_bp { vec![0u8; n_loc * bp_s1_eb] } else { Vec::new() };
+    let mut bp_rem2_host = if pol.moe_w1_bp { vec![0u16; n_loc * geom.ns] } else { Vec::new() };
+    let mut bp_rem3_host = if pol.moe_w1_bp { vec![0u16; n_loc * geom.ns] } else { Vec::new() };
 
     let w1_ptr = crate::host_pool::SendMutPtr(w1_host.as_mut_ptr());
     let w2_ptr = crate::host_pool::SendMutPtr(w2_host.as_mut_ptr());
+    let al_ptr = crate::host_pool::SendMutPtr(alive_host.as_mut_ptr());
+    let w2c_ptr = crate::host_pool::SendMutPtr(w2_col_host.as_mut_ptr());
+    let s2b_ptr = crate::host_pool::SendMutPtr(s2_b_host.as_mut_ptr());
+    let s2q_ptr = crate::host_pool::SendMutPtr(s2_q2_host.as_mut_ptr());
+    let esc_ptr = crate::host_pool::SendMutPtr(s2_esc_lists.as_mut_ptr());
+    let p32_ptr = crate::host_pool::SendMutPtr(bp_p32_host.as_mut_ptr());
+    let p1_ptr = crate::host_pool::SendMutPtr(bp_p1_host.as_mut_ptr());
+    let p0_ptr = crate::host_pool::SendMutPtr(bp_p0_host.as_mut_ptr());
+    let s1_ptr = crate::host_pool::SendMutPtr(bp_s1_host.as_mut_ptr());
+    let r2_ptr = crate::host_pool::SendMutPtr(bp_rem2_host.as_mut_ptr());
+    let r3_ptr = crate::host_pool::SendMutPtr(bp_rem3_host.as_mut_ptr());
+
     let err_slot: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
     let has_err = std::sync::atomic::AtomicBool::new(false);
     crate::host_pool::parallel_for_all_cores(n_loc, 4, 20, |lo, hi| {
         let (w1_p, w2_p) = (&w1_ptr, &w2_ptr);
+        let (al_p, w2c_p, s2b_p, s2q_p, esc_p) = (&al_ptr, &w2c_ptr, &s2b_ptr, &s2q_ptr, &esc_ptr);
+        let (p32_p, p1_p, p0_p, s1_p, r2_p, r3_p) = (&p32_ptr, &p1_ptr, &p0_ptr, &s1_ptr, &r2_ptr, &r3_ptr);
         if has_err.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -990,6 +1425,40 @@ fn load_mxfp4_experts(
                     std::slice::from_raw_parts_mut(w2_p.0.add(local * w2_eb), w2_eb)
                 };
                 pack_nemochonk_mxfp4_w2(dst2, &w2_raw, &s2_raw, &eff_geom)?;
+                if pol.alive_mask {
+                    let am = compute_mxfp4_alive_mask(&w1_raw, &w2_raw, &eff_geom)?;
+                    let dst_a = unsafe { std::slice::from_raw_parts_mut(al_p.0.add(local * nkb), nkb) };
+                    dst_a.copy_from_slice(&am);
+                }
+                if pol.moe_w2_col {
+                    let col = pack_nemochonk_mxfp4_w2_col(&w2_raw, &s2_raw, &eff_geom)?;
+                    unsafe {
+                        std::slice::from_raw_parts_mut(w2c_p.0.add(local * w2_col_eb), w2_col_eb)
+                            .copy_from_slice(&col.w2_col);
+                        std::slice::from_raw_parts_mut(s2b_p.0.add(local * s2_b_eb), s2_b_eb)
+                            .copy_from_slice(&col.s2_base);
+                        std::slice::from_raw_parts_mut(s2q_p.0.add(local * s2_q2_eb), s2_q2_eb)
+                            .copy_from_slice(&col.s2_q2);
+                        *esc_p.0.add(local) = col.esc_kv;
+                    }
+                }
+                if pol.moe_w1_bp {
+                    let bp = pack_nemochonk_mxfp4_w1_bp(&w1_raw, &s1_raw, &eff_geom)?;
+                    unsafe {
+                        std::slice::from_raw_parts_mut(p32_p.0.add(local * bp_p32_eb), bp_p32_eb)
+                            .copy_from_slice(&bp.p32);
+                        std::slice::from_raw_parts_mut(p1_p.0.add(local * bp_p1_eb), bp_p1_eb)
+                            .copy_from_slice(&bp.p1);
+                        std::slice::from_raw_parts_mut(p0_p.0.add(local * bp_p1_eb), bp_p1_eb)
+                            .copy_from_slice(&bp.p0);
+                        std::slice::from_raw_parts_mut(s1_p.0.add(local * bp_s1_eb), bp_s1_eb)
+                            .copy_from_slice(&bp.s1);
+                        std::slice::from_raw_parts_mut(r2_p.0.add(local * geom.ns), geom.ns)
+                            .copy_from_slice(&bp.rem2);
+                        std::slice::from_raw_parts_mut(r3_p.0.add(local * geom.ns), geom.ns)
+                            .copy_from_slice(&bp.rem3);
+                    }
+                }
                 Ok(())
             })();
             if let Err(e) = res {
@@ -1006,16 +1475,79 @@ fn load_mxfp4_experts(
         return Err(e);
     }
 
-    let bytes = (w1_host.len() + w2_host.len()) as u64;
+    let mut bytes = (w1_host.len() + w2_host.len()) as u64;
     let w1_mx1 = WeightBuf::upload(dev, arena, &w1_host)?;
     drop(w1_host);
     let w2_mx1 = WeightBuf::upload(dev, arena, &w2_host)?;
     drop(w2_host);
+
+    let w1_alive_mask = if pol.alive_mask {
+        bytes += (alive_host.len() * 4) as u64;
+        let sl = dev.htod_sync_copy(&alive_host)?;
+        drop(alive_host);
+        Some(sl)
+    } else {
+        None
+    };
+
+    let w2_col = if pol.moe_w2_col {
+        let mut s2_esc_off = Vec::with_capacity(n_loc + 1);
+        let mut s2_esc_kv = Vec::new();
+        s2_esc_off.push(0i32);
+        for v in s2_esc_lists {
+            s2_esc_kv.extend_from_slice(&v);
+            s2_esc_off.push(s2_esc_kv.len() as i32);
+        }
+        if s2_esc_kv.is_empty() {
+            s2_esc_kv.push(0u64);
+        }
+        bytes += (w2_col_host.len() + s2_b_host.len() + s2_q2_host.len()
+            + s2_esc_off.len() * 4 + s2_esc_kv.len() * 8) as u64;
+        let dev_col = Mxfp4W2ColDev {
+            w2_col: WeightBuf::upload(dev, arena, &w2_col_host)?,
+            s2_base: dev.htod_sync_copy(&s2_b_host)?,
+            s2_q2: dev.htod_sync_copy(&s2_q2_host)?,
+            s2_esc_off: dev.htod_sync_copy(&s2_esc_off)?,
+            s2_esc_kv: dev.htod_sync_copy(&s2_esc_kv)?,
+        };
+        drop(w2_col_host);
+        drop(s2_b_host);
+        drop(s2_q2_host);
+        Some(dev_col)
+    } else {
+        None
+    };
+
+    let w1_bp = if pol.moe_w1_bp {
+        bytes += (bp_p32_host.len() * 4 + bp_p1_host.len() * 4 + bp_p0_host.len() * 4
+            + bp_s1_host.len() + bp_rem2_host.len() * 2 + bp_rem3_host.len() * 2) as u64;
+        let dev_bp = Mxfp4BpW1Dev {
+            p32: WeightBuf::upload(dev, arena, &bp_p32_host)?,
+            p1: WeightBuf::upload(dev, arena, &bp_p1_host)?,
+            p0: WeightBuf::upload(dev, arena, &bp_p0_host)?,
+            s1: dev.htod_sync_copy(&bp_s1_host)?,
+            rem2: dev.htod_sync_copy(&bp_rem2_host)?,
+            rem3: dev.htod_sync_copy(&bp_rem3_host)?,
+        };
+        drop(bp_p32_host);
+        drop(bp_p1_host);
+        drop(bp_p0_host);
+        drop(bp_s1_host);
+        drop(bp_rem2_host);
+        drop(bp_rem3_host);
+        Some(dev_bp)
+    } else {
+        None
+    };
+
     Ok((
         NemoChonkMoeWeightsDev::Mxfp4 {
             w1_mx1,
             w2_mx1,
             geom,
+            w1_alive_mask,
+            w2_col,
+            w1_bp,
             tier_layer: None,
             up_offs: None,
             dn_offs: None,
@@ -1385,6 +1917,7 @@ fn load_shortcut_moe(
     dtype: NemoChonkDenseDtype,
     d_exp_layer: usize,
     defer_moe: bool,
+    pol: ColSparseLoadPolicy,
 ) -> Result<(ShortcutMoeDev, u64)> {
     let mut bytes = 0u64;
     // Always keep tiny router `gate_w` lossless (`Bf12`) so MoE routing never drifts!
@@ -1424,13 +1957,16 @@ fn load_shortcut_moe(
                     w1_mx1: WeightBuf::upload(dev, None, &[0u8])?,
                     w2_mx1: WeightBuf::upload(dev, None, &[0u8])?,
                     geom,
+                    w1_alive_mask: None,
+                    w2_col: None,
+                    w1_bp: None,
                     tier_layer: None,
                     up_offs: None,
                     dn_offs: None,
                 };
                 (dummy, 0)
             } else {
-                load_mxfp4_experts(dev, arena, idx, pfx, shard, d_exp_layer)?
+                load_mxfp4_experts(dev, arena, idx, pfx, shard, d_exp_layer, pol)?
             }
         }
         NemoChonkPackKind::Tfq5 => {
@@ -1472,7 +2008,7 @@ fn load_shortcut_moe(
         dtype,
     )?;
     bytes += b;
-    let (shared_w2, b) = load_dense_cols(
+    let (shared_w2, shared_w2_col, b) = load_dense_cols_with_w2col(
         dev,
         arena,
         idx,
@@ -1480,6 +2016,7 @@ fn load_shortcut_moe(
         shard.sh_i0,
         shard.sh_ns,
         dtype,
+        pol.dense_w2_col,
     )?;
     bytes += b;
 
@@ -1493,6 +2030,7 @@ fn load_shortcut_moe(
             experts,
             shared_w1,
             shared_w2,
+            shared_w2_col,
         },
         bytes,
     ))
@@ -1560,12 +2098,14 @@ impl NemoChonkModelDev {
         let out_r0 = if out_e.shape[0] == self.shard.vn { 0 } else { self.shard.v0 };
         let out_bits = idx.read_bf16_rows_u16("output.weight", out_r0, out_r0 + self.shard.vn)?;
         let arena = VmmArena::new(dev).ok();
-        let (dh, _) = NemoChonkDraftHeadDev::quantize_and_upload(
+        let (dh, _) = NemoChonkDraftHeadDev::quantize_and_upload_fr(
             dev,
             arena.as_ref(),
             &out_bits,
+            self.shard.v0,
             self.shard.vn,
             out_cols,
+            self.cfg.vocab_size,
         )?;
         self.draft_head = Some(dh);
         Ok(())
@@ -1594,6 +2134,7 @@ impl NemoChonkModelDev {
         let t0 = std::time::Instant::now();
         let idx = NemoChonkIndex::open(dir)?;
         let arena = VmmArena::new(dev).ok();
+        let col_pol = resolve_col_sparse_policy(cfg, shard, dense_dtype, load_mtp);
         let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
         let can_defer_tfq5 = cfg.pack_kind == NemoChonkPackKind::Tfq5
             && tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
@@ -1641,8 +2182,15 @@ impl NemoChonkModelDev {
             NemoChonkDenseDev::pack_and_upload(dev, arena.as_ref(), &out_bits, shard.vn, out_cols, out_dtype)?;
         total_bytes += b_out;
         let draft_head = if load_mtp && cfg.mtp.is_some() && idx.has_tensor("mtp_linear.weight") {
-            let (dh, b_dh) =
-                NemoChonkDraftHeadDev::quantize_and_upload(dev, arena.as_ref(), &out_bits, shard.vn, out_cols)?;
+            let (dh, b_dh) = NemoChonkDraftHeadDev::quantize_and_upload_fr(
+                dev,
+                arena.as_ref(),
+                &out_bits,
+                shard.v0,
+                shard.vn,
+                out_cols,
+                cfg.vocab_size,
+            )?;
             total_bytes += b_dh;
             Some(dh)
         } else {
@@ -1702,7 +2250,7 @@ impl NemoChonkModelDev {
                         shard.ff_ns,
                         dense_dtype,
                     )?;
-                    let (w2, b2) = load_dense_cols(
+                    let (w2, w2_col, b2) = load_dense_cols_with_w2col(
                         dev,
                         arena.as_ref(),
                         &idx,
@@ -1710,6 +2258,7 @@ impl NemoChonkModelDev {
                         shard.ff_i0,
                         shard.ff_ns,
                         dense_dtype,
+                        col_pol.dense_w2_col,
                     )?;
                     total_bytes += b1 + b2;
                     FfnDev::Dense {
@@ -1717,6 +2266,7 @@ impl NemoChonkModelDev {
                         ffn_norm,
                         w1,
                         w2,
+                        w2_col,
                     }
                 }
                 FfnKind::ShortcutMoe => {
@@ -1747,6 +2297,7 @@ impl NemoChonkModelDev {
                         dense_dtype,
                         d_exp_layer,
                         can_defer_tfq5 || can_defer_mxfp4,
+                        col_pol,
                     )
                     .with_context(|| format!("loading MoE block {} ({fpfx}, d_exp={d_exp_layer})", spec.block_idx))?;
                     total_bytes += bmoe;
@@ -1777,6 +2328,11 @@ impl NemoChonkModelDev {
 
         // 3. Optional bundled 1-layer MoE MTP module (`--mtp-prec auto|bf12|nvfp4`!)
         let mtp_dtype = mtp_prec.resolve(dense_dtype);
+        // MT-safe guard: `mtp_dtype == Nvfp4Safe` must also keep full-attention MTP DSA lossless `Bf12`.
+        let mtp_dsa_dtype = match mtp_dtype {
+            NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            other => other,
+        };
         let mtp = if load_mtp && cfg.mtp.is_some() && idx.has_tensor("mtp_linear.weight") {
             let norm_e = load_bf16_vec(dev, &idx, "mtp_norm_e.weight")?;
             let norm_h = load_bf16_vec(dev, &idx, "mtp_norm_h.weight")?;
@@ -1790,7 +2346,7 @@ impl NemoChonkModelDev {
                 "mtp_layers.0.attention",
                 cfg,
                 shard,
-                mtp_dtype,
+                mtp_dsa_dtype,
                 true,
             )?;
             total_bytes += bd;
@@ -1812,6 +2368,7 @@ impl NemoChonkModelDev {
                 mtp_dtype,
                 cfg.moe.expert_hidden_dim,
                 false,
+                col_pol,
             )?;
             total_bytes += bm;
             let out_norm = load_bf16_vec(dev, &idx, "mtp_norm.weight")?;
@@ -1937,6 +2494,9 @@ impl NemoChonkModelDev {
                             w1_mx1: WeightBuf::upload(dev, None, &[0u8])?,
                             w2_mx1: WeightBuf::upload(dev, None, &[0u8])?,
                             geom,
+                            w1_alive_mask: None,
+                            w2_col: None,
+                            w1_bp: None,
                             tier_layer: Some(tl),
                             up_offs: Some(dev.htod_sync_copy(&init_offs[tl].up_offs)?),
                             dn_offs: Some(dev.htod_sync_copy(&init_offs[tl].dn_offs)?),
@@ -1948,7 +2508,7 @@ impl NemoChonkModelDev {
                 let idx_fb = NemoChonkIndex::open(dir)?;
                 for &(blk_i, ref fpfx, d_exp_layer) in &deferred_mxfp4 {
                     let (loaded, b) =
-                        load_mxfp4_experts(dev, arena.as_ref(), &idx_fb, fpfx, shard, d_exp_layer)?;
+                        load_mxfp4_experts(dev, arena.as_ref(), &idx_fb, fpfx, shard, d_exp_layer, col_pol)?;
                     total_bytes += b;
                     if let FfnDev::ShortcutMoe { moe, .. } = &mut blocks[blk_i].ffn {
                         moe.experts = loaded;
@@ -2014,5 +2574,52 @@ impl NemoChonkModelDev {
             moe_tier,
             blob_tier,
         })
+    }
+}
+
+#[cfg(test)]
+mod fr_oov_tests {
+    use super::*;
+
+    #[test]
+    fn fr_vocab_tekken_preserves_specials_and_partitions_across_tp() {
+        let (rows, tag) = build_tekken_fr_rows(32_768, 131_072);
+        assert_eq!(rows.len() % 16, 0);
+        assert!(rows.len() >= 32_768);
+        assert_ne!(tag, 0);
+        // Tekken specials [0..1000) & tail markers [131072-512..131072) must be preserved
+        assert!(rows.binary_search(&0).is_ok());
+        assert!(rows.binary_search(&35).is_ok());
+        assert!(rows.binary_search(&1023).is_ok());
+        assert!(rows.binary_search(&131_071).is_ok());
+    }
+
+    #[test]
+    fn dyn_oov_tracks_64_mru_unique_and_skips_fr() {
+        let vocab = 131_072usize;
+        let (rows, _) = build_tekken_fr_rows(32_768, vocab);
+        let mut mask = vec![0u32; vocab.div_ceil(32)];
+        for &g in &rows {
+            mask[(g as usize) >> 5] |= 1u32 << ((g as usize) & 31);
+        }
+        let mut ring = Vec::new();
+        // Token 500 is in FR-Spec -> ignored
+        track_oov_token(&mut ring, 500, Some(&mask), vocab);
+        assert!(ring.is_empty());
+        // 70 unique OOV tokens -> keeps most-recent 64
+        for i in 0..70u32 {
+            track_oov_token(&mut ring, 40_000 + i, Some(&mask), vocab);
+        }
+        assert_eq!(ring.len(), 64);
+        assert_eq!(ring[0], 40_006);
+        assert_eq!(ring[63], 40_069);
+
+        // Project onto TP=4 Rank 1 shard [32_768 .. 65_536) -> local [7_238..7_301]
+        let local = extract_oov_local_rows(&ring, 32_768, 32_768);
+        assert_eq!(local[0], (40_069 - 32_768) as i32);
+        assert_eq!(local[63], (40_006 - 32_768) as i32);
+        // Rank 2 shard [65_536 .. 98_304) owns none of these -> all -1
+        let other = extract_oov_local_rows(&ring, 65_536, 32_768);
+        assert!(other.iter().all(|&x| x == -1));
     }
 }

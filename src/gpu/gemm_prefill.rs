@@ -1218,6 +1218,10 @@ impl GpuModel {
         let vmm_arena = self.vmm_arena.as_ref();
         let mut count = 0usize;
         let mut total_bytes = 0usize;
+        let mut scratch: Option<cudarc::driver::CudaSlice<u8>> = None;
+
+        // Pre-synchronize once before launching stream-ordered in-place repacks.
+        dev.synchronize().expect("fp8 k32 unify pre-sync");
 
         let mut unify_one = |w: &mut W| {
             let (data, m, k, k32) = match w {
@@ -1232,22 +1236,35 @@ impl GpuModel {
                 return;
             }
             let nbytes = (*m) * (*k);
-            let buf = crate::vmm_arena::WeightBuf::<u8>::alloc_uninit(&dev, vmm_arena, nbytes)
-                .expect("fp8 k32 unify alloc");
-            dev.synchronize().expect("fp8 k32 unify pre-sync");
-            let new_ptr = *buf.device_ptr() as u64;
+            assert!(data.len() >= nbytes, "fp8 k32 unify: weight slice {} < {nbytes}", data.len());
+            let need_realloc = scratch.as_ref().map_or(true, |s| s.len() < nbytes);
+            if need_realloc {
+                if scratch.is_some() {
+                    unsafe {
+                        let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
+                        assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify scratch resize sync: {r:?}");
+                    }
+                    scratch = None;
+                }
+                let alloc_len = nbytes.max(32 << 20);
+                scratch = Some(dev.alloc_zeros::<u8>(alloc_len).expect("fp8 k32 unify scratch alloc"));
+                dev.synchronize().expect("fp8 k32 unify scratch alloc sync");
+            }
+            let tmp_ptr = *scratch.as_ref().unwrap().device_ptr() as u64;
             unsafe {
                 repack_fn.clone().launch_on_stream(
                     stream,
                     LaunchConfig { grid_dim: (2048, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
-                    (old_ptr, new_ptr, *m as i32, *k as i32),
+                    (old_ptr, tmp_ptr, *m as i32, *k as i32),
                 ).expect("fp8_repack_e_b unify launch");
+                let r_cp = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                    old_ptr as cudarc::driver::sys::CUdeviceptr,
+                    tmp_ptr as cudarc::driver::sys::CUdeviceptr,
+                    nbytes,
+                    stream.stream,
+                );
+                assert!(r_cp == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify D2D copy: {r_cp:?}");
             }
-            unsafe {
-                let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
-                assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify post-sync: {r:?}");
-            }
-            *data = buf; // drops old k16 buffer immediately -> peak overhead = 1 tensor
             *k32 = true;
             count += 1;
             total_bytes += nbytes;
@@ -1334,6 +1351,14 @@ impl GpuModel {
                 }
             }
         }
+                    // Ensure final in-place repack copy completes before `scratch` drops.
+        if count > 0 {
+            unsafe {
+                let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
+                assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify final sync: {r:?}");
+            }
+        }
+        drop(scratch);
         if count > 0 {
             self.fp8e_map.lock().unwrap().clear();
             crate::reprintln!(

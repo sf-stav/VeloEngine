@@ -911,11 +911,12 @@
         assert_eq!(dcode.matches(&touch).count(), 1);
         assert!(!dcode[..dcode.find(&touch).unwrap()].lines().any(|l| l.starts_with("        return ")), "decode_step returns nowhere before the signal (top-level returns only; closure predicates excluded)");
         assert_eq!(nv.matches(&["self.", "decode_step("].concat()).count(), 4, "the scheduler loops (one box, TP head, TP node, inline) all go through it");
-        // a prefill window completes -> the signal; the two returns ahead of it did no prefill
-        // work (no cursor; a full prefix hit, which goes straight to pf_finish)
+        // a prefill window completes -> the signal; the three returns ahead of it did no prefill
+        // work (no cursor; an in-flight background Host-RAM prefix restore yielding back to active
+        // decode lanes; a full prefix hit, which goes straight to pf_finish)
         let pf = code(body(nv, "fn pf_advance(&mut self) {"));
         assert_eq!(pf.matches(&touch).count(), 1);
-        assert_eq!(pf[..pf.find(&touch).unwrap()].matches("return").count(), 2);
+        assert_eq!(pf[..pf.find(&touch).unwrap()].matches("return").count(), 3);
         // Packed multi-prompt short-prompt prefill pass completes -> the signal too.
         assert_eq!(code(body(nv, "fn admit_packed_short_batch(&mut self,")).matches(&touch).count(), 1);
         assert_eq!((nv.matches(&touch).count(), nv.matches(&round_start).count()), (3, 1));

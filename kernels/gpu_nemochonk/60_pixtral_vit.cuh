@@ -268,8 +268,8 @@ extern "C" __global__ __launch_bounds__(128, 3) void nemochonk_vit_bidir_attn(
         row_mb = fmaxf(row_mb, __shfl_xor_sync(0xFFFFFFFFu, row_mb, 1));
         row_mb = fmaxf(row_mb, __shfl_xor_sync(0xFFFFFFFFu, row_mb, 2));
 
-        const float ma_new = fmaxf(m_a, row_ma);
-        const float mb_new = fmaxf(m_b, row_mb);
+        const float ma_new = (row_ma > -1e29f) ? fmaxf(m_a, ceilf(row_ma)) : m_a;
+        const float mb_new = (row_mb > -1e29f) ? fmaxf(m_b, ceilf(row_mb)) : m_b;
         const float alpha_a = (m_a == -INFINITY) ? 0.0f : exp2f(m_a - ma_new);
         const float alpha_b = (m_b == -INFINITY) ? 0.0f : exp2f(m_b - mb_new);
 

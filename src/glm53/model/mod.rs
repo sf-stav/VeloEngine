@@ -2060,22 +2060,32 @@ impl Glm53Engine {
                                 .v(max_t_c as i32),
                         )?;
                         if let Some((tier_pos, mgr)) = tier_ctx {
-                            k.launch(
-                                "glm53_tfq5_tier_doorbell",
-                                (1, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                KArgs::new()
-                                    .v(mgr.doorbell_dev_ptr())
-                                    .v(dp(&sc.moe_tile_loc))
-                                    .v(dp(&sc.moe_ntiles))
-                                    .v(dp(w1_word_offs))
-                                    .v(dp(w3_word_offs))
-                                    .v(dp(w2_word_offs))
-                                    .v(tier_pos as u32)
-                                    .v((*e1 - *e0) as u32),
+                            if mgr.uses_doorbell() {
+                                k.launch(
+                                    "glm53_tfq5_tier_doorbell",
+                                    (1, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    KArgs::new()
+                                        .v(mgr.doorbell_dev_ptr())
+                                        .v(dp(&sc.moe_tile_loc))
+                                        .v(dp(&sc.moe_ntiles))
+                                        .v(dp(w1_word_offs))
+                                        .v(dp(w3_word_offs))
+                                        .v(dp(w2_word_offs))
+                                        .v(tier_pos as u32)
+                                        .v((*e1 - *e0) as u32),
+                                )?;
+                                mgr.drain_if_eager(k.stream)?;
+                            }
+                            mgr.launch_paged_observe_on_stream(
+                                k.stream,
+                                tier_pos,
+                                *e1 - *e0,
+                                dp(&sc.moe_tile_loc),
+                                dp(&sc.moe_ntiles),
+                                dp(w3_word_offs),
                             )?;
-                            mgr.drain_if_eager(k.stream)?;
                         }
                         if use_shared_first && r0 == 0 {
                             self.run_dense_mlp(&mw.shared, x_in_ptr, dp(&sc.shared_out), sc, m, k.stream)?;

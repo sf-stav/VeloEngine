@@ -14,7 +14,7 @@
 //!    pointing into the active staging buffer, so all existing wide FP8/FP4/FP16 MoE kernels run
 //!    unmodified at peak Tensor-Core speed!
 
-use super::slab::{align_up_usize, H2dStream, L2HostSlab, PinnedHostBuf};
+use super::slab::{align_up_usize, uva_word_off, H2dStream, L1VramSlab, L2HostSlab, PinnedHostBuf};
 use crate::tier_io::qos::{BulkReadHandle, DualQosEngine};
 use crate::tier_io::tfp5_stream::Tfp5ExpertExtentTable;
 use crate::tier_io::{align_down_u64, align_up_u64, DIRECT_ALIGN};
@@ -29,9 +29,11 @@ pub struct PrefillLayerPlan {
     pub file_idx: usize,
     pub aligned_off: u64,
     pub aligned_len: usize,
-    pub gt_word_offs: CudaSlice<u64>,
-    pub up_word_offs: CudaSlice<u64>,
-    pub dn_word_offs: CudaSlice<u64>,
+    /// Per-VRAM-staging-slot `[slot]` `gt_word_offs` (length 1 when slot-invariant, or `num_vram_bufs`
+    /// under `DiscreteSplitUva` where hot experts reference `L1VramSlab` relative to `vram_bufs[slot]`).
+    pub gt_word_offs: Vec<CudaSlice<u64>>,
+    pub up_word_offs: Vec<CudaSlice<u64>>,
+    pub dn_word_offs: Vec<CudaSlice<u64>>,
 }
 
 /// Active VRAM weight pointers granted for one layer's wide prefill forward.
@@ -148,8 +150,118 @@ impl TidewayPrefillPipe {
         l2_slab: Arc<Mutex<L2HostSlab>>,
         num_vram_bufs: usize,
     ) -> Result<Self> {
+        Self::new_with_l1(dev, arena, extents, qos, l2_slab, None, num_vram_bufs)
+    }
+
+    pub fn new_with_l1(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        extents: &Tfp5ExpertExtentTable,
+        qos: Option<Arc<DualQosEngine>>,
+        l2_slab: Arc<Mutex<L2HostSlab>>,
+        l1_slab: Option<&L1VramSlab>,
+        num_vram_bufs: usize,
+    ) -> Result<Self> {
         ensure!(num_vram_bufs >= 1 && num_vram_bufs <= 2);
         dev.bind_to_thread()?;
+
+        let is_split_cold = l2_slab.lock().unwrap().is_split_cold_layers();
+        if is_split_cold {
+            let l1 = l1_slab.ok_or_else(|| {
+                anyhow::anyhow!("TidewayPrefillPipe: SplitColdLayers requires L1VramSlab")
+            })?;
+            let max_cold_bytes = {
+                let g = l2_slab.lock().unwrap();
+                (0..extents.layers.len())
+                    .map(|li| g.split_cold_layer(li).map_or(0, |c| c.cold_bytes()))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let buf_bytes = align_up_usize(max_cold_bytes.max(DIRECT_ALIGN), DIRECT_ALIGN);
+            let buf_words = buf_bytes / 4;
+            let mut vram_bufs = Vec::with_capacity(num_vram_bufs);
+            let mut ready_ev = Vec::with_capacity(num_vram_bufs);
+            let mut done_ev = Vec::with_capacity(num_vram_bufs);
+            for _ in 0..num_vram_bufs {
+                vram_bufs.push(WeightBuf::<u32>::alloc_uninit(dev, arena, buf_words)?);
+                ready_ev.push(EventWrap::new()?);
+                done_ev.push(EventWrap::new()?);
+            }
+
+            let mut layers = Vec::with_capacity(extents.layers.len());
+            {
+                let g = l2_slab.lock().unwrap();
+                for (li, layer) in extents.layers.iter().enumerate() {
+                    let sc = g.split_cold_layer(li).ok_or_else(|| {
+                        anyhow::anyhow!("TidewayPrefillPipe: missing SplitColdLayer {li}")
+                    })?;
+                    let e_n = layer.num_experts;
+                    let mut gt_slots = Vec::with_capacity(num_vram_bufs);
+                    let mut up_slots = Vec::with_capacity(num_vram_bufs);
+                    let mut dn_slots = Vec::with_capacity(num_vram_bufs);
+                    for vbuf in &vram_bufs {
+                        let base_ptr = vbuf.device_ptr_u64();
+                        let mut gt_wo = Vec::with_capacity(e_n);
+                        let mut up_wo = Vec::with_capacity(e_n);
+                        let mut dn_wo = Vec::with_capacity(e_n);
+                        for (e, ext) in layer.experts.iter().enumerate() {
+                            let wo_for = |mi: usize| -> Result<u64> {
+                                let mat_b = ext.mats[mi].buf_byte_off as u64;
+                                ensure!(mat_b % 4 == 0, "unaligned matrix word offset {mat_b}");
+                                if let Some(l1_byte_off) = sc.expert_l1_byte_offs[e] {
+                                    let target = l1.byte_off_dev_ptr(l1_byte_off) + mat_b;
+                                    Ok(uva_word_off(base_ptr, target))
+                                } else if let Some(cold_off) = sc.expert_cold_offs[e] {
+                                    Ok((cold_off as u64 + mat_b) / 4)
+                                } else {
+                                    anyhow::bail!("SplitColdLayer L{li} E{e} neither in L1 nor cold")
+                                }
+                            };
+                            if ext.n_mats == 2 {
+                                gt_wo.push(0);
+                                up_wo.push(wo_for(0)?);
+                                dn_wo.push(wo_for(1)?);
+                            } else {
+                                gt_wo.push(wo_for(0)?);
+                                up_wo.push(wo_for(1)?);
+                                dn_wo.push(wo_for(2)?);
+                            }
+                        }
+                        gt_slots.push(dev.htod_sync_copy(&gt_wo)?);
+                        up_slots.push(dev.htod_sync_copy(&up_wo)?);
+                        dn_slots.push(dev.htod_sync_copy(&dn_wo)?);
+                    }
+                    layers.push(PrefillLayerPlan {
+                        file_idx: layer.file_idx,
+                        aligned_off: 0,
+                        aligned_len: sc.cold_bytes(),
+                        gt_word_offs: gt_slots,
+                        up_word_offs: up_slots,
+                        dn_word_offs: dn_slots,
+                    });
+                }
+            }
+
+            let s_h2d = H2dStream::new(dev)?;
+            return Ok(Self {
+                dev: Arc::clone(dev),
+                s_h2d,
+                vram_bufs,
+                host_bufs: Vec::new(),
+                ready_ev,
+                done_ev,
+                layers,
+                qos,
+                l2_slab,
+                state: Mutex::new(PipeMutable {
+                    slot_layer: vec![None; num_vram_bufs],
+                    done_armed: vec![false; num_vram_bufs],
+                    host_h2d_slot: Vec::new(),
+                    pending_nvme: None,
+                }),
+                counters: PrefillPipeCounters::default(),
+            });
+        }
 
         let mut layers = Vec::with_capacity(extents.layers.len());
         let mut max_layer_bytes = 0usize;
@@ -183,9 +295,9 @@ impl TidewayPrefillPipe {
                 file_idx: layer.file_idx,
                 aligned_off,
                 aligned_len,
-                gt_word_offs: dev.htod_sync_copy(&gt_wo)?,
-                up_word_offs: dev.htod_sync_copy(&up_wo)?,
-                dn_word_offs: dev.htod_sync_copy(&dn_wo)?,
+                gt_word_offs: vec![dev.htod_sync_copy(&gt_wo)?],
+                up_word_offs: vec![dev.htod_sync_copy(&up_wo)?],
+                dn_word_offs: vec![dev.htod_sync_copy(&dn_wo)?],
             });
         }
 
@@ -268,13 +380,21 @@ impl TidewayPrefillPipe {
         let slot = layer_pos % n_v;
         let mut st = self.state.lock().unwrap();
 
-        let l2_full_src = {
+        let (l2_full_src, is_split_cold) = {
             let g = self.l2_slab.lock().unwrap();
-            g.full_layer_ptr(layer_pos)
+            if g.is_split_cold_layers() {
+                let ptr_len = g
+                    .split_cold_layer(layer_pos)
+                    .and_then(|c| c.buf.as_ref().map(|b| (b.as_ptr(), b.len())))
+                    .unwrap_or((std::ptr::null(), 0));
+                (Some(ptr_len), true)
+            } else {
+                (g.full_layer_ptr(layer_pos), false)
+            }
         };
 
         if let Some((src_ptr, src_len)) = l2_full_src {
-            // Topology DiscreteFullL2: direct GPU-async H2D from L2 contiguous layer buffer!
+            // Topology DiscreteFullL2 or DiscreteSplitUva: direct GPU-async H2D from L2 contiguous buffer!
             if st.slot_layer[slot] == Some(layer_pos) {
                 self.counters.lookahead_hits.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -287,8 +407,10 @@ impl TidewayPrefillPipe {
                 }
                 let copy_len = plan.aligned_len.min(src_len);
                 unsafe {
-                    self.s_h2d
-                        .htod_async(self.vram_bufs[slot].device_ptr_u64(), src_ptr, copy_len)?;
+                    if copy_len > 0 && !src_ptr.is_null() {
+                        self.s_h2d
+                            .htod_async(self.vram_bufs[slot].device_ptr_u64(), src_ptr, copy_len)?;
+                    }
                     let r = cu::cuEventRecord(self.ready_ev[slot].raw(), self.s_h2d.raw());
                     ensure!(r == cu::CUresult::CUDA_SUCCESS, "record ready_ev: {r:?}");
                 }
@@ -309,7 +431,16 @@ impl TidewayPrefillPipe {
             if n_v >= 2 && next < self.layers.len() {
                 let next_slot = next % n_v;
                 if st.slot_layer[next_slot] != Some(next) {
-                    if let Some((n_ptr, n_len)) = self.l2_slab.lock().unwrap().full_layer_ptr(next) {
+                    let next_src = {
+                        let g = self.l2_slab.lock().unwrap();
+                        if is_split_cold {
+                            g.split_cold_layer(next)
+                                .and_then(|c| c.buf.as_ref().map(|b| (b.as_ptr(), b.len())))
+                        } else {
+                            g.full_layer_ptr(next)
+                        }
+                    };
+                    if let Some((n_ptr, n_len)) = next_src {
                         if st.done_armed[next_slot] {
                             unsafe {
                                 let r = cu::cuStreamWaitEvent(
@@ -323,11 +454,13 @@ impl TidewayPrefillPipe {
                         }
                         let copy_len = self.layers[next].aligned_len.min(n_len);
                         unsafe {
-                            self.s_h2d.htod_async(
-                                self.vram_bufs[next_slot].device_ptr_u64(),
-                                n_ptr,
-                                copy_len,
-                            )?;
+                            if copy_len > 0 && !n_ptr.is_null() {
+                                self.s_h2d.htod_async(
+                                    self.vram_bufs[next_slot].device_ptr_u64(),
+                                    n_ptr,
+                                    copy_len,
+                                )?;
+                            }
                             let r =
                                 cu::cuEventRecord(self.ready_ev[next_slot].raw(), self.s_h2d.raw());
                             ensure!(r == cu::CUresult::CUDA_SUCCESS, "record next ready_ev: {r:?}");
@@ -444,12 +577,13 @@ impl TidewayPrefillPipe {
             .layers_streamed
             .fetch_add(1, Ordering::Relaxed);
 
+        let wo_idx = slot.min(plan.gt_word_offs.len().saturating_sub(1));
         Ok(PrefillLayerGrant {
             vram_buf_slot: slot,
             weights_base_ptr: self.vram_bufs[slot].device_ptr_u64(),
-            gt_word_offs_ptr: *plan.gt_word_offs.device_ptr() as u64,
-            up_word_offs_ptr: *plan.up_word_offs.device_ptr() as u64,
-            dn_word_offs_ptr: *plan.dn_word_offs.device_ptr() as u64,
+            gt_word_offs_ptr: *plan.gt_word_offs[wo_idx].device_ptr() as u64,
+            up_word_offs_ptr: *plan.up_word_offs[wo_idx].device_ptr() as u64,
+            dn_word_offs_ptr: *plan.dn_word_offs[wo_idx].device_ptr() as u64,
         })
     }
 

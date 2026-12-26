@@ -43,6 +43,6 @@ DAY-TO-DAY LAUNCH OPTIONS (everything the binary accepts: --help-advanced; resol
     --expert-tier <auto|vram|ram|ssd>  Tiered MoE expert placement (auto=resident when model fits, vram=force resident, ram=L1+L2 discrete DDR5, ssd=L1+L3 NVMe)  [auto]
     --expert-vram-gb <TEXT>            VRAM budget in GiB for tiered MoE L1 hot expert cache + Tideway prefill staging (auto, or float GiB)  [auto] (per box)
 
-  1479 further options (diagnostics, test drills, probes, tunables): --help-advanced.   Resolved values: --print-config.
+  1487 further options (diagnostics, test drills, probes, tunables): --help-advanced.   Resolved values: --print-config.
 
   A value that really starts with "--" must be written --option=value; a value-taking option is never taken from the next --flag - no value-taking option, registry or hand-read, ever eats one (F7/F9).

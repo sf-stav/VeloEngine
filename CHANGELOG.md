@@ -10,6 +10,50 @@
 > initialize the `v0.9.0` layout; all subsequent upgrades work in place via `velo_inference --update`
 > on both `aarch64` and `x86_64`.
 
+## v0.9.1 — NemoChonk Crash Fix & Lossless Frontier Performance + Discrete 16 GiB RTX Low-VRAM Serving
+
+`v0.9.1` fixes the **Mistral NemoChonk** long-context crash reported on GitHub (`#81` — `CUDA_ERROR_ILLEGAL_ADDRESS` at `~16K+` context) and lands lossless frontier performance across single-GPU, `32`-lane concurrent, and `TP=1..8` execution. It also ships the **discrete 16 GiB RTX low-VRAM serving stack** (RTX 5060 Ti `16 GB` with only `16 GB` of Host RAM, `0 B` swap) for **Qwen4-35B-A3B**, raising sampled decode `13.8×` over the `v0.9.0` baseline at `256K` context / `32` lanes.
+
+---
+
+### NemoChonk Long-Context `DSA`, `MTP` & Prefix-Cache Fixes
+
+- **Resolved [issue #81](https://github.com/sf-stav/VeloEngine/issues/81) / [PR #82](https://github.com/sf-stav/VeloEngine/pull/82) (`s_tie_cnt > 512` Shared-Memory OOB Read)**
+  - **Thanks to [@ccgauvin94](https://github.com/ccgauvin94)** — issue [#81](https://github.com/sf-stav/VeloEngine/issues/81) and pull request [#82](https://github.com/sf-stav/VeloEngine/pull/82) reported and fixed the crash; this release carries the fix.
+  - Fixed the `CUDA_ERROR_ILLEGAL_ADDRESS` (`Xid 13`) crash in `nemochonk_dsa_select_topk_radix_pruned` when more than `512` cutoff ties occur (`s_tie_cnt > 512 && s_tie_cnt <= rem_ties`) during `~16K+` context decoding with `MTP` enabled — handled via a single direct unpruned page scan plus `dst[0..topk]` bounds clamping.
+- **Companion `DSA` / `MTP` / `GDP` / Prefix-Cache Stability Fixes:**
+  - Fixed uninitialized `s_win` bounds in `nc_dsa_select_topk_hist_body` when fewer than `topk` keys pass filtering, missing `batch_row_lens` host-to-device upload in batched `MTP` (`forward_mtp_batched_lanes_inner`), shared-state lane indexing in `nc_gdp_conv1d_step_body`, missing `idx_page_bounds` rebuild inside `restore_snapshot_slice` after prefix-cache hits, and `dense_b32_impl` `f13` split-K argument marshaling (`push_weight_args` + `nc_dense_splitk_f13_finish` `__syncthreads()`).
+  - Kept DSA full-attention projections (`w_qkv`, `wo`, `wq_b`, `wk`) in lossless `bf12` under `--dense-dtype nvfp4-safe`, fixed discrete Tier-2 host prefix pool auto-sizing (`--prefix-pool-host-gb -1`), and raised `warm_prefill_plans` dummy chunk size (`64 → 128`) so sequence-parallel collectives warm at boot.
+  - Verified with `compute-sanitizer --tool memcheck` (`0` errors across `13/13` GPU suites including `1000+1048` / `2048`-way tie tests and `55K` VMM `MTP` repro) plus live `Nano-95B` checks (`8K → 28K → 55.5K → 110K` + `c=8` `MTP` `T=1.0`).
+
+---
+
+### NemoChonk Lossless Frontier Performance & New Tuning Flags
+
+- **Memory-Safe `ReLU²` Sparsity Controls & Roofline Gains:**
+  - Enabled static `0-KL` dead-neuron gating by default (`--moe-w1-alive-mask on`) alongside automatic `0-ULP` 16-segment Cauchy-Schwarz greedy LM-head pruning (`--cs-lm-head auto`, auto-bypassed under `--numerics bitwise`).
+  - Added opt-in runtime column-sparse `W2` and conformal bit-plane `W1` flags (`--dense-w2-col on`, `--moe-w2-col dual`, `--moe-w1-bp on`, `--moe-w1-conf <float>`) kept **off by default under `auto`** (`resolve_col_sparse_policy`) so single-box `Nano-95B` maintains its compact `54.04 GiB` staged weight footprint (`vs 77.15 GiB` when duplicate col-sparse buffers are pre-packed).
+  - Measured `TP=1` `Nano-95B` kernel roofline (`1× GB10`): graphed trunk `m=1` improved `51.41 ms → 34.60 ms` (`28.91 tok/s` plain), `m=4` `94.90 ms → 43.27 ms`, `MTP` step `2.38 ms → 1.35 ms`, and TC prefill `1,912 tok/s` (`m=512`) / `2,470 tok/s` (`m=2048`).
+- **`32`-Lane Collectives, `KV=2` Sharding & Full `T>0` Sampling:**
+  - Raised `NC_MAX_VERIFY` `32 → 64`, routed `C=2..32` batched trunk, `MTP`, and `DFlash2` collectives through fused `BF16` AllReduce + `dpdl`, enabled `KV=2` `DWarp` sharding across `TP=3,4,6,8`, unlocked `GaaD` and `Tree-DFlash2` for `C=2..32` and `logprobs`, and added a 2-pass GPU 256-bin log-histogram nucleus filter (`top_k=0`) plus non-sync solo `MTP` GPU iteration.
+- **Lossless Drafting, Streaming DSA/GDP Prefill & CUDA 13 Control-Flow Graphs:**
+  - Added `FR-Spec` BPE-ordered reduced draft vocabulary (`Tier-0` / `Tier-1 Latin`) with dynamic per-slot `OOV-64`, `K=31` DAG `SuffixAutomaton`, periodic constant-stride `AsciiInt` proposer, 2-split streaming Top-2048 Indexer, `Cascade-DSA` shared-prefix decode dedup, `WY` Conv1d + Q/K-norm + GateNorm fusion, zero-`mid_s` SMEM GDP tree verify, final `DenseMlp` prefill tail-skip, `--prefix-tail-ckpt 3`, `2×4096` async RS/AG ping-pong, table Tekken + TLS BPE cache, Vision `cublasLt` plan caching/warmup, CUDA 13 `ConditionalGraphApi` (`If`/`While` node capture), and opt-in `--df2-rec-head` / `--df2-rec-head-path` recurrent shortlist sidecar support.
+
+---
+
+### Discrete `16 GiB` RTX Low-VRAM Serving (`RTX 5060 Ti 16 GB` + `16 GB` Host RAM, `0 B` Swap)
+
+- **`Qwen4-35B-A3B` now serves on a `16 GiB` RTX card with only `16 GB` of system RAM:** `256K` virtual context (`--max-seq-len 262144`), `64K` max output, `32` concurrent lanes, both Peak-L1 and `--prefix-cache on`.
+  - **`140.40 tok/s`** single-stream sampled (`T = 0.7` code) on `16 GiB` VRAM + `18.25 GiB` Host RAM — **`13.8×`** the `10.17 tok/s` baseline (`117.51` at `T = 0.6` thinking, `103.38` at `T = 0.8` prose, up to `270.96 tok/s` concurrent).
+  - Higher-bitrate 4-bit `VeloQ2-4.00bpw` pack: **`86.35 tok/s`** single-stream (`T = 0.7`) on the same box — `2.50×` over its `34.49 tok/s` start; `125.20 tok/s` at `c = 32`.
+  - On a narrow `PCIe Gen 3 x8` (`~6.8 GB/s`) slot with `49 GiB` RAM: **`130.14 tok/s`** single-stream, `94.16 tok/s` decode at `45K` context.
+  - `--prefix-cache on` on `16 GiB` VRAM (`192` `s_state` / `256` `conv` slots via lazy `KvVmm` `GdnS` pooling + `PrefixPool` Tier-2 Host-RAM): `4.9–7.4 ms` cached short-prompt TTFT, **`14.9×` faster `21.9K` multi-turn TTFT** (`5,439.7 ms → 365.4 ms`), `8.7×` GPU-cached / `7.8×` post-`c=32`-eviction Tier-2 Host-RAM TTFT.
+- **`+5.5 GiB` GDDR7 VRAM reclaimed:** in-place `unify_fp8_k32_inplace` repack (`+1.63 GiB` on `VeloQ2`), unified lazy `KvVmm` pooling of FP32 GDN `s_state` across `32..192` slots (`+1.82 GiB`, `+9.38 GiB` with prefix cache), zero-copy `DEVICEMAP` offload of untied BF16 `embed_tokens.weight` (`+970 MiB`), and `DEVICEMAP` backing for `DWarp-v2` slot/prompt rings (`+625 MiB`).
+- **Two-zone async paged experts across all `10` `TFQ5` MoE families:** fixed-stride dynamic ring (Zone 2) + byte-packed pinned hot core (Zone 1) packs `7,503 / 10,240` experts (`73.3%`) into `7.01 GiB` on `VeloQ1-2.26bpw`; hardware-tracked pager with 2-hit noise filter and 2-epoch swap; GPU-direct 4-way set-associative `DEVICEMAP` PLE row cache and `M <= 16` persistent `ColdThreadPool` CPU co-execution.
+- **Full report:** [`docs/RTX_LOW_VRAM_PAGED_EXPERTS_OPTIMIZATION_2026-12-26.md`](docs/RTX_LOW_VRAM_PAGED_EXPERTS_OPTIMIZATION_2026-12-26.md).
+
+---
+
 ## v0.9.0 — Dual-architecture Blackwell (`GB10` + `PREVIEW - BETA` discrete RTX / RTX PRO), `PREVIEW - BETA` Cognitive Runtime, 4 new model families, `VeloQ2`, & `13/13` Tiered MoE Streaming
 
 `v0.9.0` is VeloEngine's largest release to date (286+ commits since `v0.8.6`): it unifies **NVIDIA GB10 (`aarch64-sm121`)** and **`PREVIEW - BETA` discrete NVIDIA RTX / RTX PRO Blackwell (`x86_64-sm120f`)** under a single kernel codebase, introduces a zero-VRAM **`PREVIEW - BETA` Cognitive Runtime** (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`), adds **four brand-new frontier model families**, launches **`VeloQ2`** (`INT8_g128` auto-packed dense + variable-rate `TFP5 v5` MoE) and six new **`VeloQ1`** packs, unlocks **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`)**, and redesigns `install.sh` and `velo_inference --update` from a clean cross-platform blank slate.

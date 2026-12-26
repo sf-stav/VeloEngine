@@ -853,8 +853,11 @@ mod tests {
         assert!((probs[0].1 + probs[1].1 - 1.0).abs() < 1e-6);
     }
 
+    static MC5_TEST_GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn minicpm5_apply_schema_mask_and_all_masked_vp_extract_gpu() {
+        let _mc5_gpu_guard = MC5_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = cudarc::driver::CudaDevice::new(0) else { return; };
         let kernels = crate::minicpm5::gpu::MiniCpm5Kernels::get(&dev).unwrap();
         use cudarc::driver::DevicePtr;
@@ -875,6 +878,7 @@ mod tests {
         let flags = vec![1i32, 1i32];
         let d_words = dev.htod_copy(words).unwrap();
         let d_flags = dev.htod_copy(flags).unwrap();
+        dev.synchronize().unwrap();
 
         let mut ka = crate::minicpm5::gpu::KArgs::new();
         ka.ptr(*d_logits.device_ptr())
@@ -887,6 +891,7 @@ mod tests {
         let k_loc = 8usize;
         let stride = ((6 + 2 * k_loc) + 3) & !3;
         let d_out = dev.alloc_zeros::<f32>(rows * stride).unwrap();
+        dev.synchronize().unwrap();
         let mut eka = crate::minicpm5::gpu::KArgs::new();
         eka.ptr(*d_logits.device_ptr())
             .ptr(*d_out.device_ptr())
@@ -915,6 +920,7 @@ mod tests {
     fn minicpm5_nvfp4_kv_write_prefill_and_decode_parity() {
         use cudarc::driver::{CudaDevice, DevicePtr};
         use half::bf16;
+        let _mc5_gpu_guard = MC5_TEST_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = CudaDevice::new(0) else { return; };
         let kernels = crate::minicpm5::gpu::MiniCpm5Kernels::get(&dev).unwrap();
 
@@ -963,6 +969,7 @@ mod tests {
         let d_o_fa24 = dev.alloc_zeros::<u16>(rows * nq * hd).unwrap();
         let d_part_o = dev.alloc_zeros::<f32>(2 * rows * nq * hd).unwrap();
         let d_part_lse = dev.alloc_zeros::<f32>(2 * rows * nq * 2).unwrap();
+        dev.synchronize().unwrap();
 
         // Populate BF16 and NVFP4 KV caches
         {

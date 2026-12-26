@@ -120,6 +120,7 @@ impl OffloadSpecGovernor {
         let expert_mb = (slot_stride_bytes as f64) / (1024.0 * 1024.0);
         let prior_miss_ms = match topology {
             TierTopology::ResidentVram => 0.0,
+            TierTopology::DiscreteSplitUva => (expert_mb / 13_500.0 * 1000.0).clamp(0.025, 0.30),
             TierTopology::DiscreteFullL2 => (expert_mb / 38_000.0 * 1000.0).clamp(0.015, 0.25),
             TierTopology::DiscreteTieredL2L3 => {
                 let seq = io_profile.map(|p| p.seq_gbs).unwrap_or(5.0).max(1.0);
@@ -203,7 +204,7 @@ impl OffloadSpecGovernor {
 
         let d_calls = db_now.doorbell_calls.saturating_sub(st.prev_db.doorbell_calls);
         let d_ns = db_now.total_service_ns.saturating_sub(st.prev_db.total_service_ns);
-        if d_misses > 0 {
+        if d_misses > 0 && d_calls > 0 {
             // Subtract ~1.5 us fixed doorbell overhead per call to isolate true miss service time.
             let fixed_ns = d_calls.saturating_mul(1_500);
             let miss_ms_obs = (d_ns.saturating_sub(fixed_ns) as f64) / 1e6 / (d_misses as f64);
@@ -242,7 +243,7 @@ impl OffloadSpecGovernor {
             } else {
                 st.ema_miss_rate
             };
-            let live_ms = if db_now.l1_misses >= 16 {
+            let live_ms = if db_now.l1_misses >= 16 && db_now.doorbell_calls > 0 {
                 let fixed_ns = db_now.doorbell_calls.saturating_mul(1_500);
                 ((db_now.total_service_ns.saturating_sub(fixed_ns) as f64)
                     / 1e6

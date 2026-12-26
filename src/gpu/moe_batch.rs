@@ -1486,16 +1486,50 @@ impl GpuModel {
         let nbr_mi = (mi / 128) as u32;
         let nbr_h = (h / 128) as u32;
         let nbc_h = h / 128;
-        let (gt_w_ptr, up_w_ptr, dn_w_ptr, gt_wo_ptr, up_wo_ptr, dn_wo_ptr, tier_doorbell, pf_grant) =
-            if let Some(tier_li) = tfq5.tier_layer {
+        let (
+            gt_w_ptr,
+            up_w_ptr,
+            dn_w_ptr,
+            gt_wo_ptr,
+            up_wo_ptr,
+            dn_wo_ptr,
+            tier_doorbell,
+            tier_cpu_cold,
+            paged_obs,
+            pf_grant,
+        ) = if let Some(tier_li) = tfq5.tier_layer {
                 let mgr = self
                     .moe_tier
                     .as_ref()
                     .expect("tiered GpuTfq5Moe requires moe_tier manager");
                 if batch <= MAX_VERIFY {
                     // Decode & speculative verify (CUDA-graph-safe): shared L1 VMM slab +
-                    // mapped host-device doorbell updating per-layer `*_word_offs[e]` in-place.
+                    // optional mapped host-device doorbell (`None` on zero-doorbell `DiscreteSplitUva`,
+                    // which optionally attaches `tfq5_paged_observe_b` AND narrow-PCIe `cpu_cold`!).
                     let base = mgr.l1_base_ptr();
+                    let db_opt = if mgr.uses_doorbell() {
+                        Some((
+                            mgr.doorbell_dev_ptr(),
+                            mgr.doorbell_layer_arg(tier_li),
+                            mgr.split_enabled(),
+                        ))
+                    } else {
+                        None
+                    };
+                    let cbuf_ptr = mgr.cpu_cold_dev_ptr();
+                    let cpu_opt = (cbuf_ptr != 0).then(|| {
+                        (
+                            mgr.doorbell_dev_ptr(),
+                            cbuf_ptr,
+                            mgr.doorbell_layer_arg_cpu(tier_li),
+                            mgr.split_uva_l1_words(),
+                        )
+                    });
+                    let p_obs = if db_opt.is_none() {
+                        mgr.paged_observe_args(tier_li, tfq5.e_local)
+                    } else {
+                        None
+                    };
                     (
                         base,
                         base,
@@ -1503,13 +1537,9 @@ impl GpuModel {
                         *tfq5.gt_word_offs.device_ptr() as u64,
                         *tfq5.up_word_offs.device_ptr() as u64,
                         *tfq5.dn_word_offs.device_ptr() as u64,
-                        Some((
-                            mgr.doorbell_dev_ptr(),
-                            mgr.doorbell_layer_arg(tier_li),
-                            mgr.split_enabled(),
-                            mgr.cpu_cold_dev_ptr(),
-                            mgr.doorbell_layer_arg_cpu(tier_li),
-                        )),
+                        db_opt,
+                        cpu_opt,
+                        p_obs,
                         None,
                     )
                 } else {
@@ -1526,6 +1556,8 @@ impl GpuModel {
                         grant.up_word_offs_ptr,
                         grant.dn_word_offs_ptr,
                         None,
+                        None,
+                        None,
                         Some((mgr, grant.vram_buf_slot)),
                     )
                 }
@@ -1538,6 +1570,8 @@ impl GpuModel {
                     *tfq5.gt_word_offs.device_ptr() as u64,
                     *tfq5.up_word_offs.device_ptr() as u64,
                     *tfq5.dn_word_offs.device_ptr() as u64,
+                    None,
+                    None,
                     None,
                     None,
                 )
@@ -1568,21 +1602,20 @@ impl GpuModel {
             let sk_i = sk_n as i32;
             let max_tiles = (m * k).min(e_span as usize + (m * k) / 16).max(1) as u32;
 
-            let use_cpu_cold = tier_doorbell.and_then(|(db_ptr, _, _, cbuf_ptr, layer_cpu_u32)| {
-                if cbuf_ptr != 0
-                    && m <= crate::moe_tier::CPU_COLD_MAX_TOKENS
+            let use_cpu_cold = tier_cpu_cold.and_then(|(db_ptr, cbuf_ptr, layer_cpu_u32, split_l1_w)| {
+                if m <= crate::moe_tier::CPU_COLD_MAX_TOKENS
                     && h <= crate::moe_tier::CPU_COLD_MAX_HIDDEN
                     && k <= 16
                 {
-                    Some((db_ptr, cbuf_ptr, layer_cpu_u32))
+                    Some((db_ptr, cbuf_ptr, layer_cpu_u32, split_l1_w))
                 } else {
                     None
                 }
             });
 
-            if let Some((db_ptr, cbuf_ptr, layer_cpu_u32)) = use_cpu_cold {
+            if let Some((db_ptr, cbuf_ptr, layer_cpu_u32, split_l1_w)) = use_cpu_cold {
                 let e_local_u32 = tfq5.e_local as u32;
-                let mut p_dbc: [*mut std::ffi::c_void; 14] = [
+                let mut p_dbc: [*mut std::ffi::c_void; 15] = [
                     (&db_ptr as *const u64) as *mut _,
                     (&cbuf_ptr as *const u64) as *mut _,
                     (&x_ptr as *const u64) as *mut _,
@@ -1597,6 +1630,7 @@ impl GpuModel {
                     (&h_i as *const i32) as *mut _,
                     (&e0 as *const i32) as *mut _,
                     (&e_local_u32 as *const u32) as *mut _,
+                    (&split_l1_w as *const u64) as *mut _,
                 ];
                 self.tfq5_launch_raw("tfq5_tier_doorbell_cpu_b", (1, 1, 1), (256, 1, 1), &mut p_dbc);
                 let mut cap_status = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
@@ -1626,7 +1660,7 @@ impl GpuModel {
             self.tfq5_launch_raw("tfq5_moe_build_tiles_b", (1, 1, 1), (256, 1, 1), &mut p0);
 
             if use_cpu_cold.is_none() {
-                if let Some((db_ptr, layer_u32, _split_on, _, _)) = tier_doorbell {
+                if let Some((db_ptr, layer_u32, _split_on)) = tier_doorbell {
                     let e_local_u32 = tfq5.e_local as u32;
                     let mut p_db: [*mut std::ffi::c_void; 8] = [
                         (&db_ptr as *const u64) as *mut _,
@@ -1639,10 +1673,6 @@ impl GpuModel {
                         (&e_local_u32 as *const u32) as *mut _,
                     ];
                     self.tfq5_launch_raw("tfq5_tier_doorbell_b", (1, 1, 1), (256, 1, 1), &mut p_db);
-                    // In eager / pre-capture warmup mode (never during CUDA graph capture or replay!),
-                    // drain the doorbell before later layers enqueue `cuMemAlloc` or fill the GPU
-                    // pushbuffer while holding libcuda's submit lock (which would block `moe-tier-db`'s
-                    // concurrent `cuMemcpyHtoDAsync` on `s_h2d`).
                     let mut cap_status = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
                     let cap_rc = unsafe {
                         cudarc::driver::sys::cuStreamIsCapturing(self.stream.stream, &mut cap_status)
@@ -1653,6 +1683,19 @@ impl GpuModel {
                         self.sync_stream();
                     }
                 }
+            }
+            if let Some((ring_ptr, l1_tot_w, stride_w, pin_slots, layer_meta)) = paged_obs {
+                let mut p_obs: [*mut std::ffi::c_void; 8] = [
+                    (&ring_ptr as *const u64) as *mut _,
+                    (&te_ptr as *const u64) as *mut _,
+                    (&tt_ptr as *const u64) as *mut _,
+                    (&up_wo_ptr as *const u64) as *mut _,
+                    (&l1_tot_w as *const u64) as *mut _,
+                    (&stride_w as *const u32) as *mut _,
+                    (&pin_slots as *const u32) as *mut _,
+                    (&layer_meta as *const u32) as *mut _,
+                ];
+                self.tfq5_launch_raw("tfq5_paged_observe_b", (1, 1, 1), (128, 1, 1), &mut p_obs);
             }
 
             // Track B Lever B2 (0-ULP bit-identical Wave-10 kernels for M = 8..64):
@@ -1745,7 +1788,7 @@ impl GpuModel {
             ];
             self.tfq5_launch_raw("tfq5_moe_gu_epilogue_b", (max_tiles, nbr_mi, 1), (128, 1, 1), &mut p2);
 
-            if let Some((db_ptr, _, true, _, _)) = tier_doorbell {
+            if let Some((db_ptr, _, true)) = tier_doorbell {
                 let mut p_dw: [*mut std::ffi::c_void; 1] = [(&db_ptr as *const u64) as *mut _];
                 self.tfq5_launch_raw("tfq5_tier_down_wait_b", (1, 1, 1), (32, 1, 1), &mut p_dw);
                 let mut cap_status = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
@@ -1848,7 +1891,7 @@ impl GpuModel {
                 (&k_i as *const i32) as *mut _,
             ];
             self.tfq5_launch_raw("tfq5_moe_combine_bf16_b", (h.div_ceil(256) as u32, m as u32, 1), (256, 1, 1), &mut p4);
-            if let Some((db_ptr, cbuf_ptr, _)) = use_cpu_cold {
+            if let Some((db_ptr, cbuf_ptr, _, _)) = use_cpu_cold {
                 let tot_elems = (m * h) as i32;
                 let mut p_ca: [*mut std::ffi::c_void; 4] = [
                     (&db_ptr as *const u64) as *mut _,

@@ -89,7 +89,13 @@ fn main() {
         .compile("net_shim_ipc");
     println!("cargo:rustc-link-lib=rt");
 
-    let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
+    let nvcc_primary = PathBuf::from(&cuda_home).join("bin/nvcc");
+    let nvcc = if nvcc_primary.exists() {
+        nvcc_primary
+    } else {
+        let host_nvcc = PathBuf::from("/usr/local/cuda/bin/nvcc");
+        if host_nvcc.exists() { host_nvcc } else { nvcc_primary }
+    };
     let kernel_dir = PathBuf::from("kernels");
     let out_dir = PathBuf::from("src/ptx");
     let _ = std::fs::create_dir_all(&out_dir);

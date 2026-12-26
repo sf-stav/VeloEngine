@@ -607,6 +607,16 @@ impl GpuModel {
                 _ => (4.2f32, 0.009f32, 0.5f32),
             };
             (f * sm_scale, e * sm_scale, a * sm_scale)
+        } else if !crate::memwatch::is_integrated_uma() {
+            // Mid-SM discrete Blackwell GDDR7 GPUs (e.g. 36..48-SM RTX 5060 Ti, 448 GB/s GDDR7 =
+            // 1.88x GB10 memory bandwidth): reflect faster resident GDDR7 reads while letting
+            // `offload_extra` below price any `DiscreteSplitUva` PCIe cold-tail reads accurately.
+            match tp_world {
+                1 => (10.6f32, 0.145f32, 2.8f32),
+                2 => (7.8f32, 0.092f32, 1.9f32),
+                3 | 4 => (6.9f32, 0.056f32, 1.5f32),
+                _ => (6.0f32, 0.050f32, 1.2f32),
+            }
         } else {
             // Baseline calibrated on GB10 for Asym-TFQ5-3.00bpw + k8v4:
             match tp_world {

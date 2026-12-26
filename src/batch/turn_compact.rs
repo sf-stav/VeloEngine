@@ -590,7 +590,11 @@ impl BatchScheduler {
                     self.ring_cursor[phys],
                     RING_CKPT_STRIDE,
                 );
-                if snaps.is_empty() { (snaps, None, 0) } else { (snaps, Some(nl), nc) }
+                if snaps.is_empty() || !snaps.iter().all(|&(_, ds)| self.kv_pool_ensure_aux_gdn(&[phys], ds)) {
+                    (Vec::new(), None, 0)
+                } else {
+                    (snaps, Some(nl), nc)
+                }
             } else {
                 (Vec::new(), None, 0)
             };
@@ -636,8 +640,11 @@ impl BatchScheduler {
         // Capture boundary 512-grid ring checkpoint if chunk ended on grid.
         if w1 > 0 && w1 % RING_CKPT_STRIDE == 0 {
             let j = pick_ring_slot_idx(w1, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
-            self.gpu.copy_gdn_slot(&self.state, phys, self.ring_ckpt_slot + phys * self.ring_ckpt_k + j);
-            self.slot_ring_len[phys][j] = w1;
+            let dst_r = self.ring_ckpt_slot + phys * self.ring_ckpt_k + j;
+            if self.kv_pool_ensure_aux_gdn(&[phys], dst_r) {
+                self.gpu.copy_gdn_slot(&self.state, phys, dst_r);
+                self.slot_ring_len[phys][j] = w1;
+            }
         }
 
         // 6. Commit live slot token sequence and mark slot compacted (invariant: slot_cache[phys] == GPU state).

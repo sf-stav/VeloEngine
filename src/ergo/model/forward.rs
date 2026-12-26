@@ -1862,20 +1862,22 @@ fn record_decode_step(
                             if let (Some(tier_pos), Some(ref mgr)) = (*tier_layer, &model.moe_tier) {
                                 let u_off = dp(up_word_offs.as_ref().expect("tiered ergo up_word_offs"));
                                 let d_off = dp(down_word_offs.as_ref().expect("tiered ergo down_word_offs"));
-                                k.launch(
-                                    "ergo_tfq5_tier_doorbell",
-                                    (1, 1, 1),
-                                    (256, 1, 1),
-                                    0,
-                                    KArgs::new()
-                                        .v(mgr.doorbell_dev_ptr())
-                                        .v(dp(&s.mx_plan_g))
-                                        .v(u_off)
-                                        .v(d_off)
-                                        .v(tier_pos as u32)
-                                        .v(rk.n_local_experts as u32),
-                                )?;
-                                mgr.drain_if_eager(k.stream.get())?;
+                                if mgr.uses_doorbell() {
+                                    k.launch(
+                                        "ergo_tfq5_tier_doorbell",
+                                        (1, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        KArgs::new()
+                                            .v(mgr.doorbell_dev_ptr())
+                                            .v(dp(&s.mx_plan_g))
+                                            .v(u_off)
+                                            .v(d_off)
+                                            .v(tier_pos as u32)
+                                            .v(rk.n_local_experts as u32),
+                                    )?;
+                                    mgr.drain_if_eager(k.stream.get())?;
+                                }
                                 let base = mgr.l1_base_ptr();
                                 (base, base, u_off, d_off)
                             } else {

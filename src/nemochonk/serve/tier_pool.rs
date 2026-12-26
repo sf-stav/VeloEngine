@@ -895,17 +895,29 @@ fn kv_dtype_matches(code: u8, dt: NemoChonkKvDtype) -> bool {
 
 pub fn resolve_host_prefix_pool_bytes_from_opts(prefix_on: bool, tp_world: usize) -> u64 {
     let req_gb = crate::opts::ranged(crate::opt!("prefix-pool-host-gb")).unwrap_or(-1);
-    if !prefix_on || req_gb <= 0 {
-        // Explicit `--prefix-pool-host-gb N` activates Tier-2 HostKvStager on GB10 UMA!
-        let _ = tp_world;
+    if !prefix_on || req_gb == 0 {
         return 0;
     }
+    let is_uma = crate::memwatch::is_integrated_uma();
+    let vram_avail = crate::memwatch::device_available_bytes();
+    let vram_pool_gb = crate::prefix_pool::cap_bytes_from_opts_with_vram(
+        32,
+        is_uma,
+        vram_avail,
+        14u64 << 30,
+        12u64 << 30,
+    ) >> 30;
+    let pool_gb_req = crate::opts::ranged(crate::opt!("prefix-pool-gb"))
+        .map(|g| g.max(0) as u64)
+        .unwrap_or(32);
+    // When explicit `--prefix-pool-host-gb N > 0` is given on UMA, permit opt-in Tier-2 slabs too.
+    let eff_uma = if req_gb > 0 { false } else { is_uma };
     resolve_host_prefix_pool_bytes(
         true,
-        true,
+        eff_uma,
         tp_world,
-        32,
-        req_gb as u64,
+        vram_pool_gb,
+        pool_gb_req,
         req_gb,
         crate::opts::ranged(crate::opt!("prefix-pool-host-floor-gb"))
             .unwrap_or(6)

@@ -704,10 +704,12 @@ impl GpuModel {
                         && self.gdn_forest_replay_enabled()
                         && kd == 128
                         && vd % GDN_C == 0
-                        && n <= 32;
+                        && n <= 32
+                        && n <= self.gdn_forest_replay().verify_col_cap;
                     let use_forest_ro = !use_tree_dfs_ro
                         && (uniform_forest || ragged_forest) && forest_ro_requested
-                        && gdn_mode == GdnStateMode::Fp32 && self.gdn_forest_replay_enabled();
+                        && gdn_mode == GdnStateMode::Fp32 && self.gdn_forest_replay_enabled()
+                        && n <= self.gdn_forest_replay().verify_col_cap;
                     let cur_gdn_idx = gdn_idx;
                     gdn_idx += 1;
                     // conv1d is a causal depthwise STENCIL, not a recurrence: out[t] reads in[t-3..t].

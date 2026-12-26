@@ -20,9 +20,11 @@
 //!   - False-positive in-flight prefetches occupy **0 L1 slots** and are reaped lazily after `ack_seq`!
 
 use super::cpu_cold::{
-    plan_cold_cpu_split, ColdExpertCpuPolicy, CpuColdCounters, CpuColdExpertTask, CpuColdJob,
-    CpuColdWorker, MappedCpuColdBuf, CPU_COLD_MAX_PAIRS, TIER_LAYER_FLAG_CPU_COLD,
+    plan_cold_cpu_split_ex, ColdExpertCpuPolicy, CpuColdCounters, CpuColdExpertTask, CpuColdJob,
+    CpuColdWorker, MappedCpuColdBuf, CPU_COLD_MAX_PAIRS, CPU_COLD_MAX_TOKENS, CPU_COLD_MAX_TOPK,
+    TIER_LAYER_FLAG_CPU_COLD,
 };
+use super::pager::MappedPagedMissRing;
 use super::s3fifo::{CacheLookup, ExpertKey, S3FifoCache, S3FifoStats};
 use super::slab::{H2dStream, L1VramSlab, L2HostSlab, PinnedHostBuf};
 use crate::tfq5::xxh64;
@@ -278,6 +280,8 @@ impl DoorbellWorker {
         experts_per_layer: usize,
         verify_xxh64: bool,
         lookahead_auto_gate: bool,
+        pcie_h2d_gbs: f64,
+        pager_host_sink: Option<(Arc<Mutex<Vec<u32>>>, Arc<MappedPagedMissRing>)>,
         cpu_cold: Option<(Arc<MappedCpuColdBuf>, ColdExpertCpuPolicy, Arc<Vec<f32>>)>,
     ) -> Result<Self> {
         let doorbell = Arc::new(MappedDoorbell::alloc(&dev)?);
@@ -352,6 +356,8 @@ impl DoorbellWorker {
                     experts_per_layer,
                     verify_xxh64,
                     lookahead_auto_gate,
+                    pcie_h2d_gbs,
+                    pager_host_sink,
                     cpu_runtime,
                     &cnt_w,
                     &err_w,
@@ -482,6 +488,8 @@ fn doorbell_loop(
     experts_per_layer: usize,
     verify_xxh64: bool,
     lookahead_auto_gate: bool,
+    pcie_h2d_gbs: f64,
+    pager_host_sink: Option<(Arc<Mutex<Vec<u32>>>, Arc<MappedPagedMissRing>)>,
     cpu_runtime: Option<(Arc<MappedCpuColdBuf>, CpuColdWorker, ColdExpertCpuPolicy)>,
     counters: &DoorbellCounters,
     last_error: &Mutex<Option<String>>,
@@ -555,6 +563,134 @@ fn doorbell_loop(
 
             misses.clear();
             patches.clear();
+
+            if l2_slab.lock().unwrap().is_split_cold_layers() {
+                // `DiscreteSplitUva`: every expert has a permanent `word_offs[e]` in L1 or mapped
+                // UVA Host DDR (`n_patches == 0`). When `cpu_armed` triggers (`u_cold >= 2`),
+                // `req_experts[0..n_req]` holds ONLY live cold UVA misses (`up_word_offs >= split_l1_words`),
+                // so we split single-token (`mult == 1`) cold misses onto multi-core CPU workers!
+                unsafe {
+                    db.host_mut().n_patches = 0;
+                }
+                if cpu_armed && layer_id < extents.layers.len() {
+                    let layer_ext = &extents.layers[layer_id];
+                    if let Some((ref cbuf, ref cworker, cpol)) = cpu_runtime {
+                        if layer_ext.layout == ExpertMatrixLayout::Swiglu3 && n_req >= 2 {
+                            let hc = cbuf.host_ref();
+                            let m_toks = (hc.m_tokens as usize).clamp(1, CPU_COLD_MAX_TOKENS);
+                            let tk_c = (hc.top_k as usize).clamp(1, CPU_COLD_MAX_TOPK);
+                            let e0_c = hc.e0;
+                            let tot_p = (m_toks * tk_c).min(CPU_COLD_MAX_PAIRS);
+                            let max_mult = if m_toks <= 2 { 2usize } else { 1usize };
+
+                            let mut single_eids: Vec<u32> = Vec::with_capacity(n_req);
+                            let mut n_multi = 0usize;
+                            for i in 0..n_req {
+                                let eid = hdr.req_experts[i];
+                                let e_u = eid as usize;
+                                if e_u >= layer_ext.num_experts || e_u >= seen_eid.len() {
+                                    continue;
+                                }
+                                if seen_eid[e_u] == req_seq {
+                                    continue;
+                                }
+                                seen_eid[e_u] = req_seq;
+                                let want_gid = e0_c + (eid as i32);
+                                let mult = hc.top_ids[..tot_p]
+                                    .iter()
+                                    .filter(|&&id| id == want_gid)
+                                    .count()
+                                    .max(1);
+                                if mult <= max_mult {
+                                    single_eids.push(eid);
+                                } else {
+                                    n_multi += 1;
+                                }
+                            }
+                            let eff_m = if m_toks == 1 { 1 } else { max_mult.min(m_toks) };
+                            let split = plan_cold_cpu_split_ex(
+                                single_eids.len(),
+                                n_multi,
+                                eff_m,
+                                pcie_h2d_gbs,
+                                cpol.isa.estimated_total_bw_gbs(cpol.workers),
+                                cpol,
+                                true,
+                            );
+                            let n_cpu = split.cpu_coexec_count.min(CPU_COLD_MAX_PAIRS);
+                            if n_cpu > 0 {
+                                let mut tasks: Vec<CpuColdExpertTask> = Vec::with_capacity(n_cpu);
+                                {
+                                    let l2 = l2_slab.lock().unwrap();
+                                    if let Some(sc) = l2.split_cold_layer(layer_id) {
+                                        if let Some(ref cbuf_host) = sc.buf {
+                                            let base_p = cbuf_host.as_ptr();
+                                            for &eid in &single_eids[single_eids.len() - n_cpu..] {
+                                                let e_u = eid as usize;
+                                                if let Some(Some(c_off)) = sc.expert_cold_offs.get(e_u) {
+                                                    let ext = layer_ext.experts[e_u];
+                                                    if c_off + (ext.aligned_len as usize) <= cbuf_host.len() {
+                                                        tasks.push(CpuColdExpertTask {
+                                                            local_eid: eid,
+                                                            buf_ptr: unsafe { base_p.add(*c_off) },
+                                                            ext,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !tasks.is_empty() {
+                                    if let Some((ref hm_q, ref pring)) = pager_host_sink {
+                                        if let Ok(mut g) = hm_q.lock() {
+                                            for tk in &tasks {
+                                                g.push(((layer_id as u32) << 16) | (tk.local_eid & 0xFFFF));
+                                            }
+                                        }
+                                        pring
+                                            .host_ref()
+                                            .uva_miss_count
+                                            .fetch_add(tasks.len() as u64, Ordering::Relaxed);
+                                    }
+                                    unsafe {
+                                        let cm = cbuf.host_mut();
+                                        for (ci, tk) in tasks.iter().enumerate() {
+                                            cm.cpu_skip_eids[ci] = tk.local_eid;
+                                        }
+                                        cm.cpu_n_skip = tasks.len() as u32;
+                                    }
+                                    if let Err(e) = cworker.submit(CpuColdJob {
+                                        req_seq,
+                                        layer_id,
+                                        tasks,
+                                        l2_pins: Vec::new(),
+                                    }) {
+                                        crate::reprintln!("[moe-tier] FATAL: split-uva cpu-cold submit failed: {e:#}");
+                                        release_cpu_noop(req_seq, true);
+                                        cpu_job_submitted = true;
+                                    } else {
+                                        cpu_job_submitted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if cpu_armed && !cpu_job_submitted {
+                    release_cpu_noop(req_seq, false);
+                }
+                hdr.down_ack_seq.store(req_seq, Ordering::Release);
+                hdr.ack_seq.store(req_seq, Ordering::Release);
+                counters.doorbell_calls.fetch_add(1, Ordering::Relaxed);
+                if !cpu_job_submitted {
+                    counters.all_hit_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                counters
+                    .total_service_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                continue;
+            }
 
             if layer_id >= extents.layers.len() {
                 let msg = format!(
@@ -746,45 +882,58 @@ fn doorbell_loop(
             // concurrently with BOTH PCIe H2D AND GPU L1-hot MoE compute!
             if cpu_armed {
                 if let Some((ref cbuf, ref cworker, cpol)) = cpu_runtime {
-                    let m_toks = (cbuf.host_ref().m_tokens as usize).clamp(1, 2);
+                    let hc = cbuf.host_ref();
+                    let m_toks = (hc.m_tokens as usize).clamp(1, CPU_COLD_MAX_TOKENS);
+                    let tk_c = (hc.top_k as usize).clamp(1, CPU_COLD_MAX_TOPK);
+                    let e0_c = hc.e0;
+                    let tot_p = (m_toks * tk_c).min(CPU_COLD_MAX_PAIRS);
+                    let max_mult = if m_toks <= 2 { 2usize } else { 1usize };
                     if layer_ext.layout == ExpertMatrixLayout::Swiglu3 && !misses.is_empty() {
-                        // Identify which misses reside in pinned Host DDR5 `L2HostSlab`.
+                        // Identify which misses reside in pinned Host DDR5 `L2HostSlab`, separating
+                        // single-token (`mult <= max_mult`) candidates from multi-token GPU misses.
                         let mut l2_miss_positions: Vec<usize> = Vec::new();
+                        let mut n_multi_l2 = 0usize;
                         {
                             let l2 = l2_slab.lock().unwrap();
-                            match &*l2 {
-                                L2HostSlab::FullLayers { .. } => {
-                                    for (pos, &(_eid, _key, e_u)) in misses.iter().enumerate() {
+                            for (pos, &(eid, key, e_u)) in misses.iter().enumerate() {
+                                let in_l2 = match &*l2 {
+                                    L2HostSlab::FullLayers { .. } => {
                                         let ext = layer_ext.experts[e_u];
-                                        if l2
-                                            .full_layer_expert_ptr(
-                                                layer_id,
-                                                ext.aligned_off,
-                                                ext.aligned_len as usize,
-                                            )
-                                            .is_some()
-                                        {
-                                            l2_miss_positions.push(pos);
-                                        }
+                                        l2.full_layer_expert_ptr(
+                                            layer_id,
+                                            ext.aligned_off,
+                                            ext.aligned_len as usize,
+                                        )
+                                        .is_some()
+                                    }
+                                    L2HostSlab::CacheSlots { cache, .. } => cache.contains(key),
+                                    L2HostSlab::Disabled | L2HostSlab::SplitColdLayers { .. } => false,
+                                };
+                                if in_l2 {
+                                    let want_gid = e0_c + (eid as i32);
+                                    let mult = hc.top_ids[..tot_p]
+                                        .iter()
+                                        .filter(|&&id| id == want_gid)
+                                        .count()
+                                        .max(1);
+                                    if mult <= max_mult {
+                                        l2_miss_positions.push(pos);
+                                    } else {
+                                        n_multi_l2 += 1;
                                     }
                                 }
-                                L2HostSlab::CacheSlots { cache, .. } => {
-                                    for (pos, &(_eid, key, _e_u)) in misses.iter().enumerate() {
-                                        if cache.contains(key) {
-                                            l2_miss_positions.push(pos);
-                                        }
-                                    }
-                                }
-                                L2HostSlab::Disabled => {}
                             }
                         }
 
-                        let split = plan_cold_cpu_split(
+                        let eff_m = if m_toks == 1 { 1 } else { max_mult.min(m_toks) };
+                        let split = plan_cold_cpu_split_ex(
                             l2_miss_positions.len(),
-                            m_toks,
-                            24.0,
-                            cpol.isa.nominal_bw_gbs(),
+                            n_multi_l2,
+                            eff_m,
+                            pcie_h2d_gbs,
+                            cpol.isa.estimated_total_bw_gbs(cpol.workers),
                             cpol,
+                            false,
                         );
                         let n_cpu = split.cpu_coexec_count.min(CPU_COLD_MAX_PAIRS);
                         if n_cpu > 0 {
@@ -820,7 +969,8 @@ fn doorbell_loop(
                                             }
                                             CacheLookup::Miss => None,
                                         },
-                                        L2HostSlab::Disabled => None,
+                                        L2HostSlab::Disabled
+                                        | L2HostSlab::SplitColdLayers { .. } => None,
                                     };
                                     if let Some(buf_ptr) = ptr_opt {
                                         misses.remove(miss_pos);
@@ -1529,6 +1679,7 @@ fn doorbell_loop(
                                 );
                             }
                         }
+                        L2HostSlab::SplitColdLayers { .. } => {}
                         L2HostSlab::Disabled => {
                             drop(l2_guard);
                             if let Some(qos_eng) = qos {
@@ -1734,6 +1885,7 @@ fn service_misses_phase_a_split(
             counters.h2d_bytes.fetch_add(h2d_bytes, Ordering::Relaxed);
             Ok(())
         }
+        L2HostSlab::SplitColdLayers { .. } => Ok(()),
         L2HostSlab::Disabled => {
             drop(l2_guard);
             let qos_eng = qos.ok_or_else(|| {
@@ -1894,6 +2046,7 @@ fn service_misses(
             counters.h2d_bytes.fetch_add(h2d_bytes, Ordering::Relaxed);
             Ok(())
         }
+        L2HostSlab::SplitColdLayers { .. } => Ok(()),
         L2HostSlab::Disabled => {
             drop(l2_guard);
             let qos_eng = qos.ok_or_else(|| {

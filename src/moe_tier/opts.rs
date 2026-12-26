@@ -221,6 +221,8 @@ pub enum TierTopology {
     ResidentVram,
     /// Integrated UMA (e.g. GB10 / DGX Spark): 2-tier L1 VRAM VMM ↔ L3 NVMe `O_DIRECT` (L2 HARD-OFF).
     UmaSingleCopy,
+    /// Discrete GPU + exclusive static Hot-L1 VRAM + Cold-Tail Mapped UVA Host DDR (0 doorbells, 0 evictions, 0 NVMe at runtime).
+    DiscreteSplitUva,
     /// Discrete GPU + enough Host RAM for 100% of MoE layers: L1 VRAM ↔ L2 full-layer RAM (0 NVMe at runtime).
     DiscreteFullL2,
     /// Discrete GPU + partial Host RAM + NVMe: L1 VRAM ↔ L2 S3-FIFO RAM ↔ L3 NVMe.
@@ -234,6 +236,7 @@ impl TierTopology {
         match self {
             Self::ResidentVram => "resident-vram",
             Self::UmaSingleCopy => "uma-l1-nvme",
+            Self::DiscreteSplitUva => "discrete-split-uva",
             Self::DiscreteFullL2 => "discrete-l1-full-l2",
             Self::DiscreteTieredL2L3 => "discrete-l1-l2-nvme",
             Self::DiscreteL1Ssd => "discrete-l1-nvme",
@@ -241,7 +244,10 @@ impl TierTopology {
     }
 
     pub const fn uses_l2_ram(self) -> bool {
-        matches!(self, Self::DiscreteFullL2 | Self::DiscreteTieredL2L3)
+        matches!(
+            self,
+            Self::DiscreteSplitUva | Self::DiscreteFullL2 | Self::DiscreteTieredL2L3
+        )
     }
 
     pub const fn uses_l3_nvme(self) -> bool {
@@ -249,6 +255,12 @@ impl TierTopology {
             self,
             Self::UmaSingleCopy | Self::DiscreteTieredL2L3 | Self::DiscreteL1Ssd
         )
+    }
+
+    /// True when decode/verify layers require `TierDoorbell` dynamic L1 paging (`false` for
+    /// `ResidentVram` and static zero-doorbell `DiscreteSplitUva`).
+    pub const fn uses_doorbell(self) -> bool {
+        !matches!(self, Self::ResidentVram | Self::DiscreteSplitUva)
     }
 }
 
@@ -377,10 +389,11 @@ pub fn check_tier_fit(opts: &MoeTierOpts, inp: &TierBudgetInputs) -> Result<Tier
     let two_pf_bytes = one_pf_bytes.saturating_mul(2);
 
     // Choose 2x double-buffered Tideway prefill staging whenever VRAM comfortably supports
-    // both `2 * max_layer_bytes` AND at least `2 * min_l1_bytes` (or when explicit budget fits
-    // `min_l1_bytes + two_pf_bytes` with room to spare); else fall back to 1x staging.
+    // `min_l1_bytes + two_pf_bytes` (on >= 24 GiB cards / UMA); on tight <= 20 GiB discrete
+    // cards prefer 1x staging so the extra whole-layer buffer becomes permanent L1 hot slots!
+    let prefer_single_pf = !inp.is_uma && inp.total_vram_bytes > 0 && inp.total_vram_bytes <= 20 * GIB;
     let (prefill_vram_bufs, prefill_vram_bytes) =
-        if raw_vram_budget >= min_l1_bytes.saturating_add(two_pf_bytes) {
+        if !prefer_single_pf && raw_vram_budget >= min_l1_bytes.saturating_add(two_pf_bytes) {
             (2usize, two_pf_bytes)
         } else if raw_vram_budget >= min_l1_bytes.saturating_add(one_pf_bytes) {
             (1usize, one_pf_bytes)
@@ -445,6 +458,28 @@ pub fn check_tier_fit(opts: &MoeTierOpts, inp: &TierBudgetInputs) -> Result<Tier
             }
         }
     };
+
+    // Exclusive Hot-L1 VRAM + Cold-Tail Mapped UVA Host DDR (`DiscreteSplitUva`):
+    // Engage whenever (L1 + available Host RAM) covers 100% of all experts AND either:
+    //   - Host RAM cannot hold a redundant full copy of all layers (`want_l2_bytes < total_moe_bytes`), OR
+    //   - L1 holds >= 30% of all experts (`~70–95%` permanent routing hit rate in VRAM!), eliminating
+    //     all 40/layer doorbell barriers, L1 evictions, and duplicate Host-RAM weight copies!
+    let cold_slots = total_experts.saturating_sub(l1_slots);
+    let avail_l2_slots = (want_l2_bytes / inp.slot_stride_bytes as u64) as usize;
+    if cold_slots > 0
+        && avail_l2_slots >= cold_slots
+        && (want_l2_bytes < inp.total_moe_bytes || l1_slots * 10 >= total_experts * 3)
+    {
+        return Ok(TierPlan {
+            topology: TierTopology::DiscreteSplitUva,
+            l1_slots,
+            l1_bytes,
+            l2_slots: cold_slots,
+            l2_bytes: (cold_slots as u64) * (inp.slot_stride_bytes as u64),
+            prefill_vram_bufs,
+            prefill_vram_bytes,
+        });
+    }
 
     // Full-layer L2 fits all layers contiguously in Host DDR5 (0 NVMe after boot!).
     if want_l2_bytes >= inp.total_moe_bytes {
@@ -514,9 +549,19 @@ pub fn default_vram_reserve_bytes(is_uma: bool, total_vram_bytes: u64) -> u64 {
     }
 }
 
+/// Pure Host RAM headroom scaling for discrete hosts (`~3.0 GiB` on `18 GiB` boxes up to `8 GiB` on `>= 48 GiB`).
+pub fn default_host_ram_reserve_bytes_for(total_host_ram_bytes: u64) -> u64 {
+    if total_host_ram_bytes == 0 {
+        return 8 * GIB;
+    }
+    (total_host_ram_bytes / 6).clamp(2 * GIB, 8 * GIB)
+}
+
 /// Default Host RAM headroom reserved for OS + kernel buffers on discrete hosts.
 pub fn default_host_ram_reserve_bytes() -> u64 {
-    8 * GIB
+    crate::memwatch::mem_total_bytes()
+        .map(default_host_ram_reserve_bytes_for)
+        .unwrap_or(8 * GIB)
 }
 
 #[cfg(test)]
@@ -606,6 +651,30 @@ mod tests {
         assert_eq!(p_tier.topology, TierTopology::DiscreteTieredL2L3);
         assert!(p_tier.l2_slots > 5000);
         assert!(p_tier.topology.uses_l3_nvme());
+    }
+
+    #[test]
+    fn discrete_16gb_vram_18gb_ram_selects_zero_doorbell_split_uva() {
+        // 16 GiB RTX 5060 Ti + 18.25 GiB Host RAM serving Qwen4-35B-A3B-VeloQ2 (15.5 GiB MoE):
+        let inp = TierBudgetInputs {
+            is_uma: false,
+            free_vram_bytes: 12 * GIB,
+            total_vram_bytes: 16 * GIB,
+            free_host_ram_bytes: 17 * GIB,
+            total_moe_bytes: 15_530 * MIB,
+            num_layers: 40,
+            experts_per_layer: 256,
+            slot_stride_bytes: 1_560_576, // ~1.49 MiB
+            max_layer_bytes: 399_507_456, // ~381 MiB
+            vram_reserve_bytes: 6 * GIB,
+            host_ram_reserve_bytes: default_host_ram_reserve_bytes_for(18 * GIB),
+        };
+        let plan = check_tier_fit(&MoeTierOpts::default(), &inp).unwrap();
+        assert_eq!(plan.topology, TierTopology::DiscreteSplitUva);
+        assert_eq!(plan.prefill_vram_bufs, 1);
+        assert_eq!(plan.l1_slots + plan.l2_slots, 40 * 256);
+        assert!(!plan.topology.uses_doorbell());
+        assert!(!plan.topology.uses_l3_nvme());
     }
 
     #[test]

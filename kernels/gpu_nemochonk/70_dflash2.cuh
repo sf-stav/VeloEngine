@@ -351,23 +351,17 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_swiglu_bf16(
 // 5. Context K/V Write & Draft QKV Norm + Optional NeoX RoPE (`no_rope` flag!)
 //    Head dim = 128 (`32` threads x `4` elements `[0..32, 32..64, 64..96, 96..128]`).
 // =============================================================================
-extern "C" __global__ __launch_bounds__(32) void nc_df2_ctx_kv_write(
+__device__ __forceinline__ void nc_df2_ctx_kv_write_core(
         const __nv_bfloat16* __restrict__ kv_bf16,
         const __nv_bfloat16* __restrict__ k_norm_w,
         const float* __restrict__ inv_freq,
         __nv_bfloat16* __restrict__ kc,
         __nv_bfloat16* __restrict__ vc,
-        const int* __restrict__ d_p0,
-        int p0_imm, int rows, int nkv, int cap, int flags, float eps) {
-    NC_PDL_ENTRY();
-    const int h = (int)blockIdx.x, row = (int)blockIdx.y, lane = (int)threadIdx.x;
+        int h, int row, int pos, int nkv, int cap, int flags, float eps) {
+    const int lane = (int)threadIdx.x;
     const int total_h = 2 * nkv;
-    if (h >= total_h || row >= rows) return;
-
     const bool is_full = (flags & 1) != 0;
     const bool no_rope = (flags & 2) != 0;
-    const int p0 = (d_p0 != nullptr) ? d_p0[0] : p0_imm;
-    const int pos = p0 + row;
     const int slot = is_full ? pos : (pos & (cap - 1));
     if (slot >= cap) return;
 
@@ -418,6 +412,43 @@ extern "C" __global__ __launch_bounds__(32) void nc_df2_ctx_kv_write(
         dst[2 * 32 + lane] = __float2bfloat16_rn(r2);
         dst[3 * 32 + lane] = __float2bfloat16_rn(r3);
     }
+}
+
+extern "C" __global__ __launch_bounds__(32) void nc_df2_ctx_kv_write(
+        const __nv_bfloat16* __restrict__ kv_bf16,
+        const __nv_bfloat16* __restrict__ k_norm_w,
+        const float* __restrict__ inv_freq,
+        __nv_bfloat16* __restrict__ kc,
+        __nv_bfloat16* __restrict__ vc,
+        const int* __restrict__ d_p0,
+        int p0_imm, int rows, int nkv, int cap, int flags, float eps) {
+    NC_PDL_ENTRY();
+    const int h = (int)blockIdx.x, row = (int)blockIdx.y;
+    if (h >= 2 * nkv || row >= rows) return;
+    const int p0 = (d_p0 != nullptr) ? d_p0[0] : p0_imm;
+    nc_df2_ctx_kv_write_core(kv_bf16, k_norm_w, inv_freq, kc, vc, h, row, p0 + row, nkv, cap, flags, eps);
+}
+
+// Graph-capturable batched DFlash2 context KV write across arbitrary active slots (`ST-GRAPH-010`).
+extern "C" __global__ __launch_bounds__(32) void nc_df2_ctx_kv_write_batched(
+        const __nv_bfloat16* __restrict__ kv_bf16,
+        const __nv_bfloat16* __restrict__ k_norm_w,
+        const float* __restrict__ inv_freq,
+        const uint64_t* __restrict__ kc_ptrs,
+        const uint64_t* __restrict__ vc_ptrs,
+        const int* __restrict__ row_lane,
+        const int* __restrict__ row_pos,
+        const int* __restrict__ lane_caps,
+        int tot_rows, int nkv, int flags, float eps) {
+    NC_PDL_ENTRY();
+    const int h = (int)blockIdx.x, row = (int)blockIdx.y;
+    if (h >= 2 * nkv || row >= tot_rows) return;
+    const int lb = row_lane[row];
+    const int pos = row_pos[row];
+    const int cap = lane_caps[lb];
+    __nv_bfloat16* kc = reinterpret_cast<__nv_bfloat16*>(kc_ptrs[lb]);
+    __nv_bfloat16* vc = reinterpret_cast<__nv_bfloat16*>(vc_ptrs[lb]);
+    nc_df2_ctx_kv_write_core(kv_bf16, k_norm_w, inv_freq, kc, vc, h, row, pos, nkv, cap, flags, eps);
 }
 
 extern "C" __global__ __launch_bounds__(32) void nc_df2_qk_rope_batch(
@@ -674,7 +705,8 @@ extern "C" __global__ __launch_bounds__(128) void nc_df2_attn_ring_tc(
             rmax_a = fmaxf(rmax_a, __shfl_xor_sync(0xFFFFFFFFu, rmax_a, off));
             rmax_b = fmaxf(rmax_b, __shfl_xor_sync(0xFFFFFFFFu, rmax_b, off));
         }
-        const float m_new_a = fmaxf(m_a, rmax_a), m_new_b = fmaxf(m_b, rmax_b);
+        const float m_new_a = (rmax_a > -1e37f) ? fmaxf(m_a, ceilf(rmax_a)) : m_a;
+        const float m_new_b = (rmax_b > -1e37f) ? fmaxf(m_b, ceilf(rmax_b)) : m_b;
         const float alpha_a = (m_a > -1e37f) ? exp2f(__fsub_rn(m_a, m_new_a)) : 0.f;
         const float alpha_b = (m_b > -1e37f) ? exp2f(__fsub_rn(m_b, m_new_b)) : 0.f;
 
@@ -1005,17 +1037,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void nc_df2_nvfp4_draft_head_mul
 }
 
 // 256-bucket top-K per bucket (`per_bkt` = 2 -> 512 cands, or 3 -> 768 cands), multi-row.
-// grid: (M, 1, 1), block: 256
-extern "C" __global__ __launch_bounds__(256) void nc_df2_bucket_shortlist_multi_f32(
-        const float* __restrict__ logits,
-        int* __restrict__ out_cand_ids,
-        int M, int V, int n_cand) {
-    NC_PDL_ENTRY();
-    const int r = (int)blockIdx.x;
-    const int tid = (int)threadIdx.x;
-    if (r >= M) return;
-
-    const float* row = logits + (size_t)r * V;
+__device__ __forceinline__ void nc_df2_bucket_shortlist_body(
+        const float* __restrict__ row, int* __restrict__ dst, int V, int n_cand, int tid) {
     float v0 = -3.402823466e+38f, v1 = -3.402823466e+38f, v2 = -3.402823466e+38f;
     int   i0 = -1, i1 = -1, i2 = -1;
     const int per_bkt = (n_cand >= 768) ? 3 : 2;
@@ -1032,10 +1055,34 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_bucket_shortlist_multi_
             v2 = v;  i2 = i;
         }
     }
-    int* dst = out_cand_ids + (size_t)r * n_cand;
     dst[tid] = i0;
     if (256 + tid < n_cand) dst[256 + tid] = i1;
     if (per_bkt == 3 && 512 + tid < n_cand) dst[512 + tid] = i2;
+}
+
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void nc_df2_bucket_shortlist_multi_f32(
+        const float* __restrict__ logits,
+        int* __restrict__ out_cand_ids,
+        int M, int V, int n_cand) {
+    NC_PDL_ENTRY();
+    const int r = (int)blockIdx.x;
+    if (r >= M) return;
+    nc_df2_bucket_shortlist_body(
+        logits + (size_t)r * V, out_cand_ids + (size_t)r * n_cand, V, n_cand, (int)threadIdx.x);
+}
+
+// Strided variant (`out_stride >= n_cand`, leaving room for DynOOV-64 tail slots per row).
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void nc_df2_bucket_shortlist_strided_multi_f32(
+        const float* __restrict__ logits,
+        int* __restrict__ out_cand_ids,
+        int M, int V, int n_cand, int out_stride) {
+    NC_PDL_ENTRY();
+    const int r = (int)blockIdx.x;
+    if (r >= M) return;
+    nc_df2_bucket_shortlist_body(
+        logits + (size_t)r * V, out_cand_ids + (size_t)r * out_stride, V, n_cand, (int)threadIdx.x);
 }
 
 // Stage-2 Exact 2D Rerank (`grid = (n_cand, M, 1)`, block: 256) for Bf12, Bf16B32, and Mxfp8.
@@ -1432,6 +1479,97 @@ __device__ __forceinline__ void nc_df2_compute_pair_q(
     }
 }
 
+#ifdef __CUDACC__
+#include <cuda_device_runtime_api.h>
+#endif
+
+__device__ __forceinline__ float nc_df2_e4m3_to_f32(uint8_t u) {
+    const uint32_t s = (u >> 7) & 1u;
+    const uint32_t e = (u >> 3) & 0xFu;
+    const uint32_t m = u & 7u;
+    if (e == 0u) {
+        const float sub = (float)m * (1.0f / 512.0f);
+        return s ? -sub : sub;
+    }
+    return __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+}
+
+// CUDA 13 Conditional Graph predicate kernels (`IF` / `WHILE`) for zero-CPU-sync branch control.
+extern "C" __global__ __launch_bounds__(32) void nc_df2_cond_set_if_any_u32(
+        const uint32_t* __restrict__ flags,
+        int n,
+        unsigned long long cond_handle) {
+    NC_PDL_ENTRY();
+    unsigned int active = 0u;
+    for (int i = (int)threadIdx.x; i < n; i += 32) {
+        if (flags[i] != 0u) active = 1u;
+    }
+    active = (__any_sync(0xFFFFFFFFu, active != 0u)) ? 1u : 0u;
+    if (threadIdx.x == 0 && cond_handle != 0ULL) {
+        cudaGraphSetConditional((cudaGraphConditionalHandle)cond_handle, active);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(32) void nc_df2_cond_set_while_lt_u32(
+        const uint32_t* __restrict__ step_ptr,
+        uint32_t max_steps,
+        const uint32_t* __restrict__ stop_flag,
+        unsigned long long cond_handle) {
+    NC_PDL_ENTRY();
+    if (threadIdx.x == 0 && cond_handle != 0ULL) {
+        const uint32_t step = step_ptr ? *step_ptr : 0u;
+        const uint32_t stop = stop_flag ? *stop_flag : 0u;
+        const unsigned int go = (step < max_steps && stop == 0u) ? 1u : 0u;
+        cudaGraphSetConditional((cudaGraphConditionalHandle)cond_handle, go);
+    }
+}
+
+// ST-SPEC-060: Shortlist-restricted gated recurrent selector sidecar input projection:
+//   out_gi_f32[m, 512] = x_mask[m, H] @ w_gi_u[512, H]^T + b_gi[512]
+// grid: (64, M_mask, 1), block: (32, 8, 1) -> 8 warps/block = 512 output rows per token.
+extern "C" __global__ __launch_bounds__(256) void nc_df2_rec_gi_proj(
+        const __nv_bfloat16* __restrict__ x_mask,
+        const __nv_bfloat16* __restrict__ w_gi_u,
+        const float* __restrict__ b_gi,
+        float* __restrict__ out_gi_f32,
+        int H) {
+    NC_PDL_ENTRY();
+    const int row = (int)blockIdx.x * 8 + (int)threadIdx.y;
+    const int m = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    if (row >= 512) return;
+
+    const __nv_bfloat16* xr = x_mask + (size_t)m * (size_t)H;
+    const __nv_bfloat16* wr = w_gi_u + (size_t)row * (size_t)H;
+    float acc = 0.0f;
+    if (((H & 7) == 0) && ((((uintptr_t)xr) & 15u) == 0u) && ((((uintptr_t)wr) & 15u) == 0u)) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+        const int n4 = H >> 3;
+        for (int c = lane; c < n4; c += 32) {
+            const uint4 xv = x4[c];
+            const uint4 wv = w4[c];
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float2 xf = __bfloat1622float2(xb[u]);
+                const float2 wf = __bfloat1622float2(wb[u]);
+                acc = fmaf(xf.x, wf.x, acc);
+                acc = fmaf(xf.y, wf.y, acc);
+            }
+        }
+    } else {
+        for (int c = lane; c < H; c += 32) {
+            acc = fmaf(__bfloat162float(xr[c]), __bfloat162float(wr[c]), acc);
+        }
+    }
+    acc = nc_warp_sum(acc);
+    if (lane == 0) {
+        out_gi_f32[(size_t)m * 512u + (size_t)row] = acc + b_gi[row];
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
         const int* __restrict__ cand_ids,                 // [M_mask, 64]
         const float* __restrict__ base_vals,              // [M_mask, 64]
@@ -1450,7 +1588,9 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
         const float* __restrict__ unary_scale, const float* __restrict__ trans_scale,
         const __nv_bfloat16* __restrict__ pair_gh,
         const __nv_bfloat16* __restrict__ pair_gp,
-        const __nv_bfloat16* __restrict__ pair_go) {
+        const __nv_bfloat16* __restrict__ pair_go,
+        const uint64_t* __restrict__ rec_ptrs,
+        uint32_t rec_flags) {
     NC_PDL_ENTRY();
     __shared__ float a_vec[512];
     __shared__ float sh_pcb[512];
@@ -1459,6 +1599,8 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
     __shared__ float sh_q[64];
     __shared__ int   sh_id[64];
     __shared__ float sh_warp[8];
+    __shared__ float sh_rec_s[256];
+    __shared__ float sh_rec_warp[8];
     __shared__ uint32_t sh_chosen[16];
     __shared__ uint32_t sh_prev;
 
@@ -1477,6 +1619,14 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
     const unsigned long long seed = ((unsigned long long)lm[10] << 32) | (unsigned long long)lm[9];
     const uint32_t flags = lm[11];
     const bool use_cand_sel = (flags & 1u) != 0u;
+    const bool use_rec = ((rec_flags & 1u) != 0u) && (rec_ptrs != nullptr);
+    const bool rec_add = (rec_flags & 2u) != 0u;
+    const bool run_pair = use_cand_sel && (!use_rec || rec_add);
+    const float* rec_gi = use_rec ? (const float*)(uintptr_t)rec_ptrs[0] : nullptr;
+    const uint8_t* rec_tgi_q = use_rec ? (const uint8_t*)(uintptr_t)rec_ptrs[1] : nullptr;
+    const float* rec_tgi_s = use_rec ? (const float*)(uintptr_t)rec_ptrs[2] : nullptr;
+    const uint8_t* rec_tout_q = use_rec ? (const uint8_t*)(uintptr_t)rec_ptrs[3] : nullptr;
+    const float* rec_tout_s = use_rec ? (const float*)(uintptr_t)rec_ptrs[4] : nullptr;
     const bool has_cnts = (flags & 2u) != 0u;
     const bool has_rep = (fabsf(rep_pen - 1.0f) > 1e-6f) && (rep_pen > 0.0f);
     const bool has_fp = fabsf(freq_pen) > 1e-6f;
@@ -1495,6 +1645,9 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
         const uint32_t a0 = d_blk_ids[blk_base];
         sh_prev = (a0 < (uint32_t)vocab_size) ? a0 : 0u;
     }
+    if (use_rec) {
+        sh_rec_s[tid] = 0.0f;
+    }
     __syncthreads();
 
     for (int p = 0; p < L; ++p) {
@@ -1503,9 +1656,21 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
         const size_t cbase = row_idx * 64;
         const __nv_bfloat16* pr = pred_cb + (size_t)prev * rank;
         const float* hpr = hp + row_idx * rank;
-        if (use_cand_sel) {
+        if (run_pair) {
             const __nv_bfloat16* gh_r = pair_gh ? (pair_gh + row_idx * rank) : nullptr;
             nc_df2_compute_pair_q(pr, hpr, gh_r, pair_gp, pair_go, a_vec, sh_pcb, sh_tmp, min(rank, 512), tid);
+        }
+        if (use_rec) {
+            const float* gi_p = rec_gi + row_idx * 512u;
+            const uint8_t* tgi_p = rec_tgi_q + (size_t)prev * 512u;
+            const float sg = rec_tgi_s[(size_t)prev * 2u + 0u];
+            const float si = rec_tgi_s[(size_t)prev * 2u + 1u];
+            const float gv = gi_p[tid] + nc_df2_e4m3_to_f32(tgi_p[tid]) * sg;
+            const float iv = gi_p[256 + tid] + nc_df2_e4m3_to_f32(tgi_p[256 + tid]) * si;
+            const float lam = 1.0f / (1.0f + __expf(-gv));
+            const float th = tanhf(iv);
+            sh_rec_s[tid] = fmaf(lam, sh_rec_s[tid] - th, th);
+            __syncthreads();
         }
 
         for (int k = 0; k < k_cap; ++k) {
@@ -1513,7 +1678,7 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
             const float bv = base_vals[cbase + k];
             const bool valid = (raw_id >= 0 && raw_id < vocab_size && isfinite(bv) && bv > -1e29f);
             float dot = 0.0f;
-            if (valid && use_cand_sel) {
+            if (valid && run_pair) {
                 const __nv_bfloat16* sr = succ_cb + (size_t)raw_id * rank;
                 const int eff_r = min(rank, 512);
                 for (int r = tid; r < eff_r; r += 256) {
@@ -1521,15 +1686,21 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
                 }
                 dot = nc_warp_sum(dot);
                 if (lane == 0) sh_warp[warp] = dot;
-                __syncthreads();
             }
+            if (valid && use_rec) {
+                const uint8_t* tor = rec_tout_q + (size_t)raw_id * 256u;
+                float rdot = sh_rec_s[tid] * nc_df2_e4m3_to_f32(tor[tid]);
+                rdot = nc_warp_sum(rdot);
+                if (lane == 0) sh_rec_warp[warp] = rdot;
+            }
+            if (run_pair || use_rec) __syncthreads();
             if (tid == 0) {
                 if (!valid) {
                     sh_sc[k] = -3.402823466e+38f;
                     sh_id[k] = -1;
                 } else {
                     float sc;
-                    if (use_cand_sel) {
+                    if (run_pair) {
                         float w = 0.0f;
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) w = __fadd_rn(w, sh_warp[i]);
@@ -1537,7 +1708,16 @@ extern "C" __global__ __launch_bounds__(256) void nc_df2_sel_walk(
                         const float ts = trans_scale ? trans_scale[p] : 1.0f;
                         sc = fmaf(ts, w, us * bv * u_t_div);
                     } else {
-                        sc = bv;
+                        sc = has_pg ? (bv * u_t_div) : bv;
+                    }
+                    if (use_rec) {
+                        float rw = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) rw = __fadd_rn(rw, sh_rec_warp[i]);
+                        const float rec_d = rw * rec_tout_s[raw_id];
+                        const float r_div = (has_pg && temperature > 0.0f && temperature < 1e30f)
+                            ? (1.0f / fmaxf(temperature, 0.5f)) : 1.0f;
+                        sc = fmaf(rec_d, r_div, sc);
                     }
                     if (p == 0 && srow) {
                         const int wi = raw_id >> 5;
@@ -1716,7 +1896,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
         const float* __restrict__ lt_fc2_b,               // nullable [rank]
         const float* __restrict__ lt_none_w,              // nullable [mlp_h]
         const float* __restrict__ lt_scales,              // nullable [1 + 2*L]: [none_b, ua[0..L], tb[0..L]]
-        int lt_mlp_h, int lt_in_dim) {
+        int lt_mlp_h, int lt_in_dim,
+        const uint64_t* __restrict__ rec_ptrs,
+        uint32_t rec_flags) {
     NC_PDL_ENTRY();
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1741,6 +1923,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
     const uint32_t flags = d_meta[11];
 
     const bool use_cand_sel = (flags & 1u) != 0u;
+    const bool use_rec = ((rec_flags & 1u) != 0u) && (rec_ptrs != nullptr);
+    const bool rec_add = (rec_flags & 2u) != 0u;
+    const bool run_pair = use_cand_sel && (!use_rec || rec_add);
+    const float* rec_gi = use_rec ? (const float*)(uintptr_t)rec_ptrs[0] : nullptr;
+    const uint8_t* rec_tgi_q = use_rec ? (const uint8_t*)(uintptr_t)rec_ptrs[1] : nullptr;
+    const float* rec_tgi_s = use_rec ? (const float*)(uintptr_t)rec_ptrs[2] : nullptr;
+    const uint8_t* rec_tout_q = use_rec ? (const uint8_t*)(uintptr_t)rec_ptrs[3] : nullptr;
+    const float* rec_tout_s = use_rec ? (const float*)(uintptr_t)rec_ptrs[4] : nullptr;
     const bool has_cnts = (flags & 2u) != 0u;
     const bool has_rep = (fabsf(rep_pen - 1.0f) > 1e-6f) && (rep_pen > 0.0f);
     const bool has_fp = fabsf(freq_pen) > 1e-6f;
@@ -1781,6 +1971,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
     __shared__ int   sh_sel[32];
     __shared__ short sh_map[256];
     __shared__ int   sh_ctrl[4];
+    __shared__ float sh_rec_beam[8][256];
+    __shared__ float sh_rec_cand[8][256];
+    __shared__ int   step_src[64];
+    __shared__ int   beam_src[8];
 
     if (tid == 0) sh_inv_sqrt_r = rsqrtf((float)eff_rank);
     // Copy compact [L * K] candidate IDs into `out_cands` so `verify_ctree_exact` reads [depth * K + k]
@@ -1793,6 +1987,18 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
     auto score_depth_parent = [&](int d, int prev_tok, int par_node, int beam_idx) {
         const int pt = (prev_tok >= 0 && prev_tok < vocab_size) ? prev_tok : 0;
         const size_t cbase = (size_t)d * 64;
+        if (use_rec && beam_idx >= 0 && beam_idx < 8) {
+            const float* gi_d = rec_gi + (size_t)d * 512u;
+            const uint8_t* tgi_p = rec_tgi_q + (size_t)pt * 512u;
+            const float sg = rec_tgi_s[(size_t)pt * 2u + 0u];
+            const float si = rec_tgi_s[(size_t)pt * 2u + 1u];
+            const float gv = gi_d[tid] + nc_df2_e4m3_to_f32(tgi_p[tid]) * sg;
+            const float iv = gi_d[256 + tid] + nc_df2_e4m3_to_f32(tgi_p[256 + tid]) * si;
+            const float lam = 1.0f / (1.0f + __expf(-gv));
+            const float th = tanhf(iv);
+            sh_rec_cand[beam_idx][tid] = fmaf(lam, sh_rec_beam[beam_idx][tid] - th, th);
+            __syncthreads();
+        }
         float lt_base_lse = 0.0f;
         float lt_none_lg = -1e20f;
         if (has_lt) {
@@ -1858,7 +2064,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
             }
             __syncthreads();
             lt_none_lg = sc_buf[62];
-        } else if (use_cand_sel) {
+        } else if (run_pair) {
             const __nv_bfloat16* pr = pred_cb + (size_t)pt * rank;
             const __nv_bfloat16* gh_r = pair_gh ? (pair_gh + (size_t)d * rank) : nullptr;
             if (has_pg) {
@@ -1879,12 +2085,23 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
             const float bv = base_vals[cbase + k];
             const bool valid = (raw_id >= 0 && raw_id < vocab_size && isfinite(bv) && bv > -1e29f);
             float acc = 0.0f;
-            if (valid && (use_cand_sel || has_lt)) {
+            if (valid && (run_pair || has_lt)) {
                 const __nv_bfloat16* srow = succ_cb + (size_t)raw_id * rank;
                 for (int r = lane; r < eff_rank; r += 32) {
                     acc = fmaf(a_vec[r], __bfloat162float(srow[r]), acc);
                 }
                 acc = nc_warp_sum(acc);
+            }
+            float rec_d = 0.0f;
+            if (valid && use_rec && beam_idx >= 0 && beam_idx < 8) {
+                const uint8_t* tor = rec_tout_q + (size_t)raw_id * 256u;
+                float rdot = 0.0f;
+                #pragma unroll 8
+                for (int r = lane; r < 256; r += 32) {
+                    rdot = fmaf(sh_rec_cand[beam_idx][r], nc_df2_e4m3_to_f32(tor[r]), rdot);
+                }
+                rdot = nc_warp_sum(rdot);
+                if (lane == 0) rec_d = rdot * rec_tout_s[raw_id];
             }
             if (lane == 0) {
                 if (!valid) {
@@ -1894,10 +2111,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                     if (has_lt) {
                         const float ulp = bv * u_t_div - lt_base_lse;
                         sc = fmaf(ts, acc, us * ulp);
-                    } else if (use_cand_sel) {
+                    } else if (run_pair) {
                         sc = fmaf(ts, acc, us * bv * u_t_div);
                     } else {
-                        sc = bv;
+                        sc = (is_sample && has_pg) ? (bv * u_t_div) : bv;
+                    }
+                    if (use_rec) {
+                        const float r_div = (is_sample && (has_lt || has_pg)) ? u_t_div : 1.0f;
+                        sc = fmaf(rec_d, r_div, sc);
                     }
                     if (d == 0 && schema_row0 && schema_nw > 0) {
                         const int wi = raw_id >> 5;
@@ -1959,6 +2180,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
         sh_ctrl[2] = 0;
         sh_ctrl[3] = 0;
     }
+    if (use_rec) {
+        sh_rec_beam[0][tid] = 0.0f;
+    }
     __syncthreads();
 
     if (!is_sample) {
@@ -2000,6 +2224,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                             step_tok[ns] = cand_ids[(size_t)d * 64 + idx];
                             step_par[ns] = par_p;
                             step_cum[ns] = base_cum + lq;
+                            step_src[ns] = e;
                             ns++;
                         }
                     }
@@ -2033,6 +2258,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                         beam_tok[i] = step_tok[si];
                         beam_id[i]  = (short)pn;
                         beam_val[i] = step_cum[si];
+                        beam_src[i] = step_src[si];
                     }
                     pn++;
                 }
@@ -2040,6 +2266,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                 sh_ctrl[1] = pn;
             }
             __syncthreads();
+            if (use_rec) {
+                const int bn = sh_ctrl[0];
+                for (int bi = 0; bi < bn; ++bi) {
+                    sh_rec_beam[bi][tid] = sh_rec_cand[beam_src[bi]][tid];
+                }
+                __syncthreads();
+            }
         }
 
         if (tid == 0) {
@@ -2240,6 +2473,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                     step_tok[n_em] = wtok;
                     step_par[n_em] = (short)nid;
                     step_cum[n_em] = beam_val[e] * q_buf[e][k_win];
+                    step_src[n_em] = e;
                     n_em++;
                 }
             }
@@ -2256,11 +2490,19 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_df2_ctree_build(
                 beam_tok[i] = step_tok[tmp];
                 beam_id[i]  = step_par[tmp];
                 beam_val[i] = step_cum[tmp];
+                beam_src[i] = step_src[tmp];
             }
             sh_ctrl[0] = f_next;
             sh_ctrl[1] = cur_n;
         }
         __syncthreads();
+        if (use_rec) {
+            const int bn = sh_ctrl[0];
+            for (int bi = 0; bi < bn; ++bi) {
+                sh_rec_beam[bi][tid] = sh_rec_cand[beam_src[bi]][tid];
+            }
+            __syncthreads();
+        }
     }
 
     if (tid == 0) {

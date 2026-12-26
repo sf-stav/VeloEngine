@@ -2002,14 +2002,14 @@ struct alignas(64) Ink2CpuColdBuf {
     unsigned int cpu_abort;
     unsigned int _pad1[12];
 
-    int top_ids[32];
-    float top_wts[32];
-    unsigned int cpu_skip_eids[32];
-    unsigned int x_raw[2 * 8192];
-    float y_f32[2 * 8192];
+    int top_ids[256];
+    float top_wts[256];
+    unsigned int cpu_skip_eids[256];
+    unsigned int x_raw[16 * 8192];
+    float y_f32[16 * 8192];
 };
 
-// Runs BEFORE `ink2_tfq5_moe_plan_dec` when `m <= 2` on discrete RTX + DDR5 hosts with
+// Runs BEFORE `ink2_tfq5_moe_plan_dec` when `m <= 16` on discrete RTX + DDR5 hosts with
 // `cold-cpu` active: copies `x[m, H]` + `(ids, wts)` into mapped host memory, rings `TierDoorbell`
 // with `TIER_LAYER_FLAG_CPU_COLD`, patches `w1/w3/w2_word_offs`, and masks CPU-assigned experts
 // to `-1` in `ids` so the unmodified GPU MoE pipeline runs concurrently with CPU AVX-512 workers!
@@ -2029,27 +2029,62 @@ extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_doorbell_cpu
         int e0,
         unsigned int e_local,
         float beta,
-        float linear_beta) {
+        float linear_beta,
+        unsigned long long split_l1_words) {
     INK2_PDL_ENTRY();
+    __shared__ unsigned int s_u;
     __shared__ unsigned int s_np;
     __shared__ unsigned int s_nskip;
-    __shared__ unsigned int s_skip[32];
+    __shared__ unsigned int s_skip[256];
     const unsigned int tid = threadIdx.x;
     const unsigned int total_x = (unsigned int)(m_tokens * hidden);
     const unsigned int total_p = (unsigned int)(m_tokens * top_k);
 
+    if (tid == 0u) {
+        s_np = 0u;
+        s_nskip = 0u;
+        unsigned int u = 0u;
+        for (unsigned int p = 0u; p < total_p && p < 256u; ++p) {
+            const int loc = ids[p] - e0;
+            if (loc >= 0 && (unsigned int)loc < e_local) {
+                if (split_l1_words > 0ull && w3_word_offs[loc] < split_l1_words) {
+                    continue;
+                }
+                bool dup = false;
+                for (unsigned int j = 0u; j < u; ++j) {
+                    if (s_skip[j] == (unsigned int)loc) { dup = true; break; }
+                }
+                if (!dup && u < 256u) {
+                    s_skip[u] = (unsigned int)loc;
+                    u += 1u;
+                }
+            }
+        }
+        s_u = u;
+        if ((split_l1_words > 0ull && u <= 1u) || u == 0u) {
+            ink2_st_sys_u32(&cbuf->cpu_n_skip, 0u);
+        }
+    }
+    __syncthreads();
+
+    const unsigned int u_req = s_u;
+    if ((split_l1_words > 0ull && u_req <= 1u) || u_req == 0u) {
+        return;
+    }
+
     for (unsigned int i = tid; i < total_x; i += 256u) {
         ink2_st_sys_u32(&cbuf->x_raw[i], __float_as_uint(x_f32[i]));
     }
-    if (tid < total_p && tid < 32u) {
+    if (tid < total_p && tid < 256u) {
         ink2_st_sys_u32((unsigned int*)&cbuf->top_ids[tid], (unsigned int)ids[tid]);
         ink2_st_sys_u32((unsigned int*)&cbuf->top_wts[tid], __float_as_uint(wts[tid]));
+    }
+    if (tid < u_req) {
+        ink2_st_sys_u32(&db->req_experts[tid], s_skip[tid]);
     }
     __syncthreads();
 
     if (tid == 0u) {
-        s_np = 0u;
-        s_nskip = 0u;
         ink2_st_sys_u32(&cbuf->x_dtype, 0u);
         ink2_st_sys_u32(&cbuf->m_tokens, (unsigned int)m_tokens);
         ink2_st_sys_u32(&cbuf->hidden, (unsigned int)hidden);
@@ -2060,50 +2095,31 @@ extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_doorbell_cpu
         ink2_st_sys_u32((unsigned int*)&cbuf->act_p0, __float_as_uint(beta));
         ink2_st_sys_u32((unsigned int*)&cbuf->act_p1, __float_as_uint(linear_beta));
 
-        unsigned int u = 0u;
-        for (unsigned int p = 0u; p < total_p && p < 32u; ++p) {
-            const int loc = ids[p] - e0;
-            if (loc >= 0 && (unsigned int)loc < e_local) {
-                bool dup = false;
-                for (unsigned int j = 0u; j < u; ++j) {
-                    if (s_skip[j] == (unsigned int)loc) { dup = true; break; }
-                }
-                if (!dup && u < 32u) {
-                    s_skip[u] = (unsigned int)loc;
-                    ink2_st_sys_u32(&db->req_experts[u], (unsigned int)loc);
-                    u += 1u;
-                }
-            }
+        ink2_st_sys_u32(&db->layer_id, layer_id_flags);
+        ink2_st_sys_u32(&db->n_req, u_req);
+        const unsigned long long next_seq = db->gpu_seq + 1ull;
+        db->gpu_seq = next_seq;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= next_seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+            __nanosleep(64);
         }
-        if (u > 0u) {
-            ink2_st_sys_u32(&db->layer_id, layer_id_flags);
-            ink2_st_sys_u32(&db->n_req, u);
-            const unsigned long long next_seq = db->gpu_seq + 1ull;
-            db->gpu_seq = next_seq;
-            asm volatile("st.release.sys.global.u64 [%0], %1;"
-                         :: "l"(&db->req_seq), "l"(next_seq) : "memory");
-            for (;;) {
-                unsigned long long ack = 0ull;
-                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                             : "=l"(ack) : "l"(&db->ack_seq) : "memory");
-                if (ack >= next_seq) break;
-                unsigned int ab = 0u;
-                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                             : "=r"(ab) : "l"(&db->abort_flag) : "memory");
-                if (ab != 0u) break;
-                __nanosleep(64);
-            }
-            unsigned int np = ink2_ld_sys_u32(&db->n_patches);
-            if (np > INK2_TIER_MAX_EXPERTS) np = INK2_TIER_MAX_EXPERTS;
-            s_np = np;
-            unsigned int nsk = ink2_ld_sys_u32(&cbuf->cpu_n_skip);
-            if (nsk > 32u) nsk = 32u;
-            s_nskip = nsk;
-            for (unsigned int j = 0u; j < nsk; ++j) {
-                s_skip[j] = ink2_ld_sys_u32(&cbuf->cpu_skip_eids[j]);
-            }
-        } else {
-            ink2_st_sys_u32(&cbuf->cpu_n_skip, 0u);
+        unsigned int np = ink2_ld_sys_u32(&db->n_patches);
+        if (np > INK2_TIER_MAX_EXPERTS) np = INK2_TIER_MAX_EXPERTS;
+        s_np = np;
+        unsigned int nsk = ink2_ld_sys_u32(&cbuf->cpu_n_skip);
+        if (nsk > 256u) nsk = 256u;
+        s_nskip = nsk;
+        for (unsigned int j = 0u; j < nsk; ++j) {
+            s_skip[j] = ink2_ld_sys_u32(&cbuf->cpu_skip_eids[j]);
         }
     }
     __syncthreads();
@@ -2118,7 +2134,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void ink2_tfq5_tier_doorbell_cpu
         }
     }
     const unsigned int nsk = s_nskip;
-    if (nsk > 0u && tid < total_p && tid < 32u) {
+    if (nsk > 0u && tid < total_p && tid < 256u) {
         const int loc = ids[tid] - e0;
         if (loc >= 0) {
             for (unsigned int j = 0u; j < nsk; ++j) {

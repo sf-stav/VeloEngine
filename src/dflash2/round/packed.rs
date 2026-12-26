@@ -216,9 +216,9 @@ impl Df2Round {
             "packed ring mismatch (banked slot {phys}): ring_len={} expected={expected_pos}",
             saved.ring_len
         );
-        let ks: Vec<u64> = (0..nl).map(|li| d(&saved.k_ring[li])).collect();
-        let vs: Vec<u64> = (0..nl).map(|li| d(&saved.v_ring[li])).collect();
-        let dp = d(saved.delta_ring.as_ref().expect("saved delta_ring"));
+        let ks: Vec<u64> = (0..nl).map(|li| saved.k_dev_ptr(li, nl)).collect();
+        let vs: Vec<u64> = (0..nl).map(|li| saved.v_dev_ptr(li, nl)).collect();
+        let dp = saved.delta_dev_ptr(nl).expect("saved delta_ring");
         Ok((ks, vs, dp))
     }
 

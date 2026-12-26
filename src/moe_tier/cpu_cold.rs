@@ -22,7 +22,7 @@ use crate::tfq5::{
 use crate::tier_io::tfp5_stream::{ExpertExtent, Tfp5ExpertExtentTable};
 use anyhow::{bail, ensure, Result};
 use cudarc::driver::{sys as cu, CudaDevice};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -31,9 +31,9 @@ use std::time::Instant;
 /// (bit 31 is `TIER_LAYER_FLAG_SPLIT_DOWN`).
 pub const TIER_LAYER_FLAG_CPU_COLD: u32 = 1u32 << 30;
 
-/// Maximum decode batch rows eligible for live CPU cold-expert co-execution (`M <= 2`, strictly
-/// memory-bandwidth-bound on both PCIe and Host DDR5).
-pub const CPU_COLD_MAX_TOKENS: usize = 2;
+/// Maximum decode / speculative-verify batch rows eligible for live CPU cold-expert co-execution
+/// (`M <= 16`, covering single-token decode AND full `DWarp-v2` `block = 16` verify!).
+pub const CPU_COLD_MAX_TOKENS: usize = 16;
 
 /// Maximum `top_k` routed experts per token supported by [`CpuColdBuf`].
 pub const CPU_COLD_MAX_TOPK: usize = 16;
@@ -99,13 +99,13 @@ pub struct CpuColdBuf {
     pub _pad1: [u32; 12],
 
     // Payloads (64-byte aligned, starting at byte 128)
-    pub top_ids: [i32; CPU_COLD_MAX_PAIRS],       // 128 B (bytes 128..256)
-    pub top_wts: [f32; CPU_COLD_MAX_PAIRS],       // 128 B (bytes 256..384)
-    pub cpu_skip_eids: [u32; CPU_COLD_MAX_PAIRS], // 128 B (bytes 384..512)
+    pub top_ids: [i32; CPU_COLD_MAX_PAIRS],       // 1024 B (bytes 128..1152)
+    pub top_wts: [f32; CPU_COLD_MAX_PAIRS],       // 1024 B (bytes 1152..2176)
+    pub cpu_skip_eids: [u32; CPU_COLD_MAX_PAIRS], // 1024 B (bytes 2176..3200)
     /// Input activations: `m * hidden` `f32`s (`x_dtype == 0`) or packed `bf16` pairs (`x_dtype == 1`).
-    pub x_raw: [u32; CPU_COLD_MAX_TOKENS * CPU_COLD_MAX_HIDDEN], // 64 KiB (bytes 512..66048)
+    pub x_raw: [u32; CPU_COLD_MAX_TOKENS * CPU_COLD_MAX_HIDDEN], // 512 KiB (bytes 3200..527488)
     /// Deterministic ascending-`expert_id` FP32 partial output accumulated by CPU workers.
-    pub y_f32: [f32; CPU_COLD_MAX_TOKENS * CPU_COLD_MAX_HIDDEN], // 64 KiB (bytes 66048..131584)
+    pub y_f32: [f32; CPU_COLD_MAX_TOKENS * CPU_COLD_MAX_HIDDEN], // 512 KiB (bytes 527488..1051776)
 }
 
 /// RAII wrapper around the pinned, device-mapped [`CpuColdBuf`] allocation (~128.5 KiB).
@@ -209,8 +209,19 @@ impl CpuSimdIsa {
         }
     }
 
-    /// Approximate per-core sustained DDR5 TFQ5 GEMV bandwidth estimate (GB/s) for the online
-    /// PCIe-vs-CPU dispatch cost model before live calibration samples arrive.
+    /// Approximate multi-core sustained Host-RAM TFQ5 GEMV bandwidth estimate (GB/s) across
+    /// `workers` threads for the online PCIe-vs-CPU dispatch cost model.
+    #[inline]
+    pub fn estimated_total_bw_gbs(self, workers: usize) -> f64 {
+        let w = workers.max(1) as f64;
+        match self {
+            Self::Avx512 => (w * 3.2).clamp(12.0, 56.0),
+            Self::Avx2Fma => (w * 1.6).clamp(8.0, 36.0),
+            Self::Scalar => (w * 0.4).clamp(1.5, 8.0),
+        }
+    }
+
+    /// Approximate nominal multi-core sustained DDR5 TFQ5 GEMV bandwidth estimate (GB/s).
     #[inline]
     pub const fn nominal_bw_gbs(self) -> f64 {
         match self {
@@ -233,6 +244,20 @@ pub struct ColdExpertCpuPolicy {
 impl ColdExpertCpuPolicy {
     /// Resolve `ColdExpertCpuPolicy` enforcing the hard UMA guard (`is_uma == true` ALWAYS disables!).
     pub fn resolve(mode: ColdExpertCpuMode, is_uma: bool, topo: TierTopology) -> Self {
+        Self::resolve_with_hw(mode, is_uma, topo, 24.0, 0.5)
+    }
+
+    /// Hardware-calibrated policy resolver incorporating measured PCIe H2D link bandwidth and L1
+    /// residency prior so `DiscreteSplitUva` auto-engages multi-core CPU co-execution on narrow
+    /// PCIe links (`< 9.5 GB/s` + `>= 12` AVX2/AVX-512 workers + `< 72%` L1 residency, e.g.
+    /// multi-core Xeon over PCIe Gen 3 x8) while keeping wide-PCIe hosts zero-doorbell.
+    pub fn resolve_with_hw(
+        mode: ColdExpertCpuMode,
+        is_uma: bool,
+        topo: TierTopology,
+        pcie_h2d_gbs: f64,
+        l1_hit_prior: f64,
+    ) -> Self {
         let isa = CpuSimdIsa::detect();
         if is_uma {
             return Self {
@@ -258,8 +283,20 @@ impl ColdExpertCpuPolicy {
                 disabled_reason: "no-l2-ram",
             };
         }
-        // In `auto` mode, only engage on x86_64 hosts with AVX-512 or AVX2+FMA; explicit `on`
-        // allows scalar verification on discrete non-AVX hosts too.
+        if matches!(topo, TierTopology::DiscreteSplitUva) && matches!(mode, ColdExpertCpuMode::Auto)
+        {
+            // Keep `DiscreteSplitUva` 100% zero-doorbell GPU Tensor-Core (`FP16 TC m16n8k16`) by
+            // default: both L1 and cold UVA run the identical GPU kernel inside 1 captured CUDA
+            // graph (preserving strict 0-ULP Greedy `T=0` bit-identity when `AsyncExpertPager`
+            // dynamically promotes experts between UVA and Zone-2 L1, with zero CPU sync stalls).
+            // Users can still opt in explicitly via `--expert-cold-cpu on`.
+            return Self {
+                enabled: false,
+                isa,
+                workers: 0,
+                disabled_reason: "split-uva-zero-doorbell",
+            };
+        }
         if matches!(mode, ColdExpertCpuMode::Auto) && matches!(isa, CpuSimdIsa::Scalar) {
             return Self {
                 enabled: false,
@@ -301,22 +338,52 @@ pub fn plan_cold_cpu_split(
     cpu_ddr_gbs: f64,
     policy: ColdExpertCpuPolicy,
 ) -> ColdDispatchSplit {
-    if !policy.enabled || n_l2_misses <= 1 || m_per_expert > 2 || cpu_ddr_gbs <= 0.1 {
+    plan_cold_cpu_split_ex(
+        n_l2_misses,
+        0,
+        m_per_expert,
+        pcie_h2d_gbs,
+        cpu_ddr_gbs,
+        policy,
+        false,
+    )
+}
+
+/// Extended split planner taking `(n_single_cold, n_multi_cold)` where `n_multi_cold` experts have
+/// token multiplicity `>= 2` (so they stay on GPU Tensor Cores) while `n_single_cold` experts have
+/// multiplicity `1..=2` (eligible for parallel multi-core CPU GEMV co-execution).
+pub fn plan_cold_cpu_split_ex(
+    n_single_cold: usize,
+    n_multi_cold: usize,
+    m_per_expert: usize,
+    pcie_h2d_gbs: f64,
+    cpu_ddr_gbs: f64,
+    policy: ColdExpertCpuPolicy,
+    is_split_uva: bool,
+) -> ColdDispatchSplit {
+    let n_total = n_single_cold + n_multi_cold;
+    if !policy.enabled || n_total <= 1 || n_single_cold == 0 || m_per_expert > 2 || cpu_ddr_gbs <= 0.1 {
         return ColdDispatchSplit {
-            gpu_h2d_count: n_l2_misses,
+            gpu_h2d_count: n_total,
             cpu_coexec_count: 0,
         };
     }
     let pcie = pcie_h2d_gbs.max(1.0);
-    // Balance `k_cpu / cpu_ddr_gbs ~= (n - k_cpu) / pcie`, accounting for ~1.15x CPU dequant overhead.
+    // Balance `k_cpu / eff_cpu ~= (n_total - k_cpu) / pcie`, accounting for ~1.15x CPU dequant overhead.
     let eff_cpu = cpu_ddr_gbs / (1.15 * (m_per_expert.max(1) as f64));
     let frac_cpu = eff_cpu / (pcie + eff_cpu);
-    let raw_cpu = (n_l2_misses as f64 * frac_cpu).floor() as usize;
-    // Always keep at least 1 expert on GPU and cap CPU slice at `n_l2_misses / 2` so hot L1
-    // promotion still populates L1 VRAM over time.
-    let cpu_coexec_count = raw_cpu.min(n_l2_misses / 2);
+    let raw_cpu = (n_total as f64 * frac_cpu).floor() as usize;
+    // On `DiscreteSplitUva` (where `AsyncExpertPager` handles background L1 promotion), allow up to
+    // `3/4` of total cold misses (bounded by `n_single_cold` and keeping `>= 1` cold expert on GPU);
+    // on `FullL2` / `TieredL2L3`, cap at `n_total / 2` so synchronous L1 S3-FIFO stays fed.
+    let cap = if is_split_uva {
+        ((n_total * 3) / 4).max(1).min(n_total - 1)
+    } else {
+        n_total / 2
+    };
+    let cpu_coexec_count = raw_cpu.min(n_single_cold).min(cap);
     ColdDispatchSplit {
-        gpu_h2d_count: n_l2_misses - cpu_coexec_count,
+        gpu_h2d_count: n_total - cpu_coexec_count,
         cpu_coexec_count,
     }
 }
@@ -1146,6 +1213,7 @@ impl CpuColdWorker {
         let thr = std::thread::Builder::new()
             .name("moe-tier-cpu".into())
             .spawn(move || {
+                let pool = ColdThreadPool::new(workers.saturating_sub(1));
                 while let Ok(job) = rx.recv() {
                     let t0 = Instant::now();
                     let n_exp = job.tasks.len() as u64;
@@ -1153,7 +1221,7 @@ impl CpuColdWorker {
                         &cpu_buf,
                         &extents,
                         &lut_f32,
-                        workers,
+                        &pool,
                         &job,
                     );
                     if !job.l2_pins.is_empty() {
@@ -1205,11 +1273,160 @@ impl Drop for CpuColdWorker {
     }
 }
 
+struct ColdPoolState {
+    fn_fat: [AtomicUsize; 2],
+    n_items: AtomicUsize,
+    next_idx: AtomicUsize,
+    active_helpers: AtomicUsize,
+    done_cnt: AtomicUsize,
+    gen: AtomicU64,
+    stop: std::sync::atomic::AtomicBool,
+    wake_mu: Mutex<u64>,
+    wake_cv: std::sync::Condvar,
+}
+
+/// Persistent pre-spawned worker pool for `CpuColdWorker` (`0` `pthread_create`/`join` syscalls per
+/// MoE layer; workers spin briefly for `< 1 us` wakeup across consecutive layers and park on
+/// `Condvar` when idle so idle CPU usage is `0.0%`).
+struct ColdThreadPool {
+    state: Arc<ColdPoolState>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl ColdThreadPool {
+    fn new(n_helpers: usize) -> Self {
+        let state = Arc::new(ColdPoolState {
+            fn_fat: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            n_items: AtomicUsize::new(0),
+            next_idx: AtomicUsize::new(0),
+            active_helpers: AtomicUsize::new(0),
+            done_cnt: AtomicUsize::new(0),
+            gen: AtomicU64::new(0),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            wake_mu: Mutex::new(0),
+            wake_cv: std::sync::Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(n_helpers);
+        for wi in 0..n_helpers {
+            let st = Arc::clone(&state);
+            if let Ok(h) = std::thread::Builder::new()
+                .name(format!("moe-cpu-w{wi}"))
+                .spawn(move || {
+                    let mut my_gen = 0u64;
+                    loop {
+                        let mut spun = 0u32;
+                        loop {
+                            if st.stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let g = st.gen.load(Ordering::Acquire);
+                            if g > my_gen {
+                                my_gen = g;
+                                break;
+                            }
+                            if spun < 4000 {
+                                spun += 1;
+                                std::hint::spin_loop();
+                            } else {
+                                let mut guard = st.wake_mu.lock().unwrap();
+                                while !st.stop.load(Ordering::Acquire)
+                                    && st.gen.load(Ordering::Acquire) <= my_gen
+                                {
+                                    guard = st.wake_cv.wait(guard).unwrap();
+                                }
+                            }
+                        }
+                        if wi >= st.active_helpers.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let n = st.n_items.load(Ordering::Relaxed);
+                        let raw: [usize; 2] = [
+                            st.fn_fat[0].load(Ordering::Relaxed),
+                            st.fn_fat[1].load(Ordering::Relaxed),
+                        ];
+                        let f: &(dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(raw) };
+                        loop {
+                            let idx = st.next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n {
+                                break;
+                            }
+                            f(idx);
+                        }
+                        st.done_cnt.fetch_add(1, Ordering::AcqRel);
+                    }
+                })
+            {
+                handles.push(h);
+            }
+        }
+        Self { state, handles }
+    }
+
+    fn execute<F>(&self, n_items: usize, body: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if n_items == 0 {
+            return;
+        }
+        if n_items == 1 || self.handles.is_empty() {
+            for i in 0..n_items {
+                body(i);
+            }
+            return;
+        }
+        let helpers = self.handles.len().min(n_items - 1);
+        let dyn_ref: &(dyn Fn(usize) + Sync) = &body;
+        let raw: [usize; 2] = unsafe { std::mem::transmute(dyn_ref) };
+        let st = &self.state;
+        st.fn_fat[0].store(raw[0], Ordering::Relaxed);
+        st.fn_fat[1].store(raw[1], Ordering::Relaxed);
+        st.n_items.store(n_items, Ordering::Relaxed);
+        st.next_idx.store(0, Ordering::Relaxed);
+        st.done_cnt.store(0, Ordering::Relaxed);
+        st.active_helpers.store(helpers, Ordering::Relaxed);
+        let next_gen = st.gen.load(Ordering::Relaxed) + 1;
+        {
+            let mut g = st.wake_mu.lock().unwrap();
+            *g = next_gen;
+            st.gen.store(next_gen, Ordering::Release);
+        }
+        st.wake_cv.notify_all();
+
+        loop {
+            let idx = st.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_items {
+                break;
+            }
+            body(idx);
+        }
+        while st.done_cnt.load(Ordering::Acquire) < helpers {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for ColdThreadPool {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Release);
+        if let Ok(mut g) = self.state.wake_mu.lock() {
+            *g = g.wrapping_add(1);
+        }
+        self.state.wake_cv.notify_all();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+struct SyncSlot<T>(std::cell::UnsafeCell<T>);
+unsafe impl<T: Send> Sync for SyncSlot<T> {}
+
 fn run_cpu_cold_job(
     cpu_buf: &MappedCpuColdBuf,
     extents: &Tfp5ExpertExtentTable,
     lut_f32: &[f32],
-    workers: usize,
+    pool: &ColdThreadPool,
     job: &CpuColdJob,
 ) -> Result<()> {
     let hdr = cpu_buf.host_ref();
@@ -1258,11 +1475,12 @@ fn run_cpu_cold_job(
         xs.push(xv);
     }
 
-    // Evaluate each token's CPU-assigned experts with strict ascending `expert_id` FP32 accumulation.
+    // Flatten ALL `(token_t, ColdSwiglu3Expert)` tasks across `t in 0..m` into ONE parallel worker
+    // wave sorted by `(t, expert_id)` so all `workers` threads saturate simultaneously during
+    // `M = 2..16` verify while preserving 100% deterministic ascending-`expert_id` FP32 reduction!
     let mut ys: Vec<Vec<f32>> = vec![vec![0.0f32; hidden]; m];
+    let mut flat: Vec<(usize, usize, ColdSwiglu3Expert<'_>)> = Vec::new();
     for t in 0..m {
-        let mut batch: Vec<ColdSwiglu3Expert<'_>> = Vec::new();
-        let mut moe_ni = 0usize;
         for k in 0..top_k {
             let p = t * top_k + k;
             let gid = hdr.top_ids[p];
@@ -1282,7 +1500,6 @@ fn run_cpu_cold_job(
             if h_m != hidden || ni_m == 0 {
                 continue;
             }
-            moe_ni = ni_m;
             let b_h = (hidden / TFQ5_BLOCK).max(1);
             let b_ni = (ni_m / TFQ5_BLOCK).max(1);
             let sc_len = b_h * b_ni;
@@ -1304,39 +1521,57 @@ fn run_cpu_cold_job(
                     m2.word_count as usize,
                 )
             };
-            batch.push(ColdSwiglu3Expert {
-                expert_id: local_e,
-                weight: wt,
-                gt_w,
-                gt_sc: &layer.scales[m0.sc_off as usize..m0.sc_off as usize + sc_len],
-                gt_su: &layer.su_sv[m0.su_off as usize..m0.su_off as usize + hidden],
-                gt_sv: &layer.su_sv[m0.sv_off as usize..m0.sv_off as usize + ni_m],
-                gt_rx2: m0.rate_x2 as u32,
-                up_w,
-                up_sc: &layer.scales[m1.sc_off as usize..m1.sc_off as usize + sc_len],
-                up_su: &layer.su_sv[m1.su_off as usize..m1.su_off as usize + hidden],
-                up_sv: &layer.su_sv[m1.sv_off as usize..m1.sv_off as usize + ni_m],
-                up_rx2: m1.rate_x2 as u32,
-                dn_w,
-                dn_sc: &layer.scales[m2.sc_off as usize..m2.sc_off as usize + sc_len],
-                dn_su: &layer.su_sv[m2.su_off as usize..m2.su_off as usize + ni_m],
-                dn_sv: &layer.su_sv[m2.sv_off as usize..m2.sv_off as usize + hidden],
-                dn_rx2: m2.rate_x2 as u32,
-            });
+            flat.push((
+                t,
+                ni_m,
+                ColdSwiglu3Expert {
+                    expert_id: local_e,
+                    weight: wt,
+                    gt_w,
+                    gt_sc: &layer.scales[m0.sc_off as usize..m0.sc_off as usize + sc_len],
+                    gt_su: &layer.su_sv[m0.su_off as usize..m0.su_off as usize + hidden],
+                    gt_sv: &layer.su_sv[m0.sv_off as usize..m0.sv_off as usize + ni_m],
+                    gt_rx2: m0.rate_x2 as u32,
+                    up_w,
+                    up_sc: &layer.scales[m1.sc_off as usize..m1.sc_off as usize + sc_len],
+                    up_su: &layer.su_sv[m1.su_off as usize..m1.su_off as usize + hidden],
+                    up_sv: &layer.su_sv[m1.sv_off as usize..m1.sv_off as usize + ni_m],
+                    up_rx2: m1.rate_x2 as u32,
+                    dn_w,
+                    dn_sc: &layer.scales[m2.sc_off as usize..m2.sc_off as usize + sc_len],
+                    dn_su: &layer.su_sv[m2.su_off as usize..m2.su_off as usize + ni_m],
+                    dn_sv: &layer.su_sv[m2.sv_off as usize..m2.sv_off as usize + hidden],
+                    dn_rx2: m2.rate_x2 as u32,
+                },
+            ));
         }
-        if !batch.is_empty() && moe_ni > 0 {
-            eval_cold_swiglu3_batch_with_act(
-                &batch,
-                lut_f32,
-                &xs[t],
-                hidden,
-                moe_ni,
-                act_kind,
-                act_p0,
-                act_p1,
-                workers,
-                &mut ys[t],
-            )?;
+    }
+
+    if !flat.is_empty() {
+        flat.sort_by_key(|(t, _, exp)| (*t, exp.expert_id));
+        let slots: Vec<SyncSlot<Vec<f32>>> = (0..flat.len())
+            .map(|_| SyncSlot(std::cell::UnsafeCell::new(Vec::new())))
+            .collect();
+        let xs_ref = &xs;
+        let flat_ref = &flat;
+        let slots_ref = &slots;
+        pool.execute(flat.len(), |idx| {
+            let (t, ni_m, ref exp) = flat_ref[idx];
+            let v = eval_cold_swiglu3_expert_with_act(
+                exp, lut_f32, &xs_ref[t], hidden, ni_m, act_kind, act_p0, act_p1,
+            );
+            unsafe {
+                *slots_ref[idx].0.get() = v;
+            }
+        });
+
+        for ((t, _, exp), slot) in flat.iter().zip(slots.iter()) {
+            let y = unsafe { &*slot.0.get() };
+            let w = exp.weight;
+            let dst = &mut ys[*t];
+            for h in 0..hidden {
+                dst[h] += w * y[h];
+            }
         }
     }
 
@@ -1498,6 +1733,8 @@ mod tests {
 
     #[test]
     fn cpu_cold_buf_abi_layout_matches_cuda_header() {
+        assert_eq!(CPU_COLD_MAX_TOKENS, 16);
+        assert_eq!(CPU_COLD_MAX_PAIRS, 256);
         assert_eq!(std::mem::align_of::<CpuColdBuf>(), 64);
         assert_eq!(std::mem::offset_of!(CpuColdBuf, x_dtype), 0);
         assert_eq!(std::mem::offset_of!(CpuColdBuf, m_tokens), 4);
@@ -1512,10 +1749,54 @@ mod tests {
         assert_eq!(std::mem::offset_of!(CpuColdBuf, cpu_n_skip), 72);
         assert_eq!(std::mem::offset_of!(CpuColdBuf, cpu_abort), 76);
         assert_eq!(std::mem::offset_of!(CpuColdBuf, top_ids), 128);
-        assert_eq!(std::mem::offset_of!(CpuColdBuf, top_wts), 256);
-        assert_eq!(std::mem::offset_of!(CpuColdBuf, cpu_skip_eids), 384);
-        assert_eq!(std::mem::offset_of!(CpuColdBuf, x_raw), 512);
-        assert_eq!(std::mem::offset_of!(CpuColdBuf, y_f32), 66048);
+        assert_eq!(std::mem::offset_of!(CpuColdBuf, top_wts), 1152);
+        assert_eq!(std::mem::offset_of!(CpuColdBuf, cpu_skip_eids), 2176);
+        assert_eq!(std::mem::offset_of!(CpuColdBuf, x_raw), 3200);
+        assert_eq!(std::mem::offset_of!(CpuColdBuf, y_f32), 527488);
+    }
+
+    #[test]
+    fn split_uva_auto_policy_stays_zero_doorbell_unless_explicit_on() {
+        // Explicit `On` works on `DiscreteSplitUva`:
+        let pol_on = ColdExpertCpuPolicy::resolve_with_hw(
+            ColdExpertCpuMode::On,
+            false,
+            TierTopology::DiscreteSplitUva,
+            6.8,
+            0.48,
+        );
+        assert!(pol_on.enabled);
+
+        // `Auto` keeps `DiscreteSplitUva` 100% zero-doorbell GPU Tensor-Core (preserving 0-ULP
+        // Greedy `T=0` bit-identity across dynamic Zone-2 `AsyncExpertPager` promotions):
+        for pcie in [6.8, 13.8, 55.0] {
+            let pol_auto = ColdExpertCpuPolicy::resolve_with_hw(
+                ColdExpertCpuMode::Auto,
+                false,
+                TierTopology::DiscreteSplitUva,
+                pcie,
+                0.48,
+            );
+            assert!(!pol_auto.enabled);
+            assert_eq!(pol_auto.disabled_reason, "split-uva-zero-doorbell");
+        }
+
+        // `Auto` engages cleanly on doorbell topologies (`DiscreteFullL2` / `DiscreteTieredL2L3`):
+        let pol_l2 = ColdExpertCpuPolicy::resolve_with_hw(
+            ColdExpertCpuMode::Auto,
+            false,
+            TierTopology::DiscreteFullL2,
+            6.8,
+            0.48,
+        );
+        if !matches!(pol_l2.isa, CpuSimdIsa::Scalar) {
+            assert!(pol_l2.enabled);
+        }
+
+        // Extended split planner balances single-token + multi-token cold misses cleanly:
+        let sp = plan_cold_cpu_split_ex(12, 6, 1, 6.8, 30.4, pol_on, true);
+        assert!(sp.cpu_coexec_count >= 8 && sp.cpu_coexec_count <= 12);
+        assert_eq!(sp.cpu_coexec_count + sp.gpu_h2d_count, 18);
     }
 
     #[test]

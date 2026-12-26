@@ -619,6 +619,15 @@ impl Hy4Weights {
                         m.w3_sv = dev.htod_sync_copy(&meta.up_sv)?;
                         m.w2_w = WeightBuf::upload(dev, None, &[0u32])?;
                         m.w2_word_offs = dev.htod_sync_copy(&meta.dn_word_offs)?;
+                        {
+                            use cudarc::driver::DevicePtr;
+                            mgr.bind_layer_word_offs(
+                                meta.tier_pos,
+                                *m.w1_word_offs.device_ptr(),
+                                *m.w3_word_offs.device_ptr(),
+                                *m.w2_word_offs.device_ptr(),
+                            );
+                        }
                         m.w2_rx2 = dev.htod_sync_copy(&meta.dn_rx2)?;
                         m.w2_scales = dev.htod_sync_copy(&meta.dn_sc)?;
                         m.w2_su = dev.htod_sync_copy(&meta.dn_su)?;

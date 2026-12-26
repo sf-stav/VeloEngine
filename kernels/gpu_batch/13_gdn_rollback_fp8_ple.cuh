@@ -4670,6 +4670,222 @@ extern "C" __global__ void ple_gather_rows_b(unsigned char* stage, const unsigne
     dst[w] = src[w];
 }
 
+// Mapped host-device PLE SSD / pageable Host-RAM doorbell (sizeof == 16512 B, followed immediately
+// at byte 16512 by `unsigned int resp_u32[]`). Enables 100% CUDA-graph capture of decode and
+// speculative verify (`n <= MAX_VERIFY = 128`, `nrec <= 2048`) when PLE is SSD-offloaded.
+// When `cache_dev_ptr != 0` (`cache_set_mask = num_sets - 1 > 0`), checks a zero-copy `DEVICEMAP`
+// 4-way set-associative Host-RAM row cache directly on GPU and skips waking the CPU doorbell thread
+// completely whenever all `nrec` records hit in cache!
+struct __align__(64) PleSsdDoorbell {
+    // Cacheline 0 (bytes 0..64): GPU -> Host request + static GPU-direct row-cache config
+    unsigned long long req_seq;
+    unsigned long long gpu_seq;
+    unsigned int       n_req;
+    unsigned int       rec_bytes;
+    unsigned long long cache_dev_ptr;
+    unsigned int       cache_set_mask;
+    unsigned int       cache_entry_u32;
+    unsigned int       pad0[6];
+
+    // Cacheline 1 (bytes 64..128): Host -> GPU reply
+    unsigned long long ack_seq;
+    unsigned int       abort_flag;
+    unsigned int       pad1[13];
+
+    // Payload 0 (bytes 128..16512): requested 64-bit PLE row IDs (up to 2048 records)
+    long long          req_ids[2048];
+};
+
+__device__ __forceinline__ unsigned int ple_ssd_cache_set(
+    unsigned long long r,
+    unsigned int set_mask)
+{
+    unsigned long long h = r * 0x9E3779B97F4A7C15ull;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    h = h ^ (h >> 31);
+    return static_cast<unsigned int>(h) & set_mask;
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void ple_ssd_doorbell_b(
+    PleSsdDoorbell* __restrict__ db,
+    unsigned char* __restrict__ dst_dev,
+    const long long* __restrict__ ids_dev,
+    int nrec,
+    int rec_bytes)
+{
+    __shared__ unsigned long long s_seq;
+    __shared__ int s_miss_cnt;
+    __shared__ unsigned short s_miss_rec[2048];
+
+    const unsigned int tid = threadIdx.x;
+    if (nrec <= 0 || nrec > 2048 || rec_bytes <= 0) return;
+
+    const unsigned long long c_ptr = db->cache_dev_ptr;
+    const unsigned int c_mask = db->cache_set_mask;
+    const unsigned int c_entry_u32 = db->cache_entry_u32;
+    const int rec_u32 = rec_bytes >> 2;
+    unsigned int* dst32 = reinterpret_cast<unsigned int*>(dst_dev);
+    const bool use_cache = (c_ptr != 0ull) && (c_mask != 0u) && ((rec_bytes & 3) == 0)
+                           && (c_entry_u32 >= static_cast<unsigned int>(2 + rec_u32));
+
+    if (use_cache) {
+        if (tid == 0u) {
+            s_miss_cnt = 0;
+        }
+        __syncthreads();
+
+        const unsigned int* cache_u32 = reinterpret_cast<const unsigned int*>(c_ptr);
+        const unsigned int lane16 = tid & 15u;
+        const unsigned int half_shift = tid & 16u;
+        const unsigned int sub_mask = 0x0000FFFFu << half_shift;
+
+        // 16 half-warps (16 lanes each) check 4 ways in parallel and copy 72–320 B hits coalesced.
+        for (int i = static_cast<int>(tid >> 4); i < nrec; i += 16) {
+            const long long r_i64 = ids_dev[i];
+            const unsigned long long r_u64 = static_cast<unsigned long long>(r_i64);
+            const unsigned int set_idx = ple_ssd_cache_set(r_u64, c_mask);
+            const unsigned int* set_base =
+                cache_u32 + (static_cast<unsigned long long>(set_idx) * 4ull) * c_entry_u32;
+
+            bool way_match = false;
+            if (r_i64 >= 0 && lane16 < 4u) {
+                const long long* tag_ptr = reinterpret_cast<const long long*>(
+                    set_base + static_cast<unsigned long long>(lane16) * c_entry_u32);
+                way_match = (*tag_ptr == (r_i64 + 1ll));
+            }
+            const unsigned int hit_bits = (__ballot_sync(sub_mask, way_match) >> half_shift);
+            if (hit_bits != 0u) {
+                const int hit_way = __ffs(hit_bits) - 1;
+                const unsigned int* src_u32 =
+                    set_base + static_cast<unsigned long long>(hit_way) * c_entry_u32 + 2u;
+                unsigned int* out_u32 = dst32 + static_cast<unsigned long long>(i) * rec_u32;
+                for (int w = static_cast<int>(lane16); w < rec_u32; w += 16) {
+                    out_u32[w] = src_u32[w];
+                }
+            } else if (lane16 == 0u) {
+                const int m = atomicAdd(&s_miss_cnt, 1);
+                s_miss_rec[m] = static_cast<unsigned short>(i);
+                asm volatile("st.release.sys.global.u64 [%0], %1;"
+                             :: "l"(&db->req_ids[m]), "l"(r_u64) : "memory");
+            }
+        }
+        __syncthreads();
+
+        const int miss_cnt = s_miss_cnt;
+        if (miss_cnt == 0) {
+            if (tid == 0u) {
+                __threadfence();
+            }
+            return;
+        }
+
+        if (tid == 0u) {
+            const unsigned int nr_u = static_cast<unsigned int>(miss_cnt);
+            const unsigned int rb_u = static_cast<unsigned int>(rec_bytes);
+            asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(&db->n_req), "r"(nr_u) : "memory");
+            asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(&db->rec_bytes), "r"(rb_u) : "memory");
+            const unsigned long long next_seq = db->gpu_seq + 1ull;
+            db->gpu_seq = next_seq;
+            s_seq = next_seq;
+            asm volatile("st.release.sys.global.u64 [%0], %1;"
+                         :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+            for (;;) {
+                unsigned long long ack = 0ull;
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+                if (ack >= next_seq) break;
+                unsigned int ab = 0u;
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+                if (ab != 0u) break;
+                __nanosleep(64);
+            }
+        }
+        __syncthreads();
+
+        unsigned long long ack_vis = 0ull;
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                     : "=l"(ack_vis) : "l"(&db->ack_seq) : "memory");
+        (void)ack_vis;
+        (void)s_seq;
+
+        const unsigned int* resp_u32 = reinterpret_cast<const unsigned int*>(
+            reinterpret_cast<const unsigned char*>(db) + 16512);
+        for (int m = static_cast<int>(tid >> 4); m < miss_cnt; m += 16) {
+            const unsigned int dst_rec = static_cast<unsigned int>(s_miss_rec[m]);
+            const unsigned int* src_m = resp_u32 + static_cast<unsigned long long>(m) * rec_u32;
+            unsigned int* out_m = dst32 + static_cast<unsigned long long>(dst_rec) * rec_u32;
+            for (int w = static_cast<int>(lane16); w < rec_u32; w += 16) {
+                unsigned int v;
+                asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                             : "=r"(v) : "l"(src_m + w) : "memory");
+                out_m[w] = v;
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            __threadfence();
+        }
+        return;
+    }
+
+    for (int i = (int)tid; i < nrec; i += 256) {
+        const unsigned long long r = (unsigned long long)ids_dev[i];
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_ids[i]), "l"(r) : "memory");
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const unsigned int nr_u = (unsigned int)nrec;
+        const unsigned int rb_u = (unsigned int)rec_bytes;
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(&db->n_req), "r"(nr_u) : "memory");
+        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(&db->rec_bytes), "r"(rb_u) : "memory");
+        const unsigned long long next_seq = db->gpu_seq + 1ull;
+        db->gpu_seq = next_seq;
+        s_seq = next_seq;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+                     :: "l"(&db->req_seq), "l"(next_seq) : "memory");
+
+        for (;;) {
+            unsigned long long ack = 0ull;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(ack) : "l"(&db->ack_seq) : "memory");
+            if (ack >= next_seq) break;
+            unsigned int ab = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(ab) : "l"(&db->abort_flag) : "memory");
+            if (ab != 0u) break;
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+
+    // Establish a per-thread system-scope acquire edge with the host worker's release of `ack_seq`
+    // before reading `resp_u32` at byte offset 16512.
+    unsigned long long ack_vis = 0ull;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                 : "=l"(ack_vis) : "l"(&db->ack_seq) : "memory");
+    (void)ack_vis;
+    (void)s_seq;
+
+    const unsigned int* resp_u32 = reinterpret_cast<const unsigned int*>(
+        reinterpret_cast<const unsigned char*>(db) + 16512);
+    const int total_u32 = (nrec * rec_bytes) >> 2;
+    for (int w = (int)tid; w < total_u32; w += 256) {
+        unsigned int v;
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                     : "=r"(v) : "l"(resp_u32 + w) : "memory");
+        dst32[w] = v;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence();
+    }
+}
+
 __device__ __forceinline__ float ple_e4m3(unsigned char b) {
     float sign = (b & 0x80) ? -1.0f : 1.0f;
     int exp = (b >> 3) & 0x0F;

@@ -373,38 +373,97 @@ pub struct NcDf2Shard {
 }
 
 impl NcDf2Shard {
+    /// Shard DFlash2 / DWarp attention heads (`nh`, `nkv`) and MLP intermediate (`di`) across
+    /// arbitrary `TP in {1, 2, 3, 4, 6, 8}`, including `KV=2` (`ST-SPEC-054`). Each rank owns a
+    /// contiguous Q slice entirely within one KV group when `world >= nkv` (`nkv_local = 1`),
+    /// preserving exact integer GQA `nh_local / nkv_local` with zero full-backbone replication.
     pub fn compute(cfg: &NemoChonkDFlash2Config, rank: usize, world: usize) -> Self {
-        let can_shard = world > 1
-            && world.is_power_of_two()
-            && cfg.num_attention_heads % world == 0
-            && cfg.num_key_value_heads % world == 0
-            && cfg.intermediate_size % world == 0;
-        if !can_shard {
+        let nh_tot = cfg.num_attention_heads;
+        let nkv_tot = cfg.num_key_value_heads;
+        let di_tot = cfg.intermediate_size;
+        if world <= 1 || di_tot < world * 16 {
             return Self {
                 rank,
                 world,
                 backbone_sharded: false,
-                nh: cfg.num_attention_heads,
-                nkv: cfg.num_key_value_heads,
+                nh: nh_tot,
+                nkv: nkv_tot,
                 h0: 0,
                 kv0: 0,
                 d0: 0,
-                d1: cfg.intermediate_size,
+                d1: di_tot,
             };
         }
-        let nh = cfg.num_attention_heads / world;
-        let nkv = cfg.num_key_value_heads / world;
-        let di = cfg.intermediate_size / world;
+
+        // Standard exact power-of-two / uniform split when both `nh` and `nkv` divide cleanly.
+        if nh_tot % world == 0 && nkv_tot % world == 0 && di_tot % world == 0 {
+            let nh = nh_tot / world;
+            let nkv = nkv_tot / world;
+            let di = di_tot / world;
+            return Self {
+                rank,
+                world,
+                backbone_sharded: true,
+                nh,
+                nkv,
+                h0: rank * nh,
+                kv0: rank * nkv,
+                d0: rank * di,
+                d1: (rank + 1) * di,
+            };
+        }
+
+        // Generalized KV=2 / GQA head-group sharding across TP={3,4,6,8}:
+        // map ranks onto KV groups so no rank straddles two KV heads (`nkv_loc = 1`, exact GQA!).
+        let can_group_kv = nkv_tot > 0
+            && nh_tot % nkv_tot == 0
+            && world >= nkv_tot
+            && (world % nkv_tot == 0 || (world == 3 && nkv_tot == 2 && (nh_tot / nkv_tot) % 2 == 0));
+        let (d0, d1) = crate::tp_xport::row_block(di_tot / 16, rank, world);
+        let d0 = d0 * 16;
+        let d1 = d1 * 16;
+        if can_group_kv && d1 > d0 {
+            let q_per_kv = nh_tot / nkv_tot;
+            let (h0, nh, kv0) = if world % nkv_tot == 0 {
+                let rpk = world / nkv_tot;
+                let g = rank / rpk;
+                let sub = rank % rpk;
+                let (qh0, qh1) = crate::tp_xport::row_block(q_per_kv, sub, rpk);
+                (g * q_per_kv + qh0, qh1 - qh0, g)
+            } else {
+                // `world == 3, nkv_tot == 2`: rank 0 owns KV group 0; ranks 1..2 split KV group 1.
+                if rank == 0 {
+                    (0, q_per_kv, 0)
+                } else {
+                    let half = q_per_kv / 2;
+                    (q_per_kv + (rank - 1) * half, half, 1)
+                }
+            };
+            if nh >= 1 {
+                return Self {
+                    rank,
+                    world,
+                    backbone_sharded: true,
+                    nh,
+                    nkv: 1,
+                    h0,
+                    kv0,
+                    d0,
+                    d1,
+                };
+            }
+        }
+
         Self {
             rank,
             world,
-            backbone_sharded: true,
-            nh,
-            nkv,
-            h0: rank * nh,
-            kv0: rank * nkv,
-            d0: rank * di,
-            d1: (rank + 1) * di,
+            backbone_sharded: false,
+            nh: nh_tot,
+            nkv: nkv_tot,
+            h0: 0,
+            kv0: 0,
+            d0: 0,
+            d1: di_tot,
         }
     }
 
@@ -554,6 +613,9 @@ pub struct Df2Work {
     pub ctx_th: CudaSlice<u16>,
     pub ctx_kv: CudaSlice<u16>,
     pub d_ctx_p0: CudaSlice<i32>,
+    pub b_row_lane: CudaSlice<i32>,
+    pub b_row_pos: CudaSlice<i32>,
+    pub b_lane_caps: CudaSlice<i32>,
     pub d_blk_ids: CudaSlice<u32>,
     pub d_meta: CudaSlice<u32>,
     pub d_lane_p0: CudaSlice<u32>,
@@ -586,6 +648,7 @@ pub struct Df2Work {
     pub top_vals: CudaSlice<f32>,
     pub top_ids: CudaSlice<i32>,
     pub tp_ag: CudaSlice<f32>,
+    pub d_oov_rows: CudaSlice<i32>,
     pub out_toks: CudaSlice<u32>,
     pub out_cands: CudaSlice<u32>,
     pub out_q: CudaSlice<f32>,
@@ -617,6 +680,9 @@ pub struct Df2Work {
     pub d_confs: CudaSlice<f32>,
     pub d_lt_xproj: CudaSlice<f32>,
     pub d_lt_xstats: CudaSlice<f32>,
+    pub rec_gi_f32: CudaSlice<f32>,
+    pub rec_s_root: CudaSlice<f32>,
+    pub rec_ptrs: CudaSlice<u64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -664,6 +730,164 @@ pub struct DWarpV25Dev {
     pub litetree: Option<LiteTreeDev>,
 }
 
+/// Device buffers for `ST-SPEC-060` shortlist-restricted gated recurrent selector sidecar
+/// (`rec_shortlist_head.safetensors`, `--df2-rec-head auto|on|off`, `--df2-rec-head-path`).
+pub struct NcRecShortlistDev {
+    pub rank: usize,
+    pub hidden: usize,
+    pub vocab: usize,
+    pub additive: bool,
+    pub w_gi_u: CudaSlice<u16>,
+    pub b_gi: CudaSlice<f32>,
+    pub tok_gi_fp8: CudaSlice<u8>,
+    pub tok_gi_scale: CudaSlice<f32>,
+    pub tok_out_fp8: CudaSlice<u8>,
+    pub tok_out_scale: CudaSlice<f32>,
+    pub device_bytes: u64,
+}
+
+#[derive(Debug)]
+struct ParsedRecShortlistHost {
+    additive: bool,
+    w_gi_u: Vec<u16>,
+    b_gi: Vec<f32>,
+    tok_gi_fp8: Vec<u8>,
+    tok_gi_scale: Vec<f32>,
+    tok_out_fp8: Vec<u8>,
+    tok_out_scale: Vec<f32>,
+}
+
+fn read_rec_sidecar_from_reader<R: std::io::Read + std::io::Seek>(
+    mut fh: R,
+    h: usize,
+    v: usize,
+) -> Result<ParsedRecShortlistHost> {
+    let mut hlen_b = [0u8; 8];
+    fh.read_exact(&mut hlen_b).context("read rec sidecar header len")?;
+    let hlen = u64::from_le_bytes(hlen_b);
+    ensure!(hlen > 0 && hlen <= (64 << 20), "invalid rec sidecar header len {hlen}");
+    let mut hbuf = vec![0u8; hlen as usize];
+    fh.read_exact(&mut hbuf).context("read rec sidecar header")?;
+    let hj: serde_json::Value = serde_json::from_slice(&hbuf).context("parse rec sidecar header json")?;
+    let hmap = hj.as_object().context("rec sidecar header not a JSON object")?;
+    let data_start = 8u64 + hlen;
+
+    let mut read_tensor = |name: &str, allowed: &[&str], exp_shape: &[usize]| -> Result<Vec<u8>> {
+        let entry = hmap.get(name).with_context(|| format!("rec sidecar missing tensor {name}"))?;
+        let dtype = entry["dtype"].as_str().unwrap_or("");
+        ensure!(
+            allowed.contains(&dtype),
+            "rec sidecar {name}: expected dtype in {allowed:?}, got {dtype:?}"
+        );
+        let shape: Vec<usize> = entry["shape"]
+            .as_array()
+            .context("rec sidecar shape array")?
+            .iter()
+            .map(|x| x.as_u64().unwrap_or(0) as usize)
+            .collect();
+        ensure!(
+            shape.as_slice() == exp_shape,
+            "rec sidecar {name}: expected shape {exp_shape:?}, got {shape:?}"
+        );
+        let offs = entry["data_offsets"].as_array().context("rec sidecar data_offsets")?;
+        let o0 = offs[0].as_u64().context("rec sidecar offset 0")?;
+        let o1 = offs[1].as_u64().context("rec sidecar offset 1")?;
+        ensure!(o1 >= o0, "rec sidecar {name}: invalid offsets [{o0}, {o1})");
+        fh.seek(std::io::SeekFrom::Start(data_start + o0))?;
+        let mut buf = vec![0u8; (o1 - o0) as usize];
+        fh.read_exact(&mut buf).with_context(|| format!("read rec sidecar {name}"))?;
+        Ok(buf)
+    };
+
+    let meta_b = read_tensor("rec_meta", &["I32"], &[4])?;
+    ensure!(meta_b.len() == 16, "bad rec_meta byte len");
+    let meta = [
+        i32::from_le_bytes(meta_b[0..4].try_into().unwrap()),
+        i32::from_le_bytes(meta_b[4..8].try_into().unwrap()),
+        i32::from_le_bytes(meta_b[8..12].try_into().unwrap()),
+        i32::from_le_bytes(meta_b[12..16].try_into().unwrap()),
+    ];
+    ensure!(meta[0] == 1, "unsupported rec_meta version {}", meta[0]);
+    ensure!(meta[1] == 256, "rec_shortlist rank must be 256, got {}", meta[1]);
+    ensure!(meta[3] as usize == h, "rec_shortlist hidden {} != draft hidden {h}", meta[3]);
+    let additive = meta[2] != 0;
+
+    let to_u16 = |raw: Vec<u8>| -> Vec<u16> {
+        raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    };
+    let to_f32 = |raw: Vec<u8>| -> Vec<f32> {
+        raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+
+    Ok(ParsedRecShortlistHost {
+        additive,
+        w_gi_u: to_u16(read_tensor("w_gi_u", &["BF16"], &[512, h])?),
+        b_gi: to_f32(read_tensor("b_gi", &["F32"], &[512])?),
+        tok_gi_fp8: read_tensor("tok_gi_fp8", &["F8_E4M3", "U8"], &[v, 512])?,
+        tok_gi_scale: to_f32(read_tensor("tok_gi_scale", &["F32"], &[v, 2])?),
+        tok_out_fp8: read_tensor("tok_out_fp8", &["F8_E4M3", "U8"], &[v, 256])?,
+        tok_out_scale: to_f32(read_tensor("tok_out_scale", &["F32"], &[v])?),
+    })
+}
+
+fn load_nc_rec_shortlist_sidecar(
+    dev: &Arc<CudaDevice>,
+    draft_dir: &Path,
+    h: usize,
+    v: usize,
+) -> Result<Option<NcRecShortlistDev>> {
+    let mode = crate::opts::var(crate::opt!("df2-rec-head")).unwrap_or_else(|_| "auto".to_string());
+    if mode.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let explicit = crate::opts::var(crate::opt!("df2-rec-head-path"))
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s != "unset");
+    let path = match explicit {
+        Some(p) => std::path::PathBuf::from(p),
+        None => draft_dir.join("rec_shortlist_head.safetensors"),
+    };
+    if !path.exists() {
+        if mode.eq_ignore_ascii_case("on") {
+            anyhow::bail!("--df2-rec-head on: sidecar not found at {}", path.display());
+        }
+        return Ok(None);
+    }
+    let fh = std::fs::File::open(&path)
+        .with_context(|| format!("open nemochonk recurrent sidecar {}", path.display()))?;
+    let host = read_rec_sidecar_from_reader(fh, h, v)?;
+    let device_bytes = (host.w_gi_u.len() * 2
+        + host.b_gi.len() * 4
+        + host.tok_gi_fp8.len()
+        + host.tok_gi_scale.len() * 4
+        + host.tok_out_fp8.len()
+        + host.tok_out_scale.len() * 4) as u64;
+    let w_gi_u = dev.htod_sync_copy(&host.w_gi_u)?;
+    let b_gi = dev.htod_sync_copy(&host.b_gi)?;
+    let tok_gi_fp8 = dev.htod_sync_copy(&host.tok_gi_fp8)?;
+    let tok_gi_scale = dev.htod_sync_copy(&host.tok_gi_scale)?;
+    let tok_out_fp8 = dev.htod_sync_copy(&host.tok_out_fp8)?;
+    let tok_out_scale = dev.htod_sync_copy(&host.tok_out_scale)?;
+    Ok(Some(NcRecShortlistDev {
+        rank: 256,
+        hidden: h,
+        vocab: v,
+        additive: host.additive,
+        w_gi_u,
+        b_gi,
+        tok_gi_fp8,
+        tok_gi_scale,
+        tok_out_fp8,
+        tok_out_scale,
+        device_bytes,
+    }))
+}
+
+struct CondStream(cudarc::driver::CudaStream);
+// SAFETY: Primary-context `CUstream` handles are thread-safe across `cuStream*` / capture calls.
+unsafe impl Send for CondStream {}
+unsafe impl Sync for CondStream {}
+
 pub struct Df2Draft {
     pub toks: Vec<u32>,
     pub q_cands: Vec<Vec<(u32, f32)>>,
@@ -686,6 +910,7 @@ struct Df2GraphKey {
     n_splits: i32,
     use_schema: bool,
     run_sel_in_graph: bool,
+    tree_cfg: Option<(u8, u8)>,
     use_cand_sel: bool,
     use_full_head: bool,
     has_carry: bool,
@@ -693,11 +918,17 @@ struct Df2GraphKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CommitGraphKey {
-    lane_kc0: u64,
-    lane_kc_full: u64,
-    taps_ptr: u64,
-    rows: usize,
+enum CommitGraphKey {
+    Solo {
+        lane_kc0: u64,
+        lane_kc_full: u64,
+        taps_ptr: u64,
+        rows: usize,
+    },
+    Batched {
+        n_lanes: usize,
+        tot_rows: usize,
+    },
 }
 
 struct Df2GraphExec {
@@ -882,7 +1113,9 @@ pub struct NemoChonkDFlash2 {
     pub inv_freq: CudaSlice<f32>,
     pub layers: Vec<Df2Layer>,
     pub v25: Option<DWarpV25Dev>,
+    pub rec_head: Option<NcRecShortlistDev>,
     pub device_bytes: u64,
+    cond_stream: Option<CondStream>,
     graphs: Mutex<LruGraphCache<Df2GraphKey>>,
     commit_graphs: Mutex<LruGraphCache<CommitGraphKey>>,
 }
@@ -1309,12 +1542,29 @@ impl NemoChonkDFlash2 {
             .collect();
         bytes += (inv_vec.len() * 4) as u64;
         let inv_freq = dev.htod_sync_copy(&inv_vec)?;
+        let rec_head = if rank == 0 {
+            let rh = load_nc_rec_shortlist_sidecar(&dev, &resolved_dir, d, cfg.vocab_size)?;
+            if let Some(ref r) = rh {
+                bytes += r.device_bytes;
+            }
+            rh
+        } else {
+            None
+        };
+        let cond_stream = if graphs_enabled
+            && v25.is_some()
+            && crate::cuda_graph::cond::ConditionalGraphApi::load().is_some()
+        {
+            Some(CondStream(crate::gpu::fork_blocking_stream(&dev)))
+        } else {
+            None
+        };
         idx.evict_all();
 
         if rank == 0 {
             let has_lt = v25.as_ref().and_then(|v| v.litetree.as_ref()).is_some();
             crate::boot_report::notice(&format!(
-                "nemochonk DFlash2 loaded {} ({}L block={}, conv_k={}, top_k={}, tap={}, causal={}, mask_emb={}, ub_scales={}, cs={}, v25={}, lt={}, prot={}, dtype={:?}, tp_shard={} [Q={} KV={} I={}], {:.2} GiB)",
+                "nemochonk DFlash2 loaded {} ({}L block={}, conv_k={}, top_k={}, tap={}, causal={}, mask_emb={}, ub_scales={}, cs={}, v25={}, lt={}, rec={}, prot={}, dtype={:?}, tp_shard={} [Q={} KV={} I={}], {:.2} GiB)",
                 resolved_dir.display(),
                 cfg.num_hidden_layers,
                 cfg.block_size,
@@ -1327,6 +1577,7 @@ impl NemoChonkDFlash2 {
                 use_cand_sel,
                 v25.is_some(),
                 has_lt,
+                rec_head.is_some(),
                 cfg.protected_linears.len(),
                 dense_dtype,
                 shard.backbone_sharded,
@@ -1359,7 +1610,9 @@ impl NemoChonkDFlash2 {
             inv_freq,
             layers,
             v25,
+            rec_head,
             device_bytes: bytes,
+            cond_stream,
             graphs: Mutex::new(LruGraphCache::new(64)),
             commit_graphs: Mutex::new(LruGraphCache::new(64)),
         })
@@ -1379,6 +1632,21 @@ impl NemoChonkDFlash2 {
         }
     }
 
+    #[inline]
+    pub fn has_full_or_linear_layers(&self) -> bool {
+        self.layers.iter().any(|l| l.is_full || l.kv_is_linear)
+    }
+
+    #[inline]
+    pub fn has_rec_head(&self) -> bool {
+        self.rec_head.is_some()
+    }
+
+    #[inline]
+    pub fn tail_ctx_window(&self) -> usize {
+        self.cfg.sliding_window.max(DF2_RING_CAP)
+    }
+
     pub fn new_work(&self, trunk_model: &NemoChonkModelDev, max_ctx_rows: usize) -> Result<Df2Work> {
         let m_ctx = max_ctx_rows.max(NC_MAX_DF2_ROWS);
         let d = self.cfg.hidden_size;
@@ -1395,6 +1663,23 @@ impl NemoChonkDFlash2 {
         let has_v25 = self.v25.is_some();
         let has_lt = self.v25.as_ref().and_then(|v| v.litetree.as_ref()).is_some();
         let lt_h = self.cfg.litetree_mlp_hidden.max(512);
+        let has_rec = self.rec_head.is_some();
+        let rec_gi_f32 = self.dev.alloc_zeros::<f32>(if has_rec { max_rows * 512 } else { 1 })?;
+        let rec_s_root = self.dev.alloc_zeros::<f32>(if has_rec { 8 * 256 } else { 1 })?;
+        let rec_ptrs = if let Some(ref rh) = self.rec_head {
+            self.dev.htod_sync_copy(&[
+                dp(&rec_gi_f32),
+                dp(&rh.tok_gi_fp8),
+                dp(&rh.tok_gi_scale),
+                dp(&rh.tok_out_fp8),
+                dp(&rh.tok_out_scale),
+                dp(&rec_s_root),
+                0u64,
+                0u64,
+            ])?
+        } else {
+            self.dev.alloc_zeros::<u64>(8)?
+        };
         let alloc_u16_v25 = |n: usize| -> Result<CudaSlice<u16>> {
             Ok(self.dev.alloc_zeros::<u16>(if has_v25 { n } else { 1 })?)
         };
@@ -1416,6 +1701,9 @@ impl NemoChonkDFlash2 {
             ctx_th: self.dev.alloc_zeros::<u16>(m_ctx * d)?,
             ctx_kv: self.dev.alloc_zeros::<u16>(m_ctx * 2 * nkv * hd)?,
             d_ctx_p0: self.dev.alloc_zeros::<i32>(1)?,
+            b_row_lane: self.dev.alloc_zeros::<i32>(m_ctx)?,
+            b_row_pos: self.dev.alloc_zeros::<i32>(m_ctx)?,
+            b_lane_caps: self.dev.alloc_zeros::<i32>(nl * max_lanes)?,
             d_blk_ids: self.dev.alloc_zeros::<u32>(max_rows)?,
             d_meta: self.dev.alloc_zeros::<u32>(max_lanes * 16)?,
             d_lane_p0: self.dev.alloc_zeros::<u32>(max_lanes)?,
@@ -1443,11 +1731,12 @@ impl NemoChonkDFlash2 {
             x_mask: self.dev.alloc_zeros::<u16>(max_rows * d)?,
             logits_f32: self.dev.alloc_zeros::<f32>(max_rows * logit_cols)?,
             hp_out: self.dev.alloc_zeros::<f32>(max_rows * self.cfg.selector_rank)?,
-            cand_ids: self.dev.alloc_zeros::<i32>(max_rows * 768)?,
-            cand_vals: self.dev.alloc_zeros::<f32>(max_rows * 768)?,
+            cand_ids: self.dev.alloc_zeros::<i32>(max_rows * 832)?,
+            cand_vals: self.dev.alloc_zeros::<f32>(max_rows * 832)?,
             top_vals: self.dev.alloc_zeros::<f32>(max_rows * DF2_CAND_STRIDE)?,
             top_ids: self.dev.alloc_zeros::<i32>(max_rows * DF2_CAND_STRIDE)?,
             tp_ag: self.dev.alloc_zeros::<f32>(self.shard.world.max(1) * max_rows * DF2_CAND_STRIDE * 2)?,
+            d_oov_rows: self.dev.htod_sync_copy(&vec![-1i32; max_lanes * 64])?,
             out_toks: self.dev.alloc_zeros::<u32>(max_rows)?,
             out_cands: self.dev.alloc_zeros::<u32>(max_rows * DF2_CAND_STRIDE)?,
             out_q: self.dev.alloc_zeros::<f32>(max_rows * DF2_CAND_STRIDE)?,
@@ -1479,6 +1768,9 @@ impl NemoChonkDFlash2 {
             d_confs: alloc_f32_v25(max_rows)?,
             d_lt_xproj: self.dev.alloc_zeros::<f32>(if has_lt { max_rows * lt_h } else { 1 })?,
             d_lt_xstats: self.dev.alloc_zeros::<f32>(if has_lt { max_rows * 2 } else { 1 })?,
+            rec_gi_f32,
+            rec_s_root,
+            rec_ptrs,
         })
     }
 
@@ -1696,9 +1988,14 @@ impl NemoChonkDFlash2 {
             rows.push(ro);
             p0s.push(p0 as i32);
         }
-        k.ptx.htod_async(&nl_ptrs, dp(&dfw.d_nl_ptrs))?;
-        k.ptx.htod_async(&rows, dp(&dfw.d_nl_rows))?;
-        k.ptx.htod_async(&p0s, dp(&dfw.d_nl_p0s))?;
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.d_nl_ptrs), &nl_ptrs)?;
+            up.push_slice(dp(&dfw.d_nl_rows), &rows)?;
+            up.push_slice(dp(&dfw.d_nl_p0s), &p0s)?;
+            up.commit()?;
+        }
         k.launch(
             "nc_df2_extract_nonlocal_dsa",
             (n as u32, 1, 1),
@@ -1768,11 +2065,16 @@ impl NemoChonkDFlash2 {
             return Ok(());
         }
         lane.ensure_capacity(&self.dev, k, p0 + rows)?;
-        k.ptx.htod_async(&[p0 as i32], dp(&dfw.d_ctx_p0))?;
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.d_ctx_p0), &[p0 as i32])?;
+            up.commit()?;
+        }
 
         let can_graph = self.graphs_enabled && rows <= 16;
         let full_ptr = lane.kc.last().map_or(0, dp);
-        let ckey = CommitGraphKey {
+        let ckey = CommitGraphKey::Solo {
             lane_kc0: dp(&lane.kc[0]),
             lane_kc_full: full_ptr,
             taps_ptr,
@@ -1871,43 +2173,140 @@ impl NemoChonkDFlash2 {
 
         let d = self.cfg.hidden_size;
         let nkv = self.shard.nkv;
-        let hd = self.cfg.head_dim;
         let eps = self.cfg.rms_norm_eps;
         let k_tap = self.cfg.tap_concat_dim();
-        let kv_row_bytes = (2 * nkv * hd * 2) as u64;
+        let nl = self.layers.len();
 
-        k.dense_gemm(&self.fc, dp(&dfw.taps_bf16), dp(&dfw.ctx_fc), tot_rows, k_tap)?;
-        k.rmsnorm_bf16(dp(&dfw.ctx_fc), dp(&self.hidden_norm), dp(&dfw.ctx_th), tot_rows, d, eps)?;
-        let kv_base = dp(&dfw.ctx_kv);
-        for (li, lw) in self.layers.iter().enumerate() {
-            k.dense_gemm(&lw.kv_ctx, dp(&dfw.ctx_th), kv_base, tot_rows, d)?;
-            let flags = ((lw.is_full || lw.kv_is_linear) as i32) | ((lw.no_rope as i32) << 1);
-            for &(slot_idx, row_off, rows, p0) in slices {
-                if rows == 0 {
-                    continue;
-                }
+        let active_slices: Vec<(usize, usize, usize, usize)> = slices
+            .iter()
+            .copied()
+            .filter(|&(_, _, rows, _)| rows > 0)
+            .collect();
+        let n_lanes = active_slices.len();
+        if n_lanes > NC_MAX_DF2_LANES {
+            let base = dp(&dfw.taps_bf16);
+            for &(slot_idx, row_off, rows, p0) in &active_slices {
+                let lane = slots[slot_idx].as_mut().unwrap();
+                self.commit_ctx_from_ptr(k, dfw, lane, base + (row_off as u64) * tap_stride, rows, p0)?;
+            }
+            return Ok(());
+        }
+
+        let mut row_lane = Vec::with_capacity(tot_rows);
+        let mut row_pos = Vec::with_capacity(tot_rows);
+        let mut lane_caps = Vec::with_capacity(nl * n_lanes);
+        let mut kc_ptrs = Vec::with_capacity(nl * n_lanes);
+        let mut vc_ptrs = Vec::with_capacity(nl * n_lanes);
+        for (lb, &(_, _, rows, p0)) in active_slices.iter().enumerate() {
+            for r in 0..rows {
+                row_lane.push(lb as i32);
+                row_pos.push((p0 + r) as i32);
+            }
+        }
+        for li in 0..nl {
+            for &(slot_idx, _, _, _) in &active_slices {
                 let lane = slots[slot_idx].as_ref().unwrap();
-                let src_ptr = kv_base + (row_off as u64) * kv_row_bytes;
+                kc_ptrs.push(dp(&lane.kc[li]));
+                vc_ptrs.push(dp(&lane.vc[li]));
+                lane_caps.push(lane.layer_caps[li] as i32);
+            }
+        }
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.b_row_lane), &row_lane)?;
+            up.push_slice(dp(&dfw.b_row_pos), &row_pos)?;
+            up.push_slice(dp(&dfw.b_lane_caps), &lane_caps)?;
+            up.push_slice(dp(&dfw.d_kc_ptrs), &kc_ptrs)?;
+            up.push_slice(dp(&dfw.d_vc_ptrs), &vc_ptrs)?;
+            up.commit()?;
+        }
+
+        let run_batched_commit_ops = || -> Result<()> {
+            k.dense_gemm(&self.fc, dp(&dfw.taps_bf16), dp(&dfw.ctx_fc), tot_rows, k_tap)?;
+            k.rmsnorm_bf16(dp(&dfw.ctx_fc), dp(&self.hidden_norm), dp(&dfw.ctx_th), tot_rows, d, eps)?;
+            let kv_base = dp(&dfw.ctx_kv);
+            for (li, lw) in self.layers.iter().enumerate() {
+                k.dense_gemm(&lw.kv_ctx, dp(&dfw.ctx_th), kv_base, tot_rows, d)?;
+                let flags = ((lw.is_full || lw.kv_is_linear) as i32) | ((lw.no_rope as i32) << 1);
+                let kc_li = dp(&dfw.d_kc_ptrs) + (li * n_lanes * 8) as u64;
+                let vc_li = dp(&dfw.d_vc_ptrs) + (li * n_lanes * 8) as u64;
+                let caps_li = dp(&dfw.b_lane_caps) + (li * n_lanes * 4) as u64;
                 k.launch(
-                    "nc_df2_ctx_kv_write",
-                    ((2 * nkv) as u32, rows as u32, 1),
+                    "nc_df2_ctx_kv_write_batched",
+                    ((2 * nkv) as u32, tot_rows as u32, 1),
                     (32, 1, 1),
                     0,
                     KArgs::new()
-                        .v(src_ptr)
+                        .v(kv_base)
                         .v(dp(&lw.k_norm))
                         .v(dp(&self.inv_freq))
-                        .v(dp(&lane.kc[li]))
-                        .v(dp(&lane.vc[li]))
-                        .v(0u64)
-                        .v(p0 as i32)
-                        .v(rows as i32)
+                        .v(kc_li)
+                        .v(vc_li)
+                        .v(dp(&dfw.b_row_lane))
+                        .v(dp(&dfw.b_row_pos))
+                        .v(caps_li)
+                        .v(tot_rows as i32)
                         .v(nkv as i32)
-                        .v(lane.layer_caps[li] as i32)
                         .v(flags)
                         .v(eps),
                 )?;
             }
+            Ok(())
+        };
+
+        let can_graph = self.graphs_enabled && tot_rows <= NC_MAX_DF2_ROWS;
+        let ckey = CommitGraphKey::Batched { n_lanes, tot_rows };
+        let cached = if can_graph {
+            self.commit_graphs.lock().unwrap().get(&ckey)
+        } else {
+            None
+        };
+        if let Some(exec) = cached {
+            k.ptx.bind_ctx()?;
+            let r = unsafe { sys::cuGraphLaunch(exec, k.stream()) };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "nc df2 batched commit cuGraphLaunch: {r:?}");
+        } else if can_graph {
+            k.sync()?;
+            k.ptx.bind_ctx()?;
+            let st = k.stream();
+            let rb = unsafe {
+                sys::cuStreamBeginCapture_v2(
+                    st,
+                    sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )
+            };
+            if rb == sys::CUresult::CUDA_SUCCESS {
+                let res = run_batched_commit_ops();
+                let mut graph: sys::CUgraph = std::ptr::null_mut();
+                let r_end = unsafe { sys::cuStreamEndCapture(st, &mut graph) };
+                if res.is_ok() && r_end == sys::CUresult::CUDA_SUCCESS && !graph.is_null() {
+                    let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                    if unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) }
+                        == sys::CUresult::CUDA_SUCCESS
+                        && !exec.is_null()
+                    {
+                        let r_l = unsafe { sys::cuGraphLaunch(exec, st) };
+                        ensure!(r_l == sys::CUresult::CUDA_SUCCESS, "nc df2 batched commit first: {r_l:?}");
+                        self.commit_graphs
+                            .lock()
+                            .unwrap()
+                            .insert(ckey, Df2GraphExec { graph, exec, last_used: 0 });
+                    } else {
+                        unsafe { let _ = sys::cuGraphDestroy(graph); }
+                        run_batched_commit_ops()?;
+                    }
+                } else {
+                    if !graph.is_null() {
+                        unsafe { let _ = sys::cuGraphDestroy(graph); }
+                    }
+                    run_batched_commit_ops()?;
+                }
+            } else {
+                run_batched_commit_ops()?;
+            }
+        } else {
+            run_batched_commit_ops()?;
         }
         for &(slot_idx, _, rows, p0) in slices {
             if rows > 0 {
@@ -1931,6 +2330,7 @@ impl NemoChonkDFlash2 {
         n_splits: i32,
         ring_cap: usize,
         has_carry: bool,
+        use_cond_if: bool,
         has_dsa_global: bool,
     ) -> Result<()> {
         let b_tot = n_lanes * blk_len;
@@ -1977,32 +2377,33 @@ impl NemoChonkDFlash2 {
                     .v(blk_len as i32),
             )
         };
-        let launch_convk_res_norm = |base_w: u64, dyn_ptr: u64, norm_w: u64| -> Result<()> {
-            let (fn_name, x_in) = if tp_dist {
-                ("nc_df2_convk_res_norm_f32", dp(&dfw.delta_f32))
-            } else {
-                ("nc_df2_convk_res_norm_bf16", dp(&dfw.sub_bf16))
+        let launch_convk_res_norm_ex =
+            |use_f32: bool, base_w: u64, dyn_ptr: u64, norm_w: u64| -> Result<()> {
+                let (fn_name, x_in) = if use_f32 {
+                    ("nc_df2_convk_res_norm_f32", dp(&dfw.delta_f32))
+                } else {
+                    ("nc_df2_convk_res_norm_bf16", dp(&dfw.sub_bf16))
+                };
+                k.launch(
+                    fn_name,
+                    (b_tot as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(x_in)
+                        .v(base_w)
+                        .v(dyn_ptr)
+                        .v(dp(&dfw.h))
+                        .v(norm_w)
+                        .v(dp(&dfw.x_bf16))
+                        .v(b_tot as i32)
+                        .v(d as i32)
+                        .v(conv_k)
+                        .v(gs)
+                        .v(blk_len as i32)
+                        .v(eps),
+                )
             };
-            k.launch(
-                fn_name,
-                (b_tot as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                KArgs::new()
-                    .v(x_in)
-                    .v(base_w)
-                    .v(dyn_ptr)
-                    .v(dp(&dfw.h))
-                    .v(norm_w)
-                    .v(dp(&dfw.x_bf16))
-                    .v(b_tot as i32)
-                    .v(d as i32)
-                    .v(conv_k)
-                    .v(gs)
-                    .v(blk_len as i32)
-                    .v(eps),
-            )
-        };
 
         let nl = self.layers.len();
         let gqa = (nh / nkv).max(1);
@@ -2012,6 +2413,7 @@ impl NemoChonkDFlash2 {
             | ((blk_len as i32) << 14)
             | ((nh as i32) << 7)
             | (nkv as i32);
+        let bf16_wire = tp_dist && xport.supports_bf16_native();
 
         for (li, lw) in self.layers.iter().enumerate() {
             if li == 0 {
@@ -2092,7 +2494,7 @@ impl NemoChonkDFlash2 {
                 && lw.dsa_q_norm.is_some()
                 && lw.dsa_o_proj.is_some()
                 && lw.dsa_gate.is_some();
-            if tp_dist {
+            if tp_dist && !bf16_wire {
                 k.dense_gemm_f32(&lw.o_proj, dp(&dfw.attn_bf16), dp(&dfw.delta_f32), b_tot, nh * hd, false)?;
                 if run_dsa_l {
                     k.dense_gemm(lw.dsa_q_proj.as_ref().unwrap(), dp(&dfw.conv_bf16), dp(&dfw.d_dsa_q), b_tot, d)?;
@@ -2175,8 +2577,14 @@ impl NemoChonkDFlash2 {
                             .v(0i32),
                     )?;
                 }
+                if tp_dist {
+                    let _ = k.l2_prefetch_dense(&lw.mlp_kp, 2 * 1024 * 1024);
+                    let _ = k.l2_prefetch_dense(&lw.gu, 4 * 1024 * 1024);
+                    let ok = xport.all_reduce_bf16_native(&self.dev, k.stream(), dp(&dfw.sub_bf16), b_tot * d)?;
+                    anyhow::ensure!(ok, "df2 attn native bf16 AR unexpectedly returned false");
+                }
             }
-            launch_convk_res_norm(dp(&lw.attn_base), dp(&dfw.dyn_attn), dp(&lw.post_norm))?;
+            launch_convk_res_norm_ex(!bf16_wire && tp_dist, dp(&lw.attn_base), dp(&dfw.dyn_attn), dp(&lw.post_norm))?;
 
             k.dense_gemm_f32(&lw.mlp_kp, dp(&dfw.x_bf16), dp(&dfw.dyn_mlp), b_tot, d, false)?;
             launch_convk_prepare(dp(&lw.mlp_base), dp(&dfw.dyn_mlp))?;
@@ -2193,7 +2601,7 @@ impl NemoChonkDFlash2 {
                     .v(b_tot as i32)
                     .v(ni as i32),
             )?;
-            if tp_dist {
+            if tp_dist && !bf16_wire {
                 k.dense_gemm_f32(&lw.down, dp(&dfw.act_bf16), dp(&dfw.delta_f32), b_tot, ni, false)?;
                 if let Some(nlw) = self.layers.get(li + 1) {
                     let _ = k.l2_prefetch_dense(&nlw.attn_kp, 2 * 1024 * 1024);
@@ -2202,13 +2610,21 @@ impl NemoChonkDFlash2 {
                 xport.all_reduce_act(&self.dev, k.stream(), dp(&dfw.delta_f32), b_tot * d)?;
             } else {
                 k.dense_gemm(&lw.down, dp(&dfw.act_bf16), dp(&dfw.sub_bf16), b_tot, ni)?;
+                if tp_dist {
+                    if let Some(nlw) = self.layers.get(li + 1) {
+                        let _ = k.l2_prefetch_dense(&nlw.attn_kp, 2 * 1024 * 1024);
+                        let _ = k.l2_prefetch_dense(&nlw.qkv, 4 * 1024 * 1024);
+                    }
+                    let ok = xport.all_reduce_bf16_native(&self.dev, k.stream(), dp(&dfw.sub_bf16), b_tot * d)?;
+                    anyhow::ensure!(ok, "df2 mlp native bf16 AR unexpectedly returned false");
+                }
             }
             let next_norm = if li + 1 < nl {
                 dp(&self.layers[li + 1].in_norm)
             } else {
                 dp(&self.norm)
             };
-            launch_convk_res_norm(dp(&lw.mlp_base), dp(&dfw.dyn_mlp), next_norm)?;
+            launch_convk_res_norm_ex(!bf16_wire && tp_dist, dp(&lw.mlp_base), dp(&dfw.dyn_mlp), next_norm)?;
             if li == 0 {
                 if let Some(ref v25) = self.v25 {
                     let l_per = blk_len - 1;
@@ -2228,10 +2644,39 @@ impl NemoChonkDFlash2 {
                             .v(n_lanes as i32)
                             .v(d as i32),
                     )?;
-                    if has_carry {
+                    let captured_if = if use_cond_if {
+                        if let (Some(api), Some(cs)) = (
+                            crate::cuda_graph::cond::ConditionalGraphApi::load(),
+                            self.cond_stream.as_ref(),
+                        ) {
+                            api.capture_if_on_stream(
+                                k.stream(),
+                                cs.0.stream,
+                                |handle| {
+                                    k.launch(
+                                        "nc_df2_cond_set_if_any_u32",
+                                        (1, 1, 1),
+                                        (32, 1, 1),
+                                        0,
+                                        KArgs::new().v(dp(&dfw.d_is_carry)).v(n_lanes as i32).v(handle),
+                                    )
+                                },
+                                || {
+                                    k.run_on_stream(cs.0.stream, || {
+                                        k.dense_gemm(&v25.edit_proj, dp(&dfw.d_carry_emb), dp(&dfw.d_ce_out), m_mask, d)
+                                    })
+                                },
+                            )?
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !captured_if && has_carry {
                         k.dense_gemm(&v25.edit_proj, dp(&dfw.d_carry_emb), dp(&dfw.d_ce_out), m_mask, d)?;
                     }
-                    let (ce_ptr, eg_ptr, cm_ptr, ic_ptr) = if has_carry {
+                    let (ce_ptr, eg_ptr, cm_ptr, ic_ptr) = if captured_if || has_carry {
                         (dp(&dfw.d_ce_out), dp(&v25.edit_gate), dp(&v25.commit_embed), dp(&dfw.d_is_carry))
                     } else {
                         (0u64, 0u64, 0u64, 0u64)
@@ -2260,6 +2705,208 @@ impl NemoChonkDFlash2 {
         Ok(())
     }
 
+    /// Upload per-lane `DynOOV-64` local row IDs (`-1` padded) to `dfw.d_oov_rows` before `draft_*_ex`.
+    pub fn set_oov_rows(
+        &self,
+        k: &NemoChonkKernels,
+        trunk: &NemoChonkModelDev,
+        dfw: &Df2Work,
+        rings: &[&[u32]],
+    ) -> Result<()> {
+        if rings.is_empty()
+            || trunk
+                .draft_head
+                .as_ref()
+                .and_then(|d| d.fr_global_mask.as_ref())
+                .is_none()
+        {
+            return Ok(());
+        }
+        let n = rings.len().min(NC_MAX_DF2_LANES);
+        let mut flat = vec![-1i32; n * 64];
+        for (i, ring) in rings.iter().take(n).enumerate() {
+            let arr = crate::nemochonk::gpu::weights::extract_oov_local_rows(
+                ring,
+                trunk.shard.v0,
+                trunk.shard.vn,
+            );
+            flat[i * 64..(i + 1) * 64].copy_from_slice(&arr);
+        }
+        let mut dma = k.dma_ring().lock();
+        let mut up = dma.begin_upload_raw(k.stream());
+        up.push_slice(dp(&dfw.d_oov_rows), &flat)?;
+        up.commit()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_head_and_rerank(
+        &self,
+        k: &NemoChonkKernels,
+        trunk: &NemoChonkModelDev,
+        xport: &NemoChonkXport,
+        dfw: &Df2Work,
+        pred_ptr: u64,
+        n_lanes: usize,
+        blk_len: usize,
+        use_full_head: bool,
+    ) -> Result<()> {
+        let l_per = blk_len - 1;
+        let m_mask = n_lanes * l_per;
+        let vocab = self.cfg.vocab_size;
+        let vn = trunk.shard.vn;
+        let v0 = trunk.shard.v0;
+        let top_k = self.cfg.selector_top_k.clamp(1, 64);
+        let used_two_stage = !use_full_head && trunk.draft_head.is_some();
+
+        let n_rerank = if used_two_stage {
+            let dh = trunk.draft_head.as_ref().unwrap();
+            let has_fr_or_oov = dh.local_out_rows.is_some() || dh.fr_global_mask.is_some();
+            let n_base = (if dh.is_lloyd2 { 768usize } else { 512usize }).min(dh.n_valid);
+            let nr = if has_fr_or_oov { n_base + 64 } else { n_base };
+            if dh.ntiles > 0 && dh.n_valid > 0 {
+                k.df2_draft_head_multi_f32(dh, pred_ptr, dp(&dfw.logits_f32), m_mask)?;
+                if has_fr_or_oov {
+                    k.launch(
+                        "nc_df2_bucket_shortlist_strided_multi_f32",
+                        (m_mask as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&dfw.logits_f32))
+                            .v(dp(&dfw.cand_ids))
+                            .v(m_mask as i32)
+                            .v(dh.n_valid as i32)
+                            .v(n_base as i32)
+                            .v(nr as i32),
+                    )?;
+                } else {
+                    k.launch(
+                        "nc_df2_bucket_shortlist_multi_f32",
+                        (m_mask as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&dfw.logits_f32))
+                            .v(dp(&dfw.cand_ids))
+                            .v(m_mask as i32)
+                            .v(dh.n_valid as i32)
+                            .v(n_base as i32),
+                    )?;
+                }
+            }
+            if has_fr_or_oov {
+                k.fr_map_inject_oov(
+                    dp(&dfw.cand_ids),
+                    dh.local_out_rows.as_ref().map_or(0, dp),
+                    dp(&dfw.d_oov_rows),
+                    m_mask,
+                    n_base,
+                    nr,
+                    dh.n_valid,
+                    l_per,
+                    vn,
+                )?;
+            }
+            crate::metrics::draft_vocab_step();
+            k.df2_rerank_multi_f32(
+                &trunk.output,
+                pred_ptr,
+                dp(&dfw.cand_ids),
+                dp(&dfw.cand_vals),
+                nr,
+                m_mask,
+            )?;
+            nr
+        } else {
+            k.lm_head_f32(&trunk.output, pred_ptr, dp(&dfw.logits_f32), m_mask)?;
+            let nr = 768usize.min(vn);
+            k.launch(
+                "nc_df2_bucket_shortlist_multi_f32",
+                (m_mask as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&dfw.logits_f32))
+                    .v(dp(&dfw.cand_ids))
+                    .v(m_mask as i32)
+                    .v(vn as i32)
+                    .v(nr as i32),
+            )?;
+            k.df2_rerank_multi_f32(
+                &trunk.output,
+                pred_ptr,
+                dp(&dfw.cand_ids),
+                dp(&dfw.cand_vals),
+                nr,
+                m_mask,
+            )?;
+            nr
+        };
+
+        if xport.world <= 1 {
+            k.launch(
+                "nc_df2_sort_rerank_multi_f32",
+                (m_mask as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&dfw.cand_ids))
+                    .v(dp(&dfw.cand_vals))
+                    .v(dp(&dfw.top_ids))
+                    .v(dp(&dfw.top_vals))
+                    .v(0u64)
+                    .v(m_mask as i32)
+                    .v(n_rerank as i32)
+                    .v(top_k as i32)
+                    .v(v0 as i32)
+                    .v(0i32)
+                    .v(0i32),
+            )?;
+        } else {
+            let stride_f32 = (m_mask * top_k * 2).next_multiple_of(4);
+            k.launch(
+                "nc_df2_sort_rerank_multi_f32",
+                (m_mask as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&dfw.cand_ids))
+                    .v(dp(&dfw.cand_vals))
+                    .v(0u64)
+                    .v(0u64)
+                    .v(dp(&dfw.tp_ag))
+                    .v(m_mask as i32)
+                    .v(n_rerank as i32)
+                    .v(top_k as i32)
+                    .v(v0 as i32)
+                    .v(stride_f32 as i32)
+                    .v(xport.rank as i32),
+            )?;
+            let spans: Vec<(usize, usize)> = (0..xport.world)
+                .map(|rk| (rk * stride_f32 * 4, stride_f32 * 4))
+                .collect();
+            xport.all_gather_bytes(&self.dev, k.stream(), dp(&dfw.tp_ag), &spans)?;
+            if xport.rank == 0 {
+                k.launch(
+                    "nc_df2_merge_top_ranks",
+                    (m_mask as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&dfw.tp_ag))
+                        .v(dp(&dfw.top_ids))
+                        .v(dp(&dfw.top_vals))
+                        .v(m_mask as i32)
+                        .v(top_k as i32)
+                        .v(xport.world as i32)
+                        .v(stride_f32 as i32)
+                        .v(vocab as i32),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_head_and_merge_ops(
         &self,
@@ -2273,19 +2920,16 @@ impl NemoChonkDFlash2 {
         ring_cap: usize,
         use_full_head: bool,
         has_carry: bool,
+        use_cond_if: bool,
         has_dsa_global: bool,
     ) -> Result<()> {
         let l_per = blk_len - 1;
         let m_mask = n_lanes * l_per;
         let d = self.cfg.hidden_size;
         let r_s = self.cfg.selector_rank;
-        let vocab = self.cfg.vocab_size;
-        let vn = trunk.shard.vn;
-        let v0 = trunk.shard.v0;
-        let top_k = self.cfg.selector_top_k.clamp(1, 64);
 
         self.launch_backbone_ops(
-            k, trunk, xport, dfw, n_lanes, blk_len, n_splits, ring_cap, has_carry, has_dsa_global,
+            k, trunk, xport, dfw, n_lanes, blk_len, n_splits, ring_cap, has_carry, use_cond_if, has_dsa_global,
         )?;
 
         k.launch(
@@ -2341,180 +2985,37 @@ impl NemoChonkDFlash2 {
             }
         }
 
-        let used_two_stage = !use_full_head && trunk.draft_head.is_some();
-        if used_two_stage {
-            let dh = trunk.draft_head.as_ref().unwrap();
-            let n_cand = (if dh.is_lloyd2 { 768usize } else { 512usize }).min(vn);
-            k.df2_draft_head_multi_f32(dh, pred_ptr, dp(&dfw.logits_f32), m_mask)?;
-            k.launch(
-                "nc_df2_bucket_shortlist_multi_f32",
-                (m_mask as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                KArgs::new()
-                    .v(dp(&dfw.logits_f32))
-                    .v(dp(&dfw.cand_ids))
-                    .v(m_mask as i32)
-                    .v(vn as i32)
-                    .v(n_cand as i32),
-            )?;
-            k.df2_rerank_multi_f32(
-                &trunk.output,
-                pred_ptr,
-                dp(&dfw.cand_ids),
-                dp(&dfw.cand_vals),
-                n_cand,
-                m_mask,
-            )?;
-            if xport.world <= 1 {
+        if trunk.shard.rank == 0 {
+            if let Some(ref rh) = self.rec_head {
                 k.launch(
-                    "nc_df2_sort_rerank_multi_f32",
-                    (m_mask as u32, 1, 1),
-                    (256, 1, 1),
+                    "nc_df2_rec_gi_proj",
+                    (64, m_mask as u32, 1),
+                    (32, 8, 1),
                     0,
                     KArgs::new()
-                        .v(dp(&dfw.cand_ids))
-                        .v(dp(&dfw.cand_vals))
-                        .v(dp(&dfw.top_ids))
-                        .v(dp(&dfw.top_vals))
-                        .v(0u64)
-                        .v(m_mask as i32)
-                        .v(n_cand as i32)
-                        .v(top_k as i32)
-                        .v(v0 as i32)
-                        .v(0i32)
-                        .v(0i32),
+                        .v(pred_ptr)
+                        .v(dp(&rh.w_gi_u))
+                        .v(dp(&rh.b_gi))
+                        .v(dp(&dfw.rec_gi_f32))
+                        .v(d as i32),
                 )?;
-            } else {
-                let stride_f32 = (m_mask * top_k * 2).next_multiple_of(4);
-                k.launch(
-                    "nc_df2_sort_rerank_multi_f32",
-                    (m_mask as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&dfw.cand_ids))
-                        .v(dp(&dfw.cand_vals))
-                        .v(0u64)
-                        .v(0u64)
-                        .v(dp(&dfw.tp_ag))
-                        .v(m_mask as i32)
-                        .v(n_cand as i32)
-                        .v(top_k as i32)
-                        .v(v0 as i32)
-                        .v(stride_f32 as i32)
-                        .v(xport.rank as i32),
-                )?;
-                let spans: Vec<(usize, usize)> = (0..xport.world)
-                    .map(|rk| (rk * stride_f32 * 4, stride_f32 * 4))
-                    .collect();
-                xport.all_gather_bytes(&self.dev, k.stream(), dp(&dfw.tp_ag), &spans)?;
-                if xport.rank == 0 {
-                    k.launch(
-                        "nc_df2_merge_top_ranks",
-                        (m_mask as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&dfw.tp_ag))
-                            .v(dp(&dfw.top_ids))
-                            .v(dp(&dfw.top_vals))
-                            .v(m_mask as i32)
-                            .v(top_k as i32)
-                            .v(xport.world as i32)
-                            .v(stride_f32 as i32)
-                            .v(vocab as i32),
-                    )?;
-                }
-            }
-        } else {
-            k.lm_head_f32(&trunk.output, pred_ptr, dp(&dfw.logits_f32), m_mask)?;
-            // Exact top-K per row using 256-bucket shortlist across full `vn` then exact copy/sort
-            let n_cand = 768usize.min(vn);
-            k.launch(
-                "nc_df2_bucket_shortlist_multi_f32",
-                (m_mask as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                KArgs::new()
-                    .v(dp(&dfw.logits_f32))
-                    .v(dp(&dfw.cand_ids))
-                    .v(m_mask as i32)
-                    .v(vn as i32)
-                    .v(n_cand as i32),
-            )?;
-            k.df2_rerank_multi_f32(
-                &trunk.output,
-                pred_ptr,
-                dp(&dfw.cand_ids),
-                dp(&dfw.cand_vals),
-                n_cand,
-                m_mask,
-            )?;
-            if xport.world <= 1 {
-                k.launch(
-                    "nc_df2_sort_rerank_multi_f32",
-                    (m_mask as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&dfw.cand_ids))
-                        .v(dp(&dfw.cand_vals))
-                        .v(dp(&dfw.top_ids))
-                        .v(dp(&dfw.top_vals))
-                        .v(0u64)
-                        .v(m_mask as i32)
-                        .v(n_cand as i32)
-                        .v(top_k as i32)
-                        .v(v0 as i32)
-                        .v(0i32)
-                        .v(0i32),
-                )?;
-            } else {
-                let stride_f32 = (m_mask * top_k * 2).next_multiple_of(4);
-                k.launch(
-                    "nc_df2_sort_rerank_multi_f32",
-                    (m_mask as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&dfw.cand_ids))
-                        .v(dp(&dfw.cand_vals))
-                        .v(0u64)
-                        .v(0u64)
-                        .v(dp(&dfw.tp_ag))
-                        .v(m_mask as i32)
-                        .v(n_cand as i32)
-                        .v(top_k as i32)
-                        .v(v0 as i32)
-                        .v(stride_f32 as i32)
-                        .v(xport.rank as i32),
-                )?;
-                let spans: Vec<(usize, usize)> = (0..xport.world)
-                    .map(|rk| (rk * stride_f32 * 4, stride_f32 * 4))
-                    .collect();
-                xport.all_gather_bytes(&self.dev, k.stream(), dp(&dfw.tp_ag), &spans)?;
-                if xport.rank == 0 {
-                    k.launch(
-                        "nc_df2_merge_top_ranks",
-                        (m_mask as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&dfw.tp_ag))
-                            .v(dp(&dfw.top_ids))
-                            .v(dp(&dfw.top_vals))
-                            .v(m_mask as i32)
-                            .v(top_k as i32)
-                            .v(xport.world as i32)
-                            .v(stride_f32 as i32)
-                            .v(vocab as i32),
-                    )?;
-                }
             }
         }
+
+        self.launch_head_and_rerank(
+            k,
+            trunk,
+            xport,
+            dfw,
+            pred_ptr,
+            n_lanes,
+            blk_len,
+            use_full_head,
+        )?;
         if xport.rank == 0 {
             if let Some(ref v25) = self.v25 {
+                let top_k = self.cfg.selector_top_k.clamp(1, 64);
+                let vocab = self.cfg.vocab_size;
                 k.launch(
                     "nc_df2_v25_conf_eval",
                     (m_mask as u32, 1, 1),
@@ -2555,6 +3056,11 @@ impl NemoChonkDFlash2 {
         } else {
             (0u64, 0u64, 0u64)
         };
+        let (rec_ptrs_u64, rec_flags) = if let Some(ref rh) = self.rec_head {
+            (dp(&dfw.rec_ptrs), 1u32 | if rh.additive { 2u32 } else { 0u32 })
+        } else {
+            (0u64, 0u32)
+        };
         k.launch(
             "nc_df2_sel_walk",
             (n_lanes as u32, 1, 1),
@@ -2584,7 +3090,121 @@ impl NemoChonkDFlash2 {
                 .v(self.sel_trans_scale.as_ref().map_or(0u64, dp))
                 .v(pgh)
                 .v(pgp)
-                .v(pgo),
+                .v(pgo)
+                .v(rec_ptrs_u64)
+                .v(rec_flags),
+        )
+    }
+
+    fn launch_ctree_ops(
+        &self,
+        k: &NemoChonkKernels,
+        dfw: &Df2Work,
+        blk: usize,
+        l_steps: usize,
+        beam: usize,
+        eff_n: usize,
+        use_schema: bool,
+    ) -> Result<()> {
+        let sel_k = self.cfg.selector_top_k.clamp(1, DF2_CAND_STRIDE);
+        let schema_ptr = if use_schema { dp(&dfw.d_schema_row0) } else { 0u64 };
+        let (pgh, pgp, pgo) = if let Some(ref v25) = self.v25 {
+            (dp(&dfw.d_pair_gh), dp(&v25.pair_gate_p), dp(&v25.pair_gate_out))
+        } else {
+            (0u64, 0u64, 0u64)
+        };
+        let lt_opt = self.v25.as_ref().and_then(|v| v.litetree.as_ref());
+        let (lt_xp, lt_xs, lt_w1p, lt_bb, lt_ms, lt_fc2w, lt_fc2b, lt_nw, lt_sc, lt_mh, lt_ind) =
+            if let Some(lt) = lt_opt {
+                let d = self.cfg.hidden_size;
+                let r_s = self.cfg.selector_rank;
+                let l_m = blk - 1;
+                k.dense_gemm_f32(&lt.w1_x_w, dp(&dfw.x_mask), dp(&dfw.d_lt_xproj), l_m, d, false)?;
+                k.launch(
+                    "nc_df2_v25_lt_prep",
+                    (l_m as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&dfw.x_mask))
+                        .v(dp(&dfw.hp_out))
+                        .v(dp(&lt.de_emb))
+                        .v(dp(&lt.w1_hd_f32))
+                        .v(dp(&dfw.d_lt_xproj))
+                        .v(dp(&dfw.d_lt_xstats))
+                        .v(l_m as i32)
+                        .v(l_m as i32)
+                        .v(d as i32)
+                        .v(r_s as i32)
+                        .v(lt.mlp_h as i32),
+                )?;
+                (
+                    dp(&dfw.d_lt_xproj),
+                    dp(&dfw.d_lt_xstats),
+                    dp(&lt.w1_p_f32),
+                    dp(&lt.base_b),
+                    dp(&lt.mu_slope),
+                    dp(&lt.fc2_w),
+                    dp(&lt.fc2_b),
+                    dp(&lt.none_w),
+                    dp(&lt.scales),
+                    lt.mlp_h as i32,
+                    lt.in_dim as i32,
+                )
+            } else {
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i32, 0i32)
+            };
+        let (rec_ptrs_u64, rec_flags) = if let Some(ref rh) = self.rec_head {
+            (dp(&dfw.rec_ptrs), 1u32 | if rh.additive { 2u32 } else { 0u32 })
+        } else {
+            (0u64, 0u32)
+        };
+        k.launch(
+            "nemochonk_df2_ctree_build",
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&dfw.top_ids))
+                .v(dp(&dfw.top_vals))
+                .v(dp(&dfw.d_cand_cnts))
+                .v(dp(&dfw.hp_out))
+                .v(dp(&self.pred_cb))
+                .v(dp(&self.succ_cb))
+                .v(dp(&dfw.d_blk_ids))
+                .v(dp(&dfw.d_meta))
+                .v(schema_ptr)
+                .v(dfw.schema_nw as i32)
+                .v(self.sel_unary_scale.as_ref().map_or(0u64, dp))
+                .v(self.sel_trans_scale.as_ref().map_or(0u64, dp))
+                .v(dp(&dfw.ctree_tok))
+                .v(dp(&dfw.ctree_par))
+                .v(dp(&dfw.ctree_anc))
+                .v(dp(&dfw.ctree_cands))
+                .v(dp(&dfw.ctree_q))
+                .v(dp(&dfw.ctree_meta))
+                .v(self.cfg.selector_rank as i32)
+                .v(sel_k as i32)
+                .v(self.cfg.vocab_size as i32)
+                .v(l_steps as i32)
+                .v(beam.clamp(1, 8) as i32)
+                .v(eff_n as i32)
+                .v(pgh)
+                .v(pgp)
+                .v(pgo)
+                .v(lt_xp)
+                .v(lt_xs)
+                .v(lt_w1p)
+                .v(lt_bb)
+                .v(lt_ms)
+                .v(lt_fc2w)
+                .v(lt_fc2b)
+                .v(lt_nw)
+                .v(lt_sc)
+                .v(lt_mh)
+                .v(lt_ind)
+                .v(rec_ptrs_u64)
+                .v(rec_flags),
         )
     }
 
@@ -2597,10 +3217,12 @@ impl NemoChonkDFlash2 {
         dfw: &Df2Work,
         n_lanes: usize,
         blk_len: usize,
+        l_steps: usize,
         n_splits: i32,
         ring_cap: usize,
         use_schema: bool,
         run_sel_in_graph: bool,
+        tree_cfg: Option<(usize, usize)>,
         use_full_head: bool,
         has_carry: bool,
         has_dsa_global: bool,
@@ -2608,6 +3230,7 @@ impl NemoChonkDFlash2 {
         let can_graph = self.graphs_enabled
             && xport.is_graph_safe()
             && (xport.world <= 1 || xport.is_ag_graph_safe());
+        let unified_carry = can_graph && self.v25.is_some() && self.cond_stream.is_some();
         let mut captured = false;
         let gkey = Df2GraphKey {
             n_lanes,
@@ -2615,9 +3238,10 @@ impl NemoChonkDFlash2 {
             n_splits,
             use_schema,
             run_sel_in_graph,
+            tree_cfg: tree_cfg.map(|(b, e)| (b as u8, e as u8)),
             use_cand_sel: self.use_cand_sel,
             use_full_head,
-            has_carry,
+            has_carry: unified_carry || has_carry,
             has_dsa_global,
         };
         let cached = if can_graph {
@@ -2625,11 +3249,26 @@ impl NemoChonkDFlash2 {
         } else {
             None
         };
-        let run_ops = || -> Result<()> {
+        let run_ops = |use_cond_if: bool| -> Result<()> {
             self.launch_head_and_merge_ops(
-                k, trunk, xport, dfw, n_lanes, blk_len, n_splits, ring_cap, use_full_head, has_carry, has_dsa_global,
+                k,
+                trunk,
+                xport,
+                dfw,
+                n_lanes,
+                blk_len,
+                n_splits,
+                ring_cap,
+                use_full_head,
+                has_carry,
+                use_cond_if,
+                has_dsa_global,
             )?;
-            if run_sel_in_graph && xport.rank == 0 {
+            if let Some((beam, eff_n)) = tree_cfg {
+                if xport.rank == 0 {
+                    self.launch_ctree_ops(k, dfw, blk_len, l_steps, beam, eff_n, use_schema)?;
+                }
+            } else if run_sel_in_graph && xport.rank == 0 {
                 self.launch_sel_walk(k, dfw, n_lanes, blk_len, use_schema)?;
             }
             Ok(())
@@ -2650,7 +3289,7 @@ impl NemoChonkDFlash2 {
                 )
             };
             if rb == sys::CUresult::CUDA_SUCCESS {
-                let res = run_ops();
+                let res = run_ops(unified_carry);
                 let mut graph: sys::CUgraph = std::ptr::null_mut();
                 let r_end = unsafe { sys::cuStreamEndCapture(st, &mut graph) };
                 if res.is_ok() && r_end == sys::CUresult::CUDA_SUCCESS && !graph.is_null() {
@@ -2668,19 +3307,19 @@ impl NemoChonkDFlash2 {
                         captured = true;
                     } else {
                         unsafe { let _ = sys::cuGraphDestroy(graph); }
-                        run_ops()?;
+                        run_ops(false)?;
                     }
                 } else {
                     if !graph.is_null() {
                         unsafe { let _ = sys::cuGraphDestroy(graph); }
                     }
-                    run_ops()?;
+                    run_ops(false)?;
                 }
             } else {
-                run_ops()?;
+                run_ops(false)?;
             }
         } else {
-            run_ops()?;
+            run_ops(false)?;
         }
         Ok(captured)
     }
@@ -2832,6 +3471,7 @@ impl NemoChonkDFlash2 {
         schema_rows: Option<(&[u32], usize)>,
         use_full_head: bool,
         allow_sel_in_graph: bool,
+        tree_cfg: Option<(usize, usize)>,
         carry: Option<&Df2CarryIn>,
     ) -> Result<(bool, bool, bool, usize, usize)> {
         let n_lanes = slot_ids.len();
@@ -2892,60 +3532,75 @@ impl NemoChonkDFlash2 {
             }
         }
 
-        k.ptx.htod_async(&blk_ids, dp(&dfw.d_blk_ids))?;
-        k.ptx.htod_async(&meta, dp(&dfw.d_meta))?;
-        k.ptx.htod_async(&lane_p0_u32, dp(&dfw.d_lane_p0))?;
-        k.ptx.htod_async(&kc_ptrs, dp(&dfw.d_kc_ptrs))?;
-        k.ptx.htod_async(&vc_ptrs, dp(&dfw.d_vc_ptrs))?;
-
         let has_dsa_global = self.v25.is_some()
             && self.cfg.dsa_global_layer.is_some()
             && max_p0 > self.cfg.sliding_window;
-        let mut has_carry = false;
-        if self.v25.is_some() {
-            k.ptx.htod_async(&samp_vec, dp(&dfw.d_samp_vec))?;
-            if self.cfg.dsa_global_layer.is_some() {
-                k.ptx.htod_async(&nl_ptrs, dp(&dfw.d_nl_ptrs))?;
-            }
-            if let Some(c) = carry {
-                if c.is_carry.iter().any(|&v| v != 0) && c.k_c > 0 {
-                    has_carry = true;
-                    let m_mask = n_lanes * l_per;
-                    let d = self.cfg.hidden_size;
-                    k.ptx.htod_async(&c.is_carry, dp(&dfw.d_is_carry))?;
-                    k.ptx.htod_async(&c.toks_flat, dp(&dfw.d_carry_toks))?;
-                    k.ptx.htod_async(&c.probs_flat, dp(&dfw.d_carry_probs))?;
-                    k.launch(
-                        "nc_df2_v25_gather_carry_emb",
-                        (m_mask as u32, (d / 4).div_ceil(256) as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(trunk.tok_embeddings.device_ptr_u64())
-                            .v(dp(&dfw.d_carry_toks))
-                            .v(dp(&dfw.d_carry_probs))
-                            .v(dp(&dfw.d_is_carry))
-                            .v(dp(&dfw.d_carry_emb))
-                            .v(m_mask as i32)
-                            .v(l_per as i32)
-                            .v(d as i32)
-                            .v(c.k_c as i32)
-                            .v(self.cfg.vocab_size as i32),
-                    )?;
-                }
-            }
-        }
-
+        let carry_active = if self.v25.is_some() {
+            carry.filter(|c| c.is_carry.iter().any(|&v| v != 0) && c.k_c > 0)
+        } else {
+            None
+        };
+        let has_carry = carry_active.is_some();
         let use_schema = if let Some((words, nw)) = schema_rows {
             ensure!(nw == dfw.schema_nw && words.len() == n_lanes * nw, "df2 schema len mismatch");
-            k.ptx.htod_async(words, dp(&dfw.d_schema_row0))?;
             true
         } else {
             false
         };
 
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.d_blk_ids), &blk_ids)?;
+            up.push_slice(dp(&dfw.d_meta), &meta)?;
+            up.push_slice(dp(&dfw.d_lane_p0), &lane_p0_u32)?;
+            up.push_slice(dp(&dfw.d_kc_ptrs), &kc_ptrs)?;
+            up.push_slice(dp(&dfw.d_vc_ptrs), &vc_ptrs)?;
+            if self.v25.is_some() {
+                up.push_slice(dp(&dfw.d_samp_vec), &samp_vec)?;
+                if self.cfg.dsa_global_layer.is_some() {
+                    up.push_slice(dp(&dfw.d_nl_ptrs), &nl_ptrs)?;
+                }
+                if let Some(c) = carry_active {
+                    up.push_slice(dp(&dfw.d_is_carry), &c.is_carry)?;
+                    up.push_slice(dp(&dfw.d_carry_toks), &c.toks_flat)?;
+                    up.push_slice(dp(&dfw.d_carry_probs), &c.probs_flat)?;
+                } else {
+                    let zero_carry = [0u32; NC_MAX_DF2_LANES];
+                    up.push_slice(dp(&dfw.d_is_carry), &zero_carry[..n_lanes])?;
+                }
+            }
+            if let Some((words, _)) = schema_rows {
+                up.push_slice(dp(&dfw.d_schema_row0), words)?;
+            }
+            up.commit()?;
+        }
+
+        if let Some(c) = carry_active {
+            let m_mask = n_lanes * l_per;
+            let d = self.cfg.hidden_size;
+            k.launch(
+                "nc_df2_v25_gather_carry_emb",
+                (m_mask as u32, (d / 4).div_ceil(256) as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(trunk.tok_embeddings.device_ptr_u64())
+                    .v(dp(&dfw.d_carry_toks))
+                    .v(dp(&dfw.d_carry_probs))
+                    .v(dp(&dfw.d_is_carry))
+                    .v(dp(&dfw.d_carry_emb))
+                    .v(m_mask as i32)
+                    .v(l_per as i32)
+                    .v(d as i32)
+                    .v(c.k_c as i32)
+                    .v(self.cfg.vocab_size as i32),
+            )?;
+        }
+
         let ns = df2_splits(max_p0);
-        let run_sel_in_graph = allow_sel_in_graph && !any_pen;
+        let run_sel_in_graph = allow_sel_in_graph && !any_pen && tree_cfg.is_none();
+        let tree_cfg_in_graph = if !any_pen { tree_cfg } else { None };
         let captured_graph = self.run_stage_a_with_graph(
             k,
             trunk,
@@ -2953,10 +3608,12 @@ impl NemoChonkDFlash2 {
             dfw,
             n_lanes,
             blk_len,
+            l_steps,
             ns,
             ring_cap,
             use_schema,
             run_sel_in_graph,
+            tree_cfg_in_graph,
             use_full_head,
             has_carry,
             has_dsa_global,
@@ -2982,7 +3639,10 @@ impl NemoChonkDFlash2 {
                     }
                 }
             }
-            k.ptx.htod_async(&h_cnts, dp(&dfw.d_cand_cnts))?;
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.d_cand_cnts), &h_cnts)?;
+            up.commit()?;
         }
         Ok((captured_graph, any_pen, use_schema, l_steps, l_per))
     }
@@ -3037,6 +3697,7 @@ impl NemoChonkDFlash2 {
             schema_rows,
             use_full_head,
             true,
+            None,
             carry,
         )?;
 
@@ -3057,20 +3718,31 @@ impl NemoChonkDFlash2 {
             self.launch_sel_walk(k, dfw, n_lanes, blk_len, use_schema)?;
         }
 
-        k.sync()?;
         let mut h_toks = vec![0u32; m_mask];
         let mut h_cands = vec![0u32; m_mask * DF2_CAND_STRIDE];
         let mut h_q = vec![0.0f32; m_mask * DF2_CAND_STRIDE];
         let mut h_ql = vec![0i32; m_mask];
         let mut h_confs = if self.v25.is_some() { vec![0.0f32; m_mask] } else { Vec::new() };
-        k.ptx.dtoh_async(dp(&dfw.out_toks), &mut h_toks)?;
-        k.ptx.dtoh_async(dp(&dfw.out_cands), &mut h_cands)?;
-        k.ptx.dtoh_async(dp(&dfw.out_q), &mut h_q)?;
-        k.ptx.dtoh_async(dp(&dfw.out_q_len), &mut h_ql)?;
-        if self.v25.is_some() {
-            k.ptx.dtoh_async(dp(&dfw.d_confs), &mut h_confs)?;
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut rb = ring.begin_readback_raw(k.stream());
+            rb.push_dev(dp(&dfw.out_toks), std::mem::size_of_val(&h_toks[..]))?;
+            rb.push_dev(dp(&dfw.out_cands), std::mem::size_of_val(&h_cands[..]))?;
+            rb.push_dev(dp(&dfw.out_q), std::mem::size_of_val(&h_q[..]))?;
+            rb.push_dev(dp(&dfw.out_q_len), std::mem::size_of_val(&h_ql[..]))?;
+            if self.v25.is_some() {
+                rb.push_dev(dp(&dfw.d_confs), std::mem::size_of_val(&h_confs[..]))?;
+            }
+            let ticket = rb.commit()?;
+            k.sync()?;
+            ring.readback_copy_slice(&ticket, 0, &mut h_toks);
+            ring.readback_copy_slice(&ticket, 1, &mut h_cands);
+            ring.readback_copy_slice(&ticket, 2, &mut h_q);
+            ring.readback_copy_slice(&ticket, 3, &mut h_ql);
+            if self.v25.is_some() {
+                ring.readback_copy_slice(&ticket, 4, &mut h_confs);
+            }
         }
-        k.sync()?;
 
         let mut out = Vec::with_capacity(n_lanes);
         for i in 0..n_lanes {
@@ -3171,7 +3843,7 @@ impl NemoChonkDFlash2 {
         let blk = blk_len.clamp(2, self.block);
         let eff_n = n_tot.clamp(2, 16);
         let tc_arr = [token_counts];
-        let (captured_graph, _any_pen, use_schema, l_steps, _) = self.run_stage_a_prepared(
+        let (captured_graph, any_pen, use_schema, l_steps, _) = self.run_stage_a_prepared(
             k,
             trunk,
             xport,
@@ -3194,6 +3866,7 @@ impl NemoChonkDFlash2 {
             schema_row0,
             use_full_head,
             false,
+            Some((beam, eff_n)),
             carry,
         )?;
         if xport.rank != 0 {
@@ -3215,98 +3888,9 @@ impl NemoChonkDFlash2 {
         }
 
         let sel_k = self.cfg.selector_top_k.clamp(1, DF2_CAND_STRIDE);
-        let schema_ptr = if use_schema { dp(&dfw.d_schema_row0) } else { 0u64 };
-        let (pgh, pgp, pgo) = if let Some(ref v25) = self.v25 {
-            (dp(&dfw.d_pair_gh), dp(&v25.pair_gate_p), dp(&v25.pair_gate_out))
-        } else {
-            (0u64, 0u64, 0u64)
-        };
-        let lt_opt = self.v25.as_ref().and_then(|v| v.litetree.as_ref());
-        let (lt_xp, lt_xs, lt_w1p, lt_bb, lt_ms, lt_fc2w, lt_fc2b, lt_nw, lt_sc, lt_mh, lt_ind) =
-            if let Some(lt) = lt_opt {
-                let d = self.cfg.hidden_size;
-                let r_s = self.cfg.selector_rank;
-                let l_m = blk - 1;
-                k.dense_gemm_f32(&lt.w1_x_w, dp(&dfw.x_mask), dp(&dfw.d_lt_xproj), l_m, d, false)?;
-                k.launch(
-                    "nc_df2_v25_lt_prep",
-                    (l_m as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&dfw.x_mask))
-                        .v(dp(&dfw.hp_out))
-                        .v(dp(&lt.de_emb))
-                        .v(dp(&lt.w1_hd_f32))
-                        .v(dp(&dfw.d_lt_xproj))
-                        .v(dp(&dfw.d_lt_xstats))
-                        .v(l_m as i32)
-                        .v(l_m as i32)
-                        .v(d as i32)
-                        .v(r_s as i32)
-                        .v(lt.mlp_h as i32),
-                )?;
-                (
-                    dp(&dfw.d_lt_xproj),
-                    dp(&dfw.d_lt_xstats),
-                    dp(&lt.w1_p_f32),
-                    dp(&lt.base_b),
-                    dp(&lt.mu_slope),
-                    dp(&lt.fc2_w),
-                    dp(&lt.fc2_b),
-                    dp(&lt.none_w),
-                    dp(&lt.scales),
-                    lt.mlp_h as i32,
-                    lt.in_dim as i32,
-                )
-            } else {
-                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i32, 0i32)
-            };
-        k.launch(
-            "nemochonk_df2_ctree_build",
-            (1, 1, 1),
-            (256, 1, 1),
-            0,
-            KArgs::new()
-                .v(dp(&dfw.top_ids))
-                .v(dp(&dfw.top_vals))
-                .v(dp(&dfw.d_cand_cnts))
-                .v(dp(&dfw.hp_out))
-                .v(dp(&self.pred_cb))
-                .v(dp(&self.succ_cb))
-                .v(dp(&dfw.d_blk_ids))
-                .v(dp(&dfw.d_meta))
-                .v(schema_ptr)
-                .v(dfw.schema_nw as i32)
-                .v(self.sel_unary_scale.as_ref().map_or(0u64, dp))
-                .v(self.sel_trans_scale.as_ref().map_or(0u64, dp))
-                .v(dp(&dfw.ctree_tok))
-                .v(dp(&dfw.ctree_par))
-                .v(dp(&dfw.ctree_anc))
-                .v(dp(&dfw.ctree_cands))
-                .v(dp(&dfw.ctree_q))
-                .v(dp(&dfw.ctree_meta))
-                .v(self.cfg.selector_rank as i32)
-                .v(sel_k as i32)
-                .v(self.cfg.vocab_size as i32)
-                .v(l_steps as i32)
-                .v(beam.clamp(1, 8) as i32)
-                .v(eff_n as i32)
-                .v(pgh)
-                .v(pgp)
-                .v(pgo)
-                .v(lt_xp)
-                .v(lt_xs)
-                .v(lt_w1p)
-                .v(lt_bb)
-                .v(lt_ms)
-                .v(lt_fc2w)
-                .v(lt_fc2b)
-                .v(lt_nw)
-                .v(lt_sc)
-                .v(lt_mh)
-                .v(lt_ind),
-        )?;
+        if any_pen {
+            self.launch_ctree_ops(k, dfw, blk, l_steps, beam, eff_n, use_schema)?;
+        }
 
         let is_sample = temp >= 1e-6;
         let mut h_meta = vec![0i32; 8];
@@ -3315,15 +3899,28 @@ impl NemoChonkDFlash2 {
         let mut h_anc = vec![0u32; eff_n];
         let mut h_q = if is_sample { vec![0.0f32; eff_n * sel_k] } else { Vec::new() };
         let mut h_cands = if is_sample { vec![0u32; l_steps * sel_k] } else { Vec::new() };
-        k.ptx.dtoh_async(dp(&dfw.ctree_meta), &mut h_meta)?;
-        k.ptx.dtoh_async(dp(&dfw.ctree_tok), &mut h_tok)?;
-        k.ptx.dtoh_async(dp(&dfw.ctree_par), &mut h_par)?;
-        k.ptx.dtoh_async(dp(&dfw.ctree_anc), &mut h_anc)?;
-        if is_sample {
-            k.ptx.dtoh_async(dp(&dfw.ctree_q), &mut h_q)?;
-            k.ptx.dtoh_async(dp(&dfw.ctree_cands), &mut h_cands)?;
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut rb = ring.begin_readback_raw(k.stream());
+            rb.push_dev(dp(&dfw.ctree_meta), std::mem::size_of_val(&h_meta[..]))?;
+            rb.push_dev(dp(&dfw.ctree_tok), std::mem::size_of_val(&h_tok[..]))?;
+            rb.push_dev(dp(&dfw.ctree_par), std::mem::size_of_val(&h_par[..]))?;
+            rb.push_dev(dp(&dfw.ctree_anc), std::mem::size_of_val(&h_anc[..]))?;
+            if is_sample {
+                rb.push_dev(dp(&dfw.ctree_q), std::mem::size_of_val(&h_q[..]))?;
+                rb.push_dev(dp(&dfw.ctree_cands), std::mem::size_of_val(&h_cands[..]))?;
+            }
+            let ticket = rb.commit()?;
+            k.sync()?;
+            ring.readback_copy_slice(&ticket, 0, &mut h_meta);
+            ring.readback_copy_slice(&ticket, 1, &mut h_tok);
+            ring.readback_copy_slice(&ticket, 2, &mut h_par);
+            ring.readback_copy_slice(&ticket, 3, &mut h_anc);
+            if is_sample {
+                ring.readback_copy_slice(&ticket, 4, &mut h_q);
+                ring.readback_copy_slice(&ticket, 5, &mut h_cands);
+            }
         }
-        k.sync()?;
 
         let n_act = (h_meta[0] as usize).clamp(1, eff_n);
         let max_depth = h_meta[1].max(0) as usize;
@@ -3360,7 +3957,12 @@ impl NemoChonkDFlash2 {
             return Ok(());
         }
         let path_i32: Vec<i32> = path_nodes.iter().map(|&p| p as i32).collect();
-        k.ptx.htod_async(&path_i32, dp(&dfw.tree_path_nodes))?;
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&dfw.tree_path_nodes), &path_i32)?;
+            up.commit()?;
+        }
         let row_elems = self.cfg.tap_concat_dim();
         let gx = (row_elems / 4).max(1).div_ceil(256) as u32;
         k.launch(
@@ -4868,6 +5470,56 @@ mod tests {
     }
 
     #[test]
+    fn df2_shard_kv2_tp1_through_tp8() {
+        let cfg = NemoChonkDFlash2Config::from_json_str(
+            r#"{
+                "architectures": ["DFlash2DraftModel"],
+                "dflash_config": { "target_layer_ids": [0, 10, 19, 29, 39] },
+                "hidden_size": 3072,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "vocab_size": 262144
+            }"#,
+        )
+        .unwrap();
+        for &world in &[1usize, 2, 3, 4, 6, 8] {
+            let shards: Vec<NcDf2Shard> = (0..world)
+                .map(|r| NcDf2Shard::compute(&cfg, r, world))
+                .collect();
+            if world > 1 {
+                assert!(
+                    shards.iter().all(|s| s.backbone_sharded),
+                    "world={world} should shard KV=2 backbone instead of replicating"
+                );
+            }
+            let sum_nh: usize = shards.iter().map(|s| s.nh).sum();
+            let sum_di: usize = shards.iter().map(|s| s.ni()).sum();
+            assert_eq!(sum_nh, 32, "world={world} Q head sum");
+            assert_eq!(sum_di, 12288, "world={world} intermediate sum");
+            for (r, s) in shards.iter().enumerate() {
+                assert_eq!(s.nh % s.nkv, 0, "world={world} rank={r} integer GQA");
+                assert_eq!(s.h0 / (32 / 2), s.kv0, "world={world} rank={r} single KV group start");
+                let h_end = s.h0 + s.nh - 1;
+                assert!(
+                    (h_end / (32 / 2)) >= s.kv0 && (h_end / (32 / 2)) < s.kv0 + s.nkv,
+                    "world={world} rank={r} Q range ({}..{}) must stay inside kv range ({}..{})",
+                    s.h0,
+                    s.h0 + s.nh,
+                    s.kv0,
+                    s.kv0 + s.nkv,
+                );
+                if r + 1 < world {
+                    assert_eq!(s.h0 + s.nh, shards[r + 1].h0);
+                    assert_eq!(s.d1, shards[r + 1].d0);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "exercises is_causal, MixerReadout, UBTree scales, mask_embedding, StreamMean + 2-lane T=1.0 under memcheck on .16"]
     fn dflash2_variants_memcheck() {
         use crate::nemochonk::chat::tekken::TekkenTokenizer;
@@ -4932,5 +5584,308 @@ mod tests {
             rollback_after_verify(k, &mut slots[0], &sc, p0[0], 1).unwrap();
             eprintln!("[df2-variants-memcheck] {tag}: OK (is_causal={}, mask_emb={}, ub_scales={})", df2.cfg.is_causal, df2.mask_embed.is_some(), df2.sel_unary_scale.is_some());
         }
+    }
+
+    #[test]
+    fn nc_rec_sidecar_header_and_e4m3_decode() {
+        let e4m3 = |u: u8| -> f32 {
+            let s = (u >> 7) & 1;
+            let e = (u >> 3) & 0xF;
+            let m = u & 7;
+            let mag = if e == 0 {
+                (m as f32) * (1.0 / 512.0)
+            } else {
+                f32::from_bits(((e as u32 + 120) << 23) | ((m as u32) << 20))
+            };
+            if s != 0 { -mag } else { mag }
+        };
+        assert_eq!(e4m3(0x00), 0.0);
+        assert_eq!(e4m3(0x80), -0.0);
+        assert!((e4m3(0x38) - 1.0).abs() < 1e-6);
+        assert!((e4m3(0xB8) + 1.0).abs() < 1e-6);
+        assert!((e4m3(0x7E) - 448.0).abs() < 1e-3);
+        assert!((e4m3(0x01) - (1.0 / 512.0)).abs() < 1e-7);
+
+        let h = 4usize;
+        let v = 3usize;
+        let mut payload = Vec::new();
+        let mut hdr = serde_json::Map::new();
+        let mut push_t = |name: &str, dtype: &str, shape: Vec<usize>, bytes: &[u8]| {
+            let o0 = payload.len();
+            payload.extend_from_slice(bytes);
+            let o1 = payload.len();
+            hdr.insert(
+                name.to_string(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [o0, o1]}),
+            );
+        };
+        let meta: Vec<u8> = [1i32, 256, 1, h as i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        push_t("rec_meta", "I32", vec![4], &meta);
+        push_t("w_gi_u", "BF16", vec![512, h], &vec![0u8; 512 * h * 2]);
+        push_t("b_gi", "F32", vec![512], &vec![0u8; 512 * 4]);
+        push_t("tok_gi_fp8", "F8_E4M3", vec![v, 512], &vec![0x38u8; v * 512]);
+        push_t("tok_gi_scale", "F32", vec![v, 2], &vec![0u8; v * 2 * 4]);
+        push_t("tok_out_fp8", "F8_E4M3", vec![v, 256], &vec![0x38u8; v * 256]);
+        push_t("tok_out_scale", "F32", vec![v], &vec![0u8; v * 4]);
+
+        let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(&payload);
+
+        let parsed = read_rec_sidecar_from_reader(std::io::Cursor::new(&file_bytes), h, v).unwrap();
+        assert!(parsed.additive);
+        assert_eq!(parsed.w_gi_u.len(), 512 * h);
+        assert_eq!(parsed.tok_gi_fp8.len(), v * 512);
+        assert_eq!(parsed.tok_out_fp8.len(), v * 256);
+        assert!(read_rec_sidecar_from_reader(std::io::Cursor::new(&file_bytes), h + 1, v).is_err());
+    }
+
+    #[test]
+    #[ignore = "bisects DWarp-v25 Bf12/Nvfp4Safe vs Bf16 parity per linear and end-to-end on GPU (.17)"]
+    fn df2_bf12_nvfp4_layer_bisect() {
+        use crate::nemochonk::config::{bf16_to_f32, f32_to_bf16_rne};
+        use crate::nemochonk::gpu::dp;
+        use crate::nemochonk::gpu::weights::resolve_col_sparse_policy;
+        use crate::nemochonk::tp::shard::NemoChonkShard;
+
+        let model_dir = Path::new("/models/NemoChonk/NemoChonk-Nano-95B-A7B-Preview");
+        let draft_dir = Path::new("/models/NemoChonk/NemoChonk-Nano-95B-A7B-DWarp-v25");
+        let dev = CudaDevice::new(0).unwrap();
+        let k = NemoChonkKernels::load(&dev).unwrap();
+        let cfg = NemoChonkConfig::from_dir(model_dir).unwrap();
+        let shard = NemoChonkShard::solo(&cfg).unwrap();
+        let pol = resolve_col_sparse_policy(&cfg, &shard, NemoChonkDenseDtype::Bf12, true);
+        eprintln!("[col-sparse-policy] {pol:?}");
+
+        let df_bf16 = NemoChonkDFlash2::load(draft_dir, &cfg, &dev, 0, 1, NemoChonkDenseDtype::Bf16, true, false, true, None, None).unwrap();
+        let df_bf12 = NemoChonkDFlash2::load(draft_dir, &cfg, &dev, 0, 1, NemoChonkDenseDtype::Bf12, true, false, true, None, None).unwrap();
+        let df_nv4  = NemoChonkDFlash2::load(draft_dir, &cfg, &dev, 0, 1, NemoChonkDenseDtype::Nvfp4Safe, true, false, true, None, None).unwrap();
+
+        let max_k = 16384usize;
+        let max_n = 16384usize;
+        let m_max = 36usize;
+        let mut x_host = vec![0u16; m_max * max_k];
+        for r in 0..m_max {
+            for c in 0..max_k {
+                let s = (((r * 131 + c * 17) % 251) as f32 - 125.0) / 500.0;
+                x_host[r * max_k + c] = f32_to_bf16_rne(s);
+            }
+        }
+        let x_dev = dev.htod_sync_copy(&x_host).unwrap();
+        let y_u16 = dev.alloc_zeros::<u16>(m_max * max_n).unwrap();
+        let y_f32 = dev.alloc_zeros::<f32>(m_max * max_n).unwrap();
+
+        let run_one = |w: &NemoChonkDenseDev, m: usize, ks: usize, f32_out: bool, x_ptr: u64| -> Vec<f32> {
+            let nn = w.n_out();
+            if f32_out {
+                k.dense_gemm_f32(w, x_ptr, dp(&y_f32), m, ks, false).unwrap();
+                k.sync().unwrap();
+                let v = dev.dtoh_sync_copy(&y_f32).unwrap();
+                v[..m * nn].to_vec()
+            } else {
+                k.dense_gemm(w, x_ptr, dp(&y_u16), m, ks).unwrap();
+                k.sync().unwrap();
+                let v = dev.dtoh_sync_copy(&y_u16).unwrap();
+                v[..m * nn].iter().map(|&u| bf16_to_f32(u)).collect()
+            }
+        };
+
+        let cmp = |tag: &str, m: usize, nn: usize, a: &[f32], b: &[f32]| -> bool {
+            let mut worst_r = 0usize;
+            let mut worst_rel = 0.0f64;
+            let mut row0_cos = 0.0f64;
+            let mut row_last_cos = 0.0f64;
+            for r in 0..m {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut d2 = 0.0f64;
+                for c in 0..nn {
+                    let va = a[r * nn + c] as f64;
+                    let vb = b[r * nn + c] as f64;
+                    dot += va * vb;
+                    na += va * va;
+                    nb += vb * vb;
+                    d2 += (va - vb) * (va - vb);
+                }
+                let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
+                let rel = if na > 0.0 { (d2 / na).sqrt() } else { d2.sqrt() };
+                if r == 0 { row0_cos = cos; }
+                if r + 1 == m { row_last_cos = cos; }
+                if rel > worst_rel { worst_rel = rel; worst_r = r; }
+            }
+            let bad = worst_rel > 0.15 || row_last_cos < 0.90 || row0_cos < 0.90;
+            if bad {
+                eprintln!("[FAIL] {tag} m={m} N={nn}: r0_cos={row0_cos:.4} r{}_cos={row_last_cos:.4} worst_r={worst_r} rel={worst_rel:.4}", m - 1);
+            }
+            bad
+        };
+
+        let mut linear_fails = 0usize;
+        let check_w = |fails: &mut usize, name: &str, m: usize, f32_out: bool, w16: &NemoChonkDenseDev, w12: &NemoChonkDenseDev, w4: &NemoChonkDenseDev| {
+            let nn = w16.n_out();
+            let kk = w16.k_in();
+            // Compact x buffer for ks == kk
+            let mut x_c = vec![0u16; m * kk];
+            for r in 0..m {
+                x_c[r * kk..(r + 1) * kk].copy_from_slice(&x_host[r * max_k..r * max_k + kk]);
+            }
+            let xc_dev = dev.htod_sync_copy(&x_c).unwrap();
+            let mut ref_rows = Vec::with_capacity(m * nn);
+            for r in 0..m {
+                ref_rows.extend_from_slice(&run_one(w16, 1, kk, f32_out, dp(&xc_dev) + (r * kk * 2) as u64));
+            }
+            for &(ks_tag, ks, x_ptr) in &[("tight", kk, dp(&xc_dev)), ("strided", max_k, dp(&x_dev))] {
+                let o16 = run_one(w16, m, ks, f32_out, x_ptr);
+                let o12 = run_one(w12, m, ks, f32_out, x_ptr);
+                let o4  = run_one(w4,  m, ks, f32_out, x_ptr);
+                if cmp(&format!("bf16/{ks_tag}/{name}"), m, nn, &ref_rows, &o16) { *fails += 1; }
+                if cmp(&format!("bf12/{ks_tag}/{name}"), m, nn, &ref_rows, &o12) { *fails += 1; }
+                if cmp(&format!("nv4 /{ks_tag}/{name}"), m, nn, &ref_rows, &o4)  { *fails += 1; }
+            }
+        };
+
+        for &m in &[1usize, 15, 16, 36] {
+            check_w(&mut linear_fails, "fc", m, false, &df_bf16.fc, &df_bf12.fc, &df_nv4.fc);
+            check_w(&mut linear_fails, "hp", m, true, &df_bf16.hp, &df_bf12.hp, &df_nv4.hp);
+            if let (Some(a), Some(b), Some(c)) = (&df_bf16.v25, &df_bf12.v25, &df_nv4.v25) {
+                check_w(&mut linear_fails, "edit_proj", m, false, &a.edit_proj, &b.edit_proj, &c.edit_proj);
+                check_w(&mut linear_fails, "delta_down", m, false, &a.delta_down, &b.delta_down, &c.delta_down);
+                check_w(&mut linear_fails, "delta_up", m, false, &a.delta_up, &b.delta_up, &c.delta_up);
+                check_w(&mut linear_fails, "pair_gate_h", m, false, &a.pair_gate_h, &b.pair_gate_h, &c.pair_gate_h);
+            }
+            for li in 0..df_bf16.layers.len() {
+                let (a, b, c) = (&df_bf16.layers[li], &df_bf12.layers[li], &df_nv4.layers[li]);
+                check_w(&mut linear_fails, &format!("L{li}.kv_ctx"), m, false, &a.kv_ctx, &b.kv_ctx, &c.kv_ctx);
+                check_w(&mut linear_fails, &format!("L{li}.attn_kp"), m, true, &a.attn_kp, &b.attn_kp, &c.attn_kp);
+                check_w(&mut linear_fails, &format!("L{li}.qkv"), m, false, &a.qkv, &b.qkv, &c.qkv);
+                check_w(&mut linear_fails, &format!("L{li}.o_proj"), m, false, &a.o_proj, &b.o_proj, &c.o_proj);
+                check_w(&mut linear_fails, &format!("L{li}.mlp_kp"), m, true, &a.mlp_kp, &b.mlp_kp, &c.mlp_kp);
+                check_w(&mut linear_fails, &format!("L{li}.gu"), m, false, &a.gu, &b.gu, &c.gu);
+                check_w(&mut linear_fails, &format!("L{li}.down"), m, false, &a.down, &b.down, &c.down);
+                if let (Some(wa), Some(wb), Some(wc)) = (&a.dsa_q_proj, &b.dsa_q_proj, &c.dsa_q_proj) {
+                    check_w(&mut linear_fails, &format!("L{li}.dsa_q"), m, false, wa, wb, wc);
+                }
+                if let (Some(wa), Some(wb), Some(wc)) = (&a.dsa_o_proj, &b.dsa_o_proj, &c.dsa_o_proj) {
+                    check_w(&mut linear_fails, &format!("L{li}.dsa_o"), m, false, wa, wb, wc);
+                }
+            }
+        }
+        eprintln!("[linear-bisect] total_fails={linear_fails}");
+
+        // End-to-end bisect at pt=36 + commit_ctx(m=12): compare ctx_fc, ctx_th, kc/vc, h, hp_out, top_ids, toks
+        use crate::nemochonk::chat::{render_chat_prompt, NemoChonkChunk, NemoChonkMessage, TekkenTokenizer};
+        use crate::nemochonk::config::NemoChonkKvDtype;
+        use crate::nemochonk::model::{argmax_vocab_parallel, forward_trunk_prefill_chunk_with_taps};
+        use crate::nemochonk::model::scratch::NemoChonkScratch;
+        use crate::nemochonk::model::state::NemoChonkState;
+        use crate::reasoning_opts::ResolvedReasoning;
+        use crate::request_opts::BudgetChoice;
+        let xport = NemoChonkXport::solo(cfg.dim + cfg.moe.expert_latent_dim);
+        let tok = TekkenTokenizer::from_dir(model_dir).unwrap();
+        let mut model = NemoChonkModelDev::load_staged(&dev, model_dir, &cfg, &shard, NemoChonkDenseDtype::Bf12, false).unwrap();
+        model.ensure_draft_head(&dev, model_dir).unwrap();
+        let rendered = render_chat_prompt(
+            &tok,
+            &[NemoChonkMessage::User(vec![NemoChonkChunk::Text(
+                "Write a clean, well-documented ANSI C implementation of a red-black tree with insertion, deletion, and lookup.".to_string(),
+            )])],
+            &[],
+            &ResolvedReasoning { enable_thinking: false, effort: None, budget: None, budget_choice: BudgetChoice::Unset },
+            None,
+        ).unwrap();
+        let prompt: Vec<i32> = rendered.tokens.iter().take(36).map(|&t| t as i32).collect();
+        let pt = prompt.len();
+        eprintln!("[e2e-bisect] pt={pt}");
+        let max_seq = 2048usize;
+        let mut sc = NemoChonkScratch::alloc(&dev, &cfg, &shard, max_seq).unwrap();
+        let mut slot = NemoChonkState::alloc(&dev, &cfg, &shard, max_seq, NemoChonkKvDtype::Bf12, false).unwrap();
+
+        let dw_ref = df_bf16.new_work(&model, 512).unwrap();
+        forward_trunk_prefill_chunk_with_taps(
+            k, &model, &xport, &mut slot, &mut sc, &prompt, None, None, 0, true, Some(df_bf16.tap_spec(&dw_ref)),
+        ).unwrap();
+        k.sync().unwrap();
+        let anchor = argmax_vocab_parallel(k, &model, &xport, &sc, 1).unwrap()[0].0;
+
+        let cmp_bf16_slice = |tag: &str, m: usize, cols: usize, a: &[u16], b: &[u16]| {
+            let af: Vec<f32> = a.iter().map(|&u| bf16_to_f32(u)).collect();
+            let bf: Vec<f32> = b.iter().map(|&u| bf16_to_f32(u)).collect();
+            if !cmp(tag, m, cols, &af, &bf) {
+                eprintln!("[OK]   {tag} m={m} N={cols}");
+            }
+        };
+
+        struct E2eSnap {
+            ctx_fc: Vec<u16>,
+            ctx_th: Vec<u16>,
+            kc0: Vec<u16>,
+            vc0: Vec<u16>,
+            kc_last: Vec<u16>,
+            h_pass1: Vec<u16>,
+            hp_out: Vec<f32>,
+            top_ids: Vec<i32>,
+            toks_2bit: Vec<u32>,
+            toks_full: Vec<u32>,
+        }
+        let run_e2e = |df: &NemoChonkDFlash2, tag: &str| -> E2eSnap {
+            let dw = df.new_work(&model, 512).unwrap();
+            let mut df_slots = df.new_lazy_slots(1);
+            df.ensure_slot_and_cap(k, &mut df_slots, 0, max_seq, pt).unwrap();
+            df.commit_ctx_from_ptr(k, &dw, df_slots[0].as_mut().unwrap(), dp(&dw_ref.taps_bf16), pt, 0).unwrap();
+            k.sync().unwrap();
+
+            let ctx_fc = dev.dtoh_sync_copy(&dw.ctx_fc).unwrap()[..pt * cfg.dim].to_vec();
+            let ctx_th = dev.dtoh_sync_copy(&dw.ctx_th).unwrap()[..pt * cfg.dim].to_vec();
+            let dl = df_slots[0].as_ref().unwrap();
+            let row_el = dl.nkv * dl.head_dim;
+            let kc0 = dev.dtoh_sync_copy(&dl.kc[0]).unwrap()[..pt * row_el].to_vec();
+            let vc0 = dev.dtoh_sync_copy(&dl.vc[0]).unwrap()[..pt * row_el].to_vec();
+            let li_last = dl.kc.len() - 1;
+            let kc_last = dev.dtoh_sync_copy(&dl.kc[li_last]).unwrap()[..pt * row_el].to_vec();
+
+            let dr_2bit = df.draft_batched(
+                k, &model, &xport, &dw, &df_slots, &[0], &[anchor], &[pt], df.block, df.block - 1,
+                &[0.0], &[1.0], &[0.0], &[0], &[1.0], &[0.0], &[0.0], &[1], None, None, false,
+            ).unwrap().pop().unwrap();
+            let h_pass1 = dev.dtoh_sync_copy(&dw.h).unwrap()[..df.block * df.cfg.hidden_size].to_vec();
+            let hp_out = dev.dtoh_sync_copy(&dw.hp_out).unwrap()[..(df.block - 1) * df.cfg.selector_rank].to_vec();
+            let top_ids = dev.dtoh_sync_copy(&dw.top_ids).unwrap()[..(df.block - 1) * DF2_CAND_STRIDE].to_vec();
+            let dr_full = df.draft_batched(
+                k, &model, &xport, &dw, &df_slots, &[0], &[anchor], &[pt], df.block, df.block - 1,
+                &[0.0], &[1.0], &[0.0], &[0], &[1.0], &[0.0], &[0.0], &[1], None, None, true,
+            ).unwrap().pop().unwrap();
+            eprintln!("[e2e-{tag}] anchor={anchor} toks_2bit={:?} toks_full={:?}", dr_2bit.toks, dr_full.toks);
+            E2eSnap {
+                ctx_fc, ctx_th, kc0, vc0, kc_last, h_pass1, hp_out, top_ids,
+                toks_2bit: dr_2bit.toks, toks_full: dr_full.toks,
+            }
+        };
+
+        let s16 = run_e2e(&df_bf16, "bf16");
+        let s12 = run_e2e(&df_bf12, "bf12");
+        let s4  = run_e2e(&df_nv4,  "nv4 ");
+
+        let nl = df_bf16.layers.len();
+        let row_el = df_bf16.shard.nkv * df_bf16.cfg.head_dim;
+        for (name, s) in [("bf12", &s12), ("nv4", &s4)] {
+            cmp_bf16_slice(&format!("{name}/ctx_fc"), pt, cfg.dim, &s16.ctx_fc, &s.ctx_fc);
+            cmp_bf16_slice(&format!("{name}/ctx_th"), pt, cfg.dim, &s16.ctx_th, &s.ctx_th);
+            cmp_bf16_slice(&format!("{name}/kc0"), pt, row_el, &s16.kc0, &s.kc0);
+            cmp_bf16_slice(&format!("{name}/vc0"), pt, row_el, &s16.vc0, &s.vc0);
+            cmp_bf16_slice(&format!("{name}/kc_L{}", nl - 1), pt, row_el, &s16.kc_last, &s.kc_last);
+            cmp_bf16_slice(&format!("{name}/h_pass1"), df_bf16.block, df_bf16.cfg.hidden_size, &s16.h_pass1, &s.h_pass1);
+            let _ = cmp(&format!("{name}/hp_out"), df_bf16.block - 1, df_bf16.cfg.selector_rank, &s16.hp_out, &s.hp_out);
+            eprintln!("[{name}] top_ids_pos0 ref={:?} got={:?}", &s16.top_ids[..DF2_CAND_STRIDE.min(8)], &s.top_ids[..DF2_CAND_STRIDE.min(8)]);
+            eprintln!("[{name}] toks_2bit match={}/{} toks_full match={}/{}",
+                s16.toks_2bit.iter().zip(&s.toks_2bit).filter(|(a, b)| a == b).count(), s16.toks_2bit.len(),
+                s16.toks_full.iter().zip(&s.toks_full).filter(|(a, b)| a == b).count(), s16.toks_full.len());
+        }
+        assert_eq!(linear_fails, 0, "linear bisect had {linear_fails} failures");
     }
 }

@@ -31,6 +31,9 @@ pub struct Pool {
     /// (buffer, BUCKET capacity) — never the caller's exact `n`. See `bucket`.
     free: Vec<(S, usize)>,
     free_bf16: Vec<(B, usize)>,
+    /// Device addresses frozen inside captured decode / sample CUDA graphs; never freed by
+    /// `trim()` or OOM drop-and-retry so graph replays can never hit use-after-`cuMemFree`.
+    pinned_ptrs: std::collections::HashSet<u64>,
     cached_bytes: usize,
     cap_bytes: usize,
     /// E13 tripwire: set around cuStreamBeginCapture/EndCapture (capture_verify_graph). An alloc in
@@ -329,11 +332,49 @@ fn bucket_down(cap: usize) -> usize {
 impl Pool {
     pub fn new(dev: Arc<CudaDevice>) -> Self {
         let _ = dev.bind_to_thread();
+        let is_uma = crate::memwatch::is_integrated_uma();
         let cap_bytes = cudarc::driver::result::mem_get_info()
-            .map(|(_, total)| (total / 16).clamp(256 << 20, POOL_CAP_BYTES))
+            .map(|(_, total)| {
+                if !is_uma && total <= (20 << 30) {
+                    256 << 20
+                } else {
+                    (total / 16).clamp(256 << 20, POOL_CAP_BYTES)
+                }
+            })
             .unwrap_or(POOL_CAP_BYTES);
-        Pool { dev, free: vec![], free_bf16: vec![], cached_bytes: 0, cap_bytes,
-               capturing: std::cell::Cell::new(false) }
+        Pool {
+            dev,
+            free: vec![],
+            free_bf16: vec![],
+            pinned_ptrs: std::collections::HashSet::new(),
+            cached_bytes: 0,
+            cap_bytes,
+            capturing: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Pin all buffers currently cached in `self.free` / `self.free_bf16` so their device
+    /// addresses (frozen into boot decode / sample CUDA graphs) can never be `cuMemFree`d.
+    pub fn pin_cached(&mut self) {
+        for (buf, _) in &self.free {
+            self.pinned_ptrs.insert(*buf.device_ptr() as u64);
+        }
+        for (buf, _) in &self.free_bf16 {
+            self.pinned_ptrs.insert(*buf.device_ptr() as u64);
+        }
+    }
+
+    fn drop_unpinned_for_oom(&mut self) -> usize {
+        let before = self.cached_bytes;
+        let _ = self.dev.synchronize();
+        let pinned = &self.pinned_ptrs;
+        self.free
+            .retain(|(buf, _)| pinned.contains(&(*buf.device_ptr() as u64)));
+        self.free_bf16
+            .retain(|(buf, _)| pinned.contains(&(*buf.device_ptr() as u64)));
+        self.cached_bytes = self.free.iter().map(|x| x.0.len() * 4).sum::<usize>()
+            + self.free_bf16.iter().map(|x| x.0.len() * 2).sum::<usize>();
+        before.saturating_sub(self.cached_bytes)
     }
 
     pub fn get(&mut self, n: usize) -> S {
@@ -394,11 +435,7 @@ impl Pool {
         match self.dev.alloc_zeros::<f32>(n) {
             Ok(b) => b,
             Err(_) => {
-                let freed = self.cached_bytes;
-                let _ = self.dev.synchronize();
-                self.free.clear();
-                self.free_bf16.clear();
-                self.cached_bytes = 0;
+                let freed = self.drop_unpinned_for_oom();
                 eprintln!("[pool] OUT OF MEMORY allocating {} f32 — dropped {:.1} MB of cached buffers, retrying",
                           n, freed as f64 / 1e6);
                 self.dev.alloc_zeros::<f32>(n).expect("alloc f32 after dropping the pool cache")
@@ -410,11 +447,7 @@ impl Pool {
         match self.dev.alloc_zeros::<half::bf16>(n) {
             Ok(b) => b,
             Err(_) => {
-                let freed = self.cached_bytes;
-                let _ = self.dev.synchronize();
-                self.free.clear();
-                self.free_bf16.clear();
-                self.cached_bytes = 0;
+                let freed = self.drop_unpinned_for_oom();
                 eprintln!("[pool] OUT OF MEMORY allocating {} bf16 — dropped {:.1} MB of cached buffers, retrying",
                           n, freed as f64 / 1e6);
                 self.dev.alloc_zeros::<half::bf16>(n).expect("alloc bf16 after dropping the pool cache")
@@ -522,12 +555,26 @@ impl Pool {
         if self.cached_bytes <= self.cap_bytes { return; }
         let before = self.cached_bytes;
         self.dev.synchronize().unwrap();      // no queued kernel may still reference what we free
-        // Drop the biggest buffers first: they are the ones a rare long prompt left behind.
-        self.free.sort_by_key(|x| x.0.len());
-        self.free_bf16.sort_by_key(|x| x.0.len());
+        // Drop the biggest UNPINNED buffers first (pinned buffers hold device pointers frozen into
+        // captured CUDA graphs and must never be freed).
+        let pinned = &self.pinned_ptrs;
+        self.free
+            .sort_by_key(|x| (!pinned.contains(&(*x.0.device_ptr() as u64)), x.0.len()));
+        self.free_bf16
+            .sort_by_key(|x| (!pinned.contains(&(*x.0.device_ptr() as u64)), x.0.len()));
         while self.cached_bytes > self.cap_bytes {
-            let f32_big = self.free.last().map(|x| x.0.len() * 4).unwrap_or(0);
-            let bf_big = self.free_bf16.last().map(|x| x.0.len() * 2).unwrap_or(0);
+            let f32_big = self
+                .free
+                .last()
+                .filter(|x| !self.pinned_ptrs.contains(&(*x.0.device_ptr() as u64)))
+                .map(|x| x.0.len() * 4)
+                .unwrap_or(0);
+            let bf_big = self
+                .free_bf16
+                .last()
+                .filter(|x| !self.pinned_ptrs.contains(&(*x.0.device_ptr() as u64)))
+                .map(|x| x.0.len() * 2)
+                .unwrap_or(0);
             if f32_big == 0 && bf_big == 0 { break; }
             if f32_big >= bf_big {
                 self.free.pop();                          // dropped here -> device memory freed

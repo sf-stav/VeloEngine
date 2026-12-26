@@ -467,7 +467,7 @@ impl NemoChonkState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn alloc_inner(
+    pub(crate) fn alloc_inner(
         dev: &Arc<CudaDevice>,
         cfg: &NemoChonkConfig,
         shard: &NemoChonkShard,
@@ -867,6 +867,42 @@ impl NemoChonkState {
             self.mtp_seq_len = snap.mtp_seq_len;
             self.page_sigs = snap.page_sigs.clone();
             self.page_sigs.truncate(snap.seq_len / crate::nemochonk::model::scratch::DSA_PAGE_SIZE);
+            // Rebuild Box+Ball bounds for restored prefix pages so pruned DSA scoring never sees
+            // stale/zeroed VMM bounds after a prefix-cache hit.
+            let max_pages = self
+                .max_seq
+                .div_ceil(crate::nemochonk::model::scratch::DSA_PAGE_SIZE)
+                .max(1);
+            if self.helix_world <= 1 {
+                let np_dsa = self.seq_len / crate::nemochonk::model::scratch::DSA_PAGE_SIZE;
+                if np_dsa > 0 {
+                    for lc in &self.dsa_layers {
+                        let pb_ptr = lc.idx_pb_ptr();
+                        if pb_ptr != 0 {
+                            k.dsa_page_bounds_build_range(
+                                lc.idx_k_ptr(),
+                                pb_ptr,
+                                0,
+                                np_dsa,
+                                max_pages,
+                            )?;
+                        }
+                    }
+                }
+            }
+            if let Some(mc) = self.mtp_cache.as_ref() {
+                let np_mtp = self.mtp_seq_len / crate::nemochonk::model::scratch::DSA_PAGE_SIZE;
+                let pb_ptr = mc.idx_pb_ptr();
+                if np_mtp > 0 && pb_ptr != 0 {
+                    k.dsa_page_bounds_build_range(
+                        mc.idx_k_ptr(),
+                        pb_ptr,
+                        0,
+                        np_mtp,
+                        max_pages,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
