@@ -195,6 +195,9 @@ pub enum ServingMsg {
     /// lockstep agree); with ONE draft and ONE proposal law on every rank the real-q verify is
     /// rank-identical. `lane`/`p` are the tripwire: a node at another lane or position is out of step.
     Df2Draft { lane: u32, p: u64, tokens: Vec<u32>, q_rows: Vec<u32>, cand_tok: Vec<u32>, cand_q: Vec<u32> },
+    /// Worker node → head: boot/setup error payload matching `cluster::Msg::Error` on the
+    /// retained control stream after `watch.disarm(&streams)`.
+    Error { msg: String },
     /// LANERES3: one lockstep bit of the spill tier. Sent by EVERY rank at the same
     /// admission-phase program point (capture: my local snapshot write succeeded;
     /// restore: my local snapshot read succeeded), send+recv rendezvous, verdict =
@@ -295,9 +298,12 @@ pub fn send_serving(w: &mut impl std::io::Write, m: &ServingMsg) -> anyhow::Resu
     crate::cluster::send_json(w, m)
 }
 
-/// Receive one serving message. An `Err` here (clean EOF included) means the session is over.
+/// Receive one serving message. An `Err` here (clean EOF or remote `Error` frame) means the session failed/ended.
 pub fn recv_serving(r: &mut impl std::io::Read) -> anyhow::Result<ServingMsg> {
-    crate::cluster::recv_json(r)
+    match crate::cluster::recv_json::<ServingMsg>(r)? {
+        ServingMsg::Error { msg } => anyhow::bail!("{msg}"),
+        other => Ok(other),
+    }
 }
 
 #[cfg(test)]
@@ -349,7 +355,19 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("SpillFlag"), "{s}");
         let back: ServingMsg = serde_json::from_str(&s).unwrap();
-        matches!(back, ServingMsg::SpillFlag { ok: true });
+        assert!(matches!(back, ServingMsg::SpillFlag { ok: true }));
+    }
+
+    #[test]
+    fn recv_serving_surfaces_remote_error_frame() {
+        let mut wire = Vec::new();
+        let err_json = serde_json::json!({ "Error": { "msg": "node rank 1: test failure" } }).to_string();
+        wire.extend_from_slice(&(err_json.len() as u32).to_be_bytes());
+        wire.extend_from_slice(err_json.as_bytes());
+        let mut cur = std::io::Cursor::new(wire);
+        let err = recv_serving(&mut cur).expect_err("Error frame must return Err");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("node rank 1: test failure"), "unexpected msg: {msg}");
     }
 
     /// W2 / GaaD TP: a `WireRequest` carrying `schema_spec` round-trips over JSON and rebuilds

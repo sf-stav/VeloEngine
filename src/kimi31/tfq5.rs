@@ -537,10 +537,28 @@ impl KimiTfp5Reader {
         let mut w2_word_offs = Vec::with_capacity(n_local);
         let mut w2_rx2 = Vec::with_capacity(n_local);
         let mut meta_triples = Vec::with_capacity(n_local);
+        // Support three `.tffp5` EP layouts transparently:
+        //   1. Full unsliced file containing `0..N_total`: look up global `e in e0..e1`.
+        //   2. Pre-sliced EP file keeping original global names (`e{e0:03}..e{e1-1:03}`): look up `e`.
+        //   3. Pre-sliced EP file relabeled 0-based (`e000..e{n_local-1:03}` when global `e0` is absent
+        //      and exactly `n_local` zero-based experts exist): map `e -> e - e0`.
+        let relabeled_from_zero = e0 > 0
+            && !idx.contains_key(&(e0, 0))
+            && idx.contains_key(&(0, 0))
+            && idx.contains_key(&(n_local - 1, 0))
+            && !idx.contains_key(&(n_local, 0));
+
         for e in e0..e1 {
-            let i1 = *idx.get(&(e, 0)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.gate", self.path.display()))?;
-            let i3 = *idx.get(&(e, 1)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.up", self.path.display()))?;
-            let i2 = *idx.get(&(e, 2)).ok_or_else(|| anyhow::anyhow!("{}: missing e{e:03}.down", self.path.display()))?;
+            let file_e = if relabeled_from_zero { e - e0 } else { e };
+            let i1 = *idx
+                .get(&(file_e, 0))
+                .ok_or_else(|| anyhow::anyhow!("{}: missing e{file_e:03}.gate (global {e})", self.path.display()))?;
+            let i3 = *idx
+                .get(&(file_e, 1))
+                .ok_or_else(|| anyhow::anyhow!("{}: missing e{file_e:03}.up (global {e})", self.path.display()))?;
+            let i2 = *idx
+                .get(&(file_e, 2))
+                .ok_or_else(|| anyhow::anyhow!("{}: missing e{file_e:03}.down (global {e})", self.path.display()))?;
             let m1 = &self.metas[i1];
             let m3 = &self.metas[i3];
             let m2 = &self.metas[i2];
@@ -1783,6 +1801,51 @@ mod tests {
                 "TP-sliced TFQ5 expert {e} diverged from full TP=1: max_diff={max_diff}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ep_range_loads_presliced_global_and_relabeled_zero_based_cpu() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kimi31_tfq5_ep_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let full_path = dir.join("moe_L01.tffp5");
+        let num_experts = 4usize;
+        let d_lat = 256usize;
+        let i_moe = 512usize;
+        write_synthetic_tfp5(&full_path, num_experts, d_lat, i_moe)?;
+
+        let full_rd = KimiTfp5Reader::open(&full_path)?;
+        let full_hi = full_rd.load_ep_range(2, 4, d_lat, i_moe)?;
+
+        // Case 1: Tfp5SliceGenSource::build keeps global e002..e003 names in a 2-expert file.
+        let gen = Tfp5SliceGenSource::build(&full_path, 2, 4)?;
+        let presliced_global_path = dir.join("ep_rank1_global.tffp5");
+        {
+            let mut f = File::create(&presliced_global_path)?;
+            gen.write_to(&mut f)?;
+            f.flush()?;
+        }
+        let global_rd = KimiTfp5Reader::open(&presliced_global_path)?;
+        let presliced_global = global_rd.load_ep_range(2, 4, d_lat, i_moe)?;
+        assert_eq!(full_hi.w1_w, presliced_global.w1_w);
+        assert_eq!(full_hi.w3_w, presliced_global.w3_w);
+        assert_eq!(full_hi.w2_w, presliced_global.w2_w);
+        assert_eq!(full_hi.w1_scales, presliced_global.w1_scales);
+
+        // Case 2: Pre-sliced 2-expert container relabeled 0-based (`e000..e001`), queried as global `2..4`.
+        let relabeled_path = dir.join("ep_rank1_relabeled.tffp5");
+        write_synthetic_tfp5(&relabeled_path, 2, d_lat, i_moe)?;
+        let relab_rd = KimiTfp5Reader::open(&relabeled_path)?;
+        let relab_as_0_2 = relab_rd.load_ep_range(0, 2, d_lat, i_moe)?;
+        let relab_as_2_4 = relab_rd.load_ep_range(2, 4, d_lat, i_moe)?;
+        assert_eq!(relab_as_0_2.w1_w, relab_as_2_4.w1_w);
+        assert_eq!(relab_as_0_2.w3_w, relab_as_2_4.w3_w);
+        assert_eq!(relab_as_0_2.w2_w, relab_as_2_4.w2_w);
+        // Out-of-bounds global slice overlapping beyond e001 must still error clearly.
+        assert!(relab_rd.load_ep_range(1, 3, d_lat, i_moe).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

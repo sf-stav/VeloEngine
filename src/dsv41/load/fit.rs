@@ -94,6 +94,51 @@ pub fn total(cfg: &Dsv41Config, i: &FitInput, lanes: usize, ctx: usize, chunk: u
 /// What the budget allows: what the box can give minus the floor and the margin.
 pub fn budget_of(i: &FitInput) -> u64 { i.avail.saturating_sub(i.floor).saturating_sub(MARGIN) }
 
+/// Pre-flight physical UMA check for `--kv-pool lazy --kv-pool-gb N`: CUDA `cuMemCreate` physical
+/// pool pages are pinned (cannot swap) and `[memwatch]` watches non-swap `MemAvailable`, so include
+/// `f.lanes * non_vmm_lane_bytes` + `extra_spec` and verify against non-swap `avail - floor - RESERVE`.
+pub fn check_lazy_pool(
+    cfg: &Dsv41Config,
+    weights: u64,
+    f: &Fit,
+    world: usize,
+    pool_bytes: u64,
+    non_swap_avail: u64,
+    floor: u64,
+) -> Result<()> {
+    let rows = f.chunk.max(crate::dsv41::tp::fwd::HEAD_MAX);
+    let ws = workspace(cfg, world, f.chunk, f.engram_cache_mib);
+    let non_vmm_lanes = (f.lanes as u64).saturating_mul(mem::non_vmm_lane_bytes(cfg, rows));
+    let extra_spec = mem::spec_bytes(f.lanes).saturating_sub(mem::SPEC_EST);
+    let need = weights
+        .saturating_add(ws)
+        .saturating_add(non_vmm_lanes)
+        .saturating_add(extra_spec)
+        .saturating_add(pool_bytes);
+    let phys_budget = non_swap_avail.saturating_sub(floor).saturating_sub(mem::RESERVE);
+    let budget = f.budget.min(phys_budget);
+    if need > budget {
+        let base_need = need.saturating_sub(pool_bytes);
+        let max_pb_gb = budget.saturating_sub(base_need) / 1_000_000_000;
+        let gib = |b: u64| b as f64 / GIB as f64;
+        bail!(
+            "memory fit failed at --tp {world}: weights ({:.2} GiB) + workspace ({:.2} GiB) + \
+             {} non-VMM lane(s) ({:.2} GiB) + dspark ({:.2} GiB) + --kv-pool lazy --kv-pool-gb ({:.2} GiB) \
+             = {:.2} GiB exceeds non-swap UMA budget {:.2} GiB (max safe --kv-pool-gb ~= {max_pb_gb}). \
+             Reduce --kv-pool-gb or --max-batch.",
+            gib(weights),
+            gib(ws),
+            f.lanes,
+            gib(non_vmm_lanes),
+            gib(extra_spec),
+            gib(pool_bytes),
+            gib(need),
+            gib(budget),
+        );
+    }
+    Ok(())
+}
+
 /// Fit `i` into the box, capping as the module doc says. Err only when nothing is left to cap.
 pub fn check(cfg: &Dsv41Config, i: &FitInput) -> Result<Fit> {
     let budget = budget_of(i);
@@ -361,5 +406,23 @@ mod tests {
         let t4 = total(&c, &i, 4, 32768, 2048, 2048);
         let t32 = total(&c, &i, 32, 32768, 2048, 2048);
         assert_eq!(t32 - t4, 28 * mem::lane_bytes(&c, 2048, 32768) + (mem::spec_bytes(32) - mem::spec_bytes(4)));
+    }
+
+    #[test]
+    fn lazy_pool_fit_accounts_for_32_non_vmm_lanes_and_non_swap_avail() {
+        let c = cfg();
+        let weights = (51.8 * GIB as f64) as u64;
+        // Box has 107 GiB non-swap MemAvailable, plus 10 GiB swap so regular fit::check passes:
+        let i = inp(51.8, 32, 262144, 2048, 117.0);
+        let f = check(&c, &i).unwrap();
+        assert_eq!(f.lanes, 32);
+        let non_swap_avail = 107 * GIB;
+        // --kv-pool-gb 48 (48e9 B = 44.70 GiB) exceeds non-swap UMA budget once 32 non-VMM lanes + RESERVE are included:
+        let err = check_lazy_pool(&c, weights, &f, 4, 48_000_000_000, non_swap_avail, 5_000_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Reduce --kv-pool-gb") && err.contains("32 non-VMM lane(s)"), "{err}");
+        // --kv-pool-gb 32 (32e9 B = 29.80 GiB) fits cleanly with full 3.5 GiB RESERVE above watchdog floor:
+        assert!(check_lazy_pool(&c, weights, &f, 4, 32_000_000_000, non_swap_avail, 5_000_000_000).is_ok());
     }
 }

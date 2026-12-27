@@ -42,8 +42,10 @@ pub const PROCESS_EST: u64 = 1280 * MIB;
 pub const SPEC_EST: u64 = 48 * MIB;
 /// DSpark per-lane buffer estimate scaled above 4 lanes (`TpSpec`: `tlog`, `dlog`, `taps`, `cut_recv`).
 pub fn spec_bytes(lanes: usize) -> u64 { SPEC_EST + lanes.saturating_sub(4) as u64 * (12 * MIB) }
-/// What the governor keeps free above the memwatch floor besides one prefix state.
-pub const RESERVE: u64 = 3 * GIB / 2;
+/// What the governor keeps free above the memwatch floor besides one prefix state
+/// (3.5 GiB reserves ~3.8 GB + longest snap ~= 4.0 GB above floor, matching all other families'
+/// 4 GiB UMA headroom for 146K-219K prefill workspaces, Engram page cache, and cross-rank skew).
+pub const RESERVE: u64 = 7 * GIB / 2;
 /// The Engram row cache's smallest size the fit caps it to.
 pub const CACHE_FLOOR_MIB: u64 = 512;
 
@@ -54,18 +56,29 @@ fn a256(n: usize) -> usize { (n + 255) / 256 * 256 }
 /// largest call, at least 256 MiB.
 pub fn arena_bytes(max_rows: usize) -> usize { (256usize << 20).max(max_rows << 19) }
 
-/// Device bytes of one TP lane (`TpModel::new_lane`, buffer for buffer): per layer the SWA ring and the call's linear
-/// rows, per KV source the caches for `max_seq` positions, the frontier ring and the latent rows.
-pub fn lane_bytes(cfg: &Dsv41Config, max_rows: usize, max_seq: usize) -> u64 {
+/// Non-VMM device bytes per TP lane (`Window` SWA rings + linear rows, frontier rings, and latent
+/// scratch) that are still allocated eagerly for every lane even under `--kv-pool lazy`.
+pub fn non_vmm_lane_bytes(cfg: &Dsv41Config, max_rows: usize) -> u64 {
     let hd = cfg.head_dim;
     let (slots, lin) = (cfg.swa_slots(), max_rows + cfg.window);
     let win = b256(slots * hd) + b256(slots * hd / 32) + b256(lin * hd) + b256(lin * hd / 32);
     let mut t = win * cfg.layers as u64;
     for &s in &cfg.kv_sources {
         let ratio = cfg.ratio(s);
-        let cap = max_seq / ratio.max(1) as usize + 2;
-        t += b256(cap * 288) + b256(cap * 64) + b256(cap * 4) + b256((max_rows + 1) * hd * 2);
+        t += b256((max_rows + 1) * hd * 2);
         if ratio >= 2 { t += 2 * b256(cfg.frontier_rows(ratio) * hd * 4); }
+    }
+    t
+}
+
+/// Device bytes of one TP lane (`TpModel::new_lane`, buffer for buffer): per layer the SWA ring and the call's linear
+/// rows, per KV source the caches for `max_seq` positions, the frontier ring and the latent rows.
+pub fn lane_bytes(cfg: &Dsv41Config, max_rows: usize, max_seq: usize) -> u64 {
+    let mut t = non_vmm_lane_bytes(cfg, max_rows);
+    for &s in &cfg.kv_sources {
+        let ratio = cfg.ratio(s);
+        let cap = max_seq / ratio.max(1) as usize + 2;
+        t += b256(cap * 288) + b256(cap * 64) + b256(cap * 4);
     }
     t
 }
@@ -308,9 +321,9 @@ impl Governor {
         Governor { floor: floor(), reserve: RESERVE + snap_max, max, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None }
     }
 
-    /// The pool's allowance now (None between samples, or when the floor is off and nothing limits the pool).
-    pub fn poll(&mut self, pool_bytes: u64) -> Option<u64> {
-        if self.last.map_or(false, |t| t.elapsed() < self.every) { return None; }
+    /// Immediate `avail` sample ignoring the 250 ms cooldown (used right before long prefill chunks
+    /// and prefix snapshot captures so rapid chunk chains cannot lag behind falling UMA headroom).
+    pub fn poll_now(&mut self, pool_bytes: u64) -> Option<u64> {
         self.last = Some(Instant::now());
         let a = avail()?;
         AVAIL.store(a, Relaxed);
@@ -319,6 +332,12 @@ impl Governor {
         ALLOWANCE.store(al, Relaxed);
         self.last_allowance = Some(al);
         Some(al)
+    }
+
+    /// The pool's allowance now (None between samples, or when the floor is off and nothing limits the pool).
+    pub fn poll(&mut self, pool_bytes: u64) -> Option<u64> {
+        if self.last.map_or(false, |t| t.elapsed() < self.every) { return None; }
+        self.poll_now(pool_bytes)
     }
 
     /// A trim is due after states were given back (at most once a second), or after `idle_every` without one.
@@ -404,5 +423,16 @@ mod tests {
         assert!(g.trim_due(true, None));
         assert!(!g.trim_due(true, None), "at most once a second");
         assert!(!g.trim_due(false, Some(Duration::from_secs(120))));
+    }
+
+    #[test]
+    fn dsv41_mem_reserve_and_non_vmm_lane_accounting() {
+        let c = cfg();
+        assert!(RESERVE >= 7 * GIB / 2, "146K-219K prefills require >= 3.5 GiB reserve above watchdog floor");
+        let nv = non_vmm_lane_bytes(&c, 2054);
+        assert!(nv > 40 * MIB && nv < lane_bytes(&c, 2054, 262144));
+        // On a box with 23.4 GB free and 5.0 GB floor, Governor keeps >= 3.5 GiB + snap_max above floor
+        let g = Governor::new(17_200_000_000, snap_bytes(&c, 262144));
+        assert!(g.reserve >= RESERVE);
     }
 }

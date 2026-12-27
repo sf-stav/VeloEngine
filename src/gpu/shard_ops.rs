@@ -269,6 +269,71 @@ pub(crate) fn moe_2d_span_for(
     (ep_world, best_it, (e0, e0 + e_cnt), (ni0, ni0 + ni_cnt))
 }
 
+/// Resolved `.tffp5` indexing parameters for `MoeTierManager` across full single-node packs,
+/// pure-EP un-sliced packs, and `shard_plan.rs` pre-sliced `-moe2d` (`EP x Inner-TP`) rank caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Tfq5TierSlicePlan {
+    pub ep_w: usize,
+    pub it_w: usize,
+    pub e0: usize,
+    pub e1: usize,
+    pub ni0: usize,
+    pub ni1: usize,
+    /// In-file expert range passed to `Tfp5ExpertExtentTable::open_layers_ep_range_with_base`
+    /// (`None` reads all `0..total_file_experts` in pre-sliced `-moe2d` rank files).
+    pub file_ep_range: Option<(usize, usize)>,
+    /// Global expert base id (`moe.e_base` and `RoutingProfile` lookahead `ep_e0`).
+    pub global_e0: usize,
+    /// Rank-local intermediate width (`ni1 - ni0`) matching each tensor row/col in the file.
+    pub moe_ni: usize,
+    /// True iff `MoeTierManager` can stream directly from this rank's `.tffp5` files.
+    pub tier_supported: bool,
+}
+
+/// Reconcile `moe_2d_span_for` against on-disk `.tffp5` `(total_file_experts, file_moe_ni)` so
+/// pre-sliced `-moe2d` rank caches (e.g. `TP=8` `2xEP x 4xIT`: `128` local experts x `128` ni)
+/// index `0..total_file_experts` in-file while keeping global `e0` (`128` on ranks `4..7`).
+pub(super) fn resolve_tfq5_tier_2d(
+    world: usize,
+    rank: usize,
+    sal: bool,
+    num_experts: usize,
+    full_moe_ni: usize,
+    total_file_experts: usize,
+    file_moe_ni: usize,
+) -> Tfq5TierSlicePlan {
+    let (ep_w, it_w, (e0, e1), (ni0, ni1)) = if sal && world > 1 {
+        moe_2d_span_for(num_experts, full_moe_ni, 128, rank, world, true)
+    } else {
+        (1, 1, (0, num_experts), (0, full_moe_ni))
+    };
+    let e_loc = e1.saturating_sub(e0);
+    let ni_loc = ni1.saturating_sub(ni0);
+    let presliced_2d = ep_w * it_w > 1 && total_file_experts == e_loc && file_moe_ni == ni_loc;
+    let full_source = total_file_experts == num_experts && file_moe_ni == full_moe_ni;
+
+    let (file_ep_range, tier_supported) = if presliced_2d || (full_source && world <= 1) {
+        (None, e_loc > 0 && ni_loc > 0)
+    } else if full_source && it_w == 1 {
+        (Some((e0, e1)), e_loc > 0 && ni_loc > 0)
+    } else {
+        (None, false)
+    };
+
+    Tfq5TierSlicePlan {
+        ep_w,
+        it_w,
+        e0,
+        e1,
+        ni0,
+        ni1,
+        file_ep_range,
+        global_e0: e0,
+        moe_ni: ni_loc,
+        tier_supported,
+    }
+}
+
 /// Per-rank shared-expert intermediate span `(s0, s_cnt)`. Equal 16-aligned split when
 /// `si % (16*world) == 0` (TP=2/4/8 byte-identical), otherwise 32-aligned `tile_span`
 /// (unlocks TP=3 `[192,160,160]` and TP=6 `[96×4,64×2]` on `si=512`).
@@ -311,6 +376,21 @@ pub(super) fn shared_expert_nvfp4_aligned(cfg: &Config, world: usize, mixers: bo
         let (s0, scnt) = shared_expert_span_for(cfg, r, world, mixers);
         s0 % 32 == 0 && scnt % 32 == 0
     })
+}
+
+/// True iff Qwen's E8 shared expert with given block/group-quantization flags (`is_blk_or_i8g` =
+/// FP8 128×128 block scales or `int8-g128` k128 group scales; `is_nv4` = NVFP4) satisfies every
+/// rank's alignment constraint on `world`. Keep identical to `load.rs`'s `nb_k > 0` gate so
+/// `shared_sharded` never disagrees with `LoadShardOp::None`.
+pub(super) fn shared_expert_quant_aligned(
+    cfg: &Config,
+    world: usize,
+    mixers: bool,
+    is_blk_or_i8g: bool,
+    is_nv4: bool,
+) -> bool {
+    (!is_blk_or_i8g || shared_expert_blk_aligned(cfg, world, mixers))
+        && (!is_nv4 || shared_expert_nvfp4_aligned(cfg, world, mixers))
 }
 
 /// Key for the parallel-assembly results map: the `gwn` name-group joined by a control char that

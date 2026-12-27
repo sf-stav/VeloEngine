@@ -115,25 +115,78 @@ impl DrafterKvSlot {
     }
 
     pub fn estimate_slot_bytes(w: &DrafterWeights, max_seq_len: usize, slot_idx: usize) -> u64 {
-        let nl = w.cfg.num_hidden_layers as u64;
-        let kv_dim = (w.kvh_local * w.cfg.head_dim) as u64;
+        Self::estimate_bytes_for_dims(
+            w.cfg.num_hidden_layers,
+            w.kvh_local,
+            w.cfg.head_dim,
+            max_seq_len,
+            slot_idx,
+        )
+    }
+
+    pub fn estimate_bytes_for_dims(
+        num_layers: usize,
+        kvh_local: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        slot_idx: usize,
+    ) -> u64 {
+        let nl = num_layers as u64;
+        let kv_dim = (kvh_local * head_dim) as u64;
         let ring_b = nl
             .saturating_mul(DRAFTER_RING_CAP as u64)
             .saturating_mul(kv_dim)
             .saturating_mul(4);
-        let bytes_per_tok = w.cfg.num_hidden_layers * w.kvh_local * w.cfg.head_dim * 2;
+        let bytes_per_tok = num_layers * kvh_local * head_dim * 2;
         let arch_cap = crate::hidraft::archive_cap_for_slot(max_seq_len, slot_idx, bytes_per_tok);
         let arch_b = if arch_cap > 0 {
             let hd_ring = (crate::hidraft::HIDRAFT_QUERY_WINDOW
                 * crate::hidraft::pages_for(arch_cap)
                 * 4) as u64;
             nl.saturating_mul(arch_cap as u64)
-                .saturating_mul(kv_dim * 2 + (w.kvh_local as u64) * 4)
+                .saturating_mul(kv_dim * 2 + (kvh_local as u64) * 4)
                 .saturating_add(hd_ring)
         } else {
             0
         };
         ring_b.saturating_add(arch_b)
+    }
+
+    /// Estimate total post-MoE device/UMA footprint of loading a drafter + its KV slots + workspace
+    /// before `Glm53Drafter::load` runs (used to size `moe-tier` L1 reserve accurately).
+    pub fn estimate_boot_overhead_bytes(
+        draft_dir: &Path,
+        world: usize,
+        vocab_local: usize,
+        init_slots: usize,
+        max_seq_len: usize,
+    ) -> u64 {
+        fn sum_dir_safetensors(dir: &Path) -> u64 {
+            let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                        e.metadata().ok().map(|m| m.len())
+                    } else {
+                        None
+                    }
+                })
+                .sum()
+        }
+        let disk_bytes = sum_dir_safetensors(draft_dir)
+            .saturating_add(sum_dir_safetensors(&draft_dir.join("litetree")));
+        // Account for drafter weights (or ~2.25 GiB conservative fallback) + temporary BF16 load/quant staging.
+        let weights_est = disk_bytes.max(2400 << 20).saturating_add(512 << 20);
+        let ws_est = ((vocab_local as u64).saturating_mul(4 * 16 * 4 + 16 * 2)).saturating_add(512 << 20);
+        let (nl, kvh, hd) = DrafterConfig::load(draft_dir)
+            .map(|c| (c.num_hidden_layers, c.num_key_value_heads, c.head_dim))
+            .unwrap_or((5, 8, 128));
+        let kvh_local = (kvh / world.max(1)).max(1);
+        let kv_slots: u64 = (0..init_slots.max(1))
+            .map(|si| Self::estimate_bytes_for_dims(nl, kvh_local, hd, max_seq_len, si))
+            .sum();
+        weights_est.saturating_add(ws_est).saturating_add(kv_slots)
     }
 
     pub fn alloc_with_hidraft(dev: &Arc<CudaDevice>, w: &DrafterWeights, max_seq_len: usize) -> Result<Self> {

@@ -24,6 +24,24 @@ pub(crate) fn load_model_gpu(dir: &str, tp_rank: Option<i32>, world: i32)
     }
 }
 
+/// Returns whether `--kv-cache <v>` (`fp8`, `f16`, or EXL3-only format) is accepted for `model_dir`.
+pub(crate) fn is_kv_fp8_or_exl3_supported(v: &str, model_dir: Option<&str>) -> bool {
+    let ok_exl3 = model_dir.map_or(false, gb10_inference::exl3_serve::is_exl3_pack);
+    let ok_fp8_family = model_dir.map_or(false, |d| {
+        (matches!(v, "fp8" | "f16")
+            && (gb10_inference::inkling2::serve::is_inkling2_pack(d)
+                || gb10_inference::ling32::serve::is_ling32_pack(d)
+                || gb10_inference::flint::serve::is_flint_pack(d)
+                || gb10_inference::muse_glimmer::serve::is_muse_pack(d)
+                || gb10_inference::glm53::serve::is_glm53_pack(d)
+                || gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
+                || gb10_inference::hy4::serve::is_hy4_pack(d)
+                || gb10_inference::gemma4::serve::is_gemma4_pack(d)))
+            || (v == "fp8" && gb10_inference::ergo::cli::is_ergo_pack(d))
+    });
+    ok_exl3 || ok_fp8_family
+}
+
 /// CLI-1: the flags whose value WRITES other registry options (the old env bridge, now registry
 /// writes — no env anywhere). Every one-to-one flag (`--tp-trace`, `--no-decode-graphs`, `--mxfp4`,
 /// `--fp8-prefill`, `--exact-gemm`, `--hc-fp16`, `--splitk-gemm`, `--draft-vocab`, `--tp-cache`, …) is
@@ -135,17 +153,8 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
             "auto" => { opts::set(opt!("kv-cache"), "auto"); }
             "f32" | "f16" | "fp8" | "q8" | "q4x" | "q4k" => {
                 let md = parse_arg(args, "--model-dir");
-                let ok_exl3 = md.map_or(false, gb10_inference::exl3_serve::is_exl3_pack);
-                let ok_fp8_family = matches!(v, "fp8" | "f16")
-                    && md.map_or(false, |d| gb10_inference::inkling2::serve::is_inkling2_pack(d)
-                        || gb10_inference::ling32::serve::is_ling32_pack(d)
-                        || gb10_inference::flint::serve::is_flint_pack(d)
-                        || gb10_inference::muse_glimmer::serve::is_muse_pack(d)
-                        || gb10_inference::glm53::serve::is_glm53_pack(d)
-                        || gb10_inference::nemochonk::serve::is_nemochonk_pack(d)
-                        || gb10_inference::hy4::serve::is_hy4_pack(d));
-                if !ok_exl3 && !ok_fp8_family {
-                    eprintln!("--kv-cache {v} is an EXL3-pack format (needs an EXL3 --model-dir); NVFP4 formats are bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2");
+                if !is_kv_fp8_or_exl3_supported(v, md) {
+                    eprintln!("--kv-cache {v} is not supported for this --model-dir (supported for EXL3, Gemma 4, Ergo, GLM-5.3, Ling-3.2, Inkling-2, Flint 1.1, Muse-Glimmer-1.5, NemoChonk, Hy4; NVFP4 formats are bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2)");
                     std::process::exit(1);
                 }
                 opts::set(opt!("kv-cache"), v);
@@ -377,4 +386,40 @@ pub(super) fn resolve_spec_source(args: &[String]) -> gb10_inference::batch::Spe
 pub(super) fn config_eos(model_dir: &str) -> u32 {
     gb10_inference::qwen::Config::from_config_json(&format!("{model_dir}/config.json"))
         .expect("config.json").eos_token_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_kv_fp8_or_exl3_supported;
+
+    #[test]
+    fn kv_fp8_gate_accepts_gemma4_and_ergo_and_rejects_unsupported() {
+        let base = std::env::temp_dir().join(format!("velo_args_kv_fp8_{}", std::process::id()));
+        let g4 = base.join("gemma4");
+        let ergo = base.join("ergo");
+        let qwen = base.join("qwen");
+        std::fs::create_dir_all(&g4).unwrap();
+        std::fs::create_dir_all(&ergo).unwrap();
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::write(g4.join("config.json"), r#"{"model_type":"gemma4"}"#).unwrap();
+        std::fs::write(ergo.join("config.json"), r#"{"model_type":"ergo"}"#).unwrap();
+        std::fs::write(qwen.join("config.json"), r#"{"model_type":"qwen3_moe"}"#).unwrap();
+
+        let g4_s = g4.to_str().unwrap();
+        let ergo_s = ergo.to_str().unwrap();
+        let qwen_s = qwen.to_str().unwrap();
+
+        assert!(is_kv_fp8_or_exl3_supported("fp8", Some(g4_s)));
+        assert!(is_kv_fp8_or_exl3_supported("f16", Some(g4_s)));
+        assert!(!is_kv_fp8_or_exl3_supported("q8", Some(g4_s)));
+
+        assert!(is_kv_fp8_or_exl3_supported("fp8", Some(ergo_s)));
+        assert!(!is_kv_fp8_or_exl3_supported("f16", Some(ergo_s)));
+        assert!(!is_kv_fp8_or_exl3_supported("q8", Some(ergo_s)));
+
+        assert!(!is_kv_fp8_or_exl3_supported("fp8", Some(qwen_s)));
+        assert!(!is_kv_fp8_or_exl3_supported("fp8", None));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

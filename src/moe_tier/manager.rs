@@ -170,14 +170,45 @@ impl MoeTierManager {
         ep_range: Option<(usize, usize)>,
         opts: &MoeTierOpts,
     ) -> Result<Option<(Arc<Self>, Vec<MoeTierLayerMeta>)>> {
+        Self::try_init_tfp5_ep_slice(
+            dev,
+            arena,
+            layer_paths,
+            hidden,
+            moe_ni,
+            top_k,
+            vram_reserve_override,
+            ep_range,
+            None,
+            opts,
+        )
+    }
+
+    /// Variant of [`Self::try_init_tfp5_ep_range`] supporting pre-sliced `-moe2d` rank files where
+    /// in-file expert range `file_ep_range` (`None` = `0..total_file_experts`) maps to global
+    /// expert ids starting at `global_e0_override` (if provided).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_init_tfp5_ep_slice(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        layer_paths: &[(usize, PathBuf)],
+        hidden: usize,
+        moe_ni: usize,
+        top_k: usize,
+        vram_reserve_override: Option<u64>,
+        file_ep_range: Option<(usize, usize)>,
+        global_e0_override: Option<usize>,
+        opts: &MoeTierOpts,
+    ) -> Result<Option<(Arc<Self>, Vec<MoeTierLayerMeta>)>> {
         if opts.mode == super::opts::ExpertTierMode::Vram || layer_paths.is_empty() {
             return Ok(None);
         }
 
         let t0 = Instant::now();
-        let extents = Arc::new(Tfp5ExpertExtentTable::open_layers_ep_range(
+        let extents = Arc::new(Tfp5ExpertExtentTable::open_layers_ep_range_with_base(
             layer_paths,
-            ep_range,
+            file_ep_range,
+            global_e0_override,
         )?);
         let num_layers = extents.layers.len();
         let experts_per_layer = extents.layers[0].num_experts;
@@ -578,9 +609,11 @@ impl MoeTierManager {
                 )
             })
             .unwrap_or_else(|| "n/a".to_string());
-        let ep_desc = match ep_range {
-            Some((a, b)) => format!(" | ep=[{a}..{b})/{}", extents.layers[0].total_file_experts),
-            None => String::new(),
+        let e0_disp = extents.layers[0].ep_e0;
+        let ep_desc = if file_ep_range.is_some() || global_e0_override.is_some() {
+            format!(" | ep=[{e0_disp}..{})/{}", e0_disp + experts_per_layer, extents.layers[0].total_file_experts)
+        } else {
+            String::new()
         };
         let split_desc = if split_enabled { " | split=on" } else { "" };
         let cold_cpu_desc = if cold_cpu_policy.enabled {

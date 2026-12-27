@@ -54,6 +54,7 @@ pub fn boot_head(
     dense_dtype: DenseDtype,
     litetree_mode: crate::glm53::drafter::litetree::LiteTreeMode,
     litetree_dir: Option<&Path>,
+    vram_reserve_override: Option<u64>,
 ) -> Result<HeadBoot> {
     ensure!(
         SUPPORTED_WORLDS.contains(&world),
@@ -112,7 +113,14 @@ pub fn boot_head(
 
     let shard = Glm53Shard::new(&pack.cfg, world, 0)?;
     let describe = format!("rank 0/{world} [e0={}..{} v0={}..{}]; {}", shard.e0, shard.e1, shard.v0, shard.v1, xport.describe);
-    let weights = Glm53Weights::load_with_dense_dtype(&dev, &pack, &shard, enable_mtp, dense_dtype)?;
+    let weights = Glm53Weights::load_with_options(
+        &dev,
+        &pack,
+        &shard,
+        enable_mtp,
+        dense_dtype,
+        vram_reserve_override,
+    )?;
     pack.evict_cache();
 
     let mut drafter = match draft_dir {
@@ -209,7 +217,21 @@ pub fn run_node(
     )> {
         let xport = Glm53Xport::attach(&dev, ctx, pack.cfg.hidden_size, pack.cfg.num_hidden_layers)?;
         let shard = Glm53Shard::new(&pack.cfg, xport.world, xport.rank)?;
-        let weights = Glm53Weights::load_with_dense_dtype(&dev, &pack, &shard, su.mtp_on, su.dense_dtype)?;
+        let draft_path = (!tpc.df2_draft_dir.is_empty()).then(|| Path::new(&tpc.df2_draft_dir));
+        let reserve_b = crate::glm53::serve::compute_live_post_moe_reserve_bytes(
+            &pack.cfg,
+            &shard,
+            &su,
+            draft_path,
+        );
+        let weights = Glm53Weights::load_with_options(
+            &dev,
+            &pack,
+            &shard,
+            su.mtp_on,
+            su.dense_dtype,
+            Some(reserve_b),
+        )?;
         pack.evict_cache();
 
         crate::kv_vmm::note_tp_role();

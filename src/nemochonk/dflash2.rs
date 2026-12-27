@@ -1807,6 +1807,22 @@ impl NemoChonkDFlash2 {
         (self.layers.len() * init_ring * self.shard.nkv * self.cfg.head_dim * 4) as u64
     }
 
+    /// Exact byte cost of `save_snapshot_from(k, lane, row_start)` before GPU/UMA allocation.
+    pub fn estimate_snapshot_bytes(&self, lane: &Df2Lane, row_start: usize) -> u64 {
+        let len = lane.pos;
+        let row_bytes = lane.nkv * lane.head_dim * 2;
+        let mut total = 0u64;
+        for li in 0..self.layers.len() {
+            let keep_start = if lane.layer_is_full[li] {
+                row_start.min(len)
+            } else {
+                row_start.max(len.saturating_sub(lane.layer_caps[li])).min(len)
+            };
+            total += ((len - keep_start) * row_bytes * 2) as u64;
+        }
+        total
+    }
+
     pub fn save_snapshot_from(
         &self,
         k: &NemoChonkKernels,

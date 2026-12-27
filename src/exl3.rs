@@ -109,7 +109,7 @@ struct ShardPf {
 
 impl Drop for ShardReader {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
         for t in threads.drain(..) { let _ = t.join(); }
     }
@@ -179,22 +179,23 @@ impl ShardReader {
                 let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
                 threads.push(std::thread::spawn(move || {
                     use std::os::unix::io::AsRawFd;
-                    use std::sync::atomic::Ordering::Relaxed;
+                    use std::sync::atomic::Ordering::{Acquire, Relaxed};
                     let (len, read_pos, min_pos, bytes_read) = (arc.len, &arc.read_pos, &arc.min_pos, &arc.bytes_read);
                     // Wait until cumulative real tensor traffic crosses PREFETCH_START before
                     // allocating the io_uring ring and 32 MiB scratch buffers (header-only or
                     // tiny-tensor shards allocate 0 B).
-                    while !stop.load(Relaxed) {
+                    while !stop.load(Acquire) {
                         if bytes_read.load(Relaxed) >= PREFETCH_START { break; }
                         std::thread::sleep(std::time::Duration::from_micros(200));
                     }
-                    if stop.load(Relaxed) { return; }
+                    if stop.load(Acquire) { return; }
                     let fd = file.as_raw_fd();
+                    // Declare buffers before `ring` so unwinds always close the io_uring fd first.
+                    let mut bufs: Vec<Vec<u8>> = Vec::new();
                     let mut ring = match crate::dsv41::engram::uring::Ring::new(PREFETCH_DEPTH as u32) {
                         Ok(r) => r,
                         Err(_) => return,          // no io_uring: the loader's own reads still work
                     };
-                    let mut bufs: Vec<Vec<u8>> = Vec::new();
                     let mut free: Vec<usize> = (0..PREFETCH_DEPTH).rev().collect();
                     // Start at 0 for sequential shards; skip unowned prefix only when first reads
                     // start far into a large file (>= 256 MiB, e.g. rank-tail TP shard slices).
@@ -206,7 +207,7 @@ impl ShardReader {
                     };
                     let mut inflight = 0usize;
                     let mut idle_ticks = 0u32;
-                    while !stop.load(Relaxed) {
+                    while !stop.load(Acquire) {
                         let read = read_pos.load(Relaxed);
                         let limit = read.saturating_add(window);
                         if next < len && next < limit {
@@ -235,11 +236,23 @@ impl ShardReader {
                             std::thread::sleep(std::time::Duration::from_micros(200));
                             continue;
                         }
-                        let _ = ring.submit_and_wait(1);
+                        match ring.submit_and_wait(1) {
+                            Ok(()) => {}
+                            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EBUSY)) => {
+                                std::thread::yield_now();
+                            }
+                            Err(_) => break,
+                        }
                         while let Some((ud, _res)) = ring.pop() {
-                            inflight -= 1;
+                            inflight = inflight.saturating_sub(1);
                             free.push(ud as usize);
                         }
+                    }
+                    // Never free `bufs` while kernel io_uring reads still hold raw pointers into them.
+                    crate::load_pf::drain_ring(&mut ring, &mut inflight);
+                    drop(ring);
+                    if inflight > 0 {
+                        std::mem::forget(bufs);
                     }
                 }));
             }
@@ -1614,6 +1627,57 @@ pub(crate) mod k35_wheel_golden {
         assert_eq!(r_abs.read_u16_at_u64(&abs_s, offset as u64, payload.len(), "abs-u16").unwrap(), old);
         assert_eq!(r_abs.read_bytes_at(&abs_s, offset as u64, payload.len(), "abs-bytes").unwrap(), payload);
         r_abs.evict_all();
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shard_reader_drop_drains_inflight_io_uring_before_freeing_bufs() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir()
+            .join(format!("exl3-uring-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big_shard.safetensors");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let block = vec![0xA5u8; PREFETCH_CHUNK];
+            for _ in 0..12 {
+                f.write_all(&block).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        let dir_s = dir.to_str().unwrap();
+        let mut head = vec![0u8; PREFETCH_START as usize];
+        for round in 0..8 {
+            if let Ok(f) = std::fs::File::open(&path) {
+                unsafe {
+                    libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+            let reader = ShardReader::new(dir_s);
+            reader
+                .read_bytes_into(&mut head, "big_shard.safetensors", 0, PREFETCH_START as usize, "drain-test")
+                .unwrap();
+            assert!(head.iter().all(|&b| b == 0xA5));
+            // Give the prefetcher thread just enough time to submit its io_uring batch before Drop.
+            std::thread::sleep(std::time::Duration::from_micros(250 + (round % 4) * 150));
+            drop(reader);
+
+            // Spawn a fresh thread to trigger glibc tcache_init and heap churn on the arena.
+            std::thread::spawn(|| {
+                let mut bufs: Vec<Vec<u8>> = (0..4).map(|_| vec![0x11u8; PREFETCH_CHUNK]).collect();
+                bufs.push(vec![0x22u8; 640]);
+                for b in &bufs {
+                    let expected = if b.len() == 640 { 0x22u8 } else { 0x11u8 };
+                    assert!(b.iter().all(|&x| x == expected));
+                }
+            })
+            .join()
+            .unwrap();
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

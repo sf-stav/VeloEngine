@@ -44,6 +44,53 @@ pub fn vmm_ensure_rows(global_rows: usize, helix_world: usize) -> usize {
     }
 }
 
+/// Execute local KV-VMM active-lane fork (`victims` truncate -> `alias_fork` -> `ensure` -> `copy_fork_tail`),
+/// rolling back `dst` aliases and partial private mappings if `ensure` or `copy_fork_tail` fails.
+pub fn vmm_fork_local_on_stream(
+    pool: &PlanePool,
+    stream: cudarc::driver::sys::CUstream,
+    src: usize,
+    dst: usize,
+    reuse: usize,
+    want_vmm: usize,
+    victims: &[usize],
+) -> Result<()> {
+    if !stream.is_null() {
+        unsafe {
+            cudarc::driver::result::stream::synchronize(stream)?;
+        }
+    }
+    for &v in victims {
+        let _ = pool.truncate(v, 0, stream)?;
+    }
+    let plan = pool.alias_fork(src, dst, reuse, stream)?;
+    if let Err(e) = pool.ensure(dst, want_vmm) {
+        pool.alias_rollback(dst, &plan, stream);
+        let _ = pool.truncate(dst, 0, stream);
+        return Err(e);
+    }
+    if let Err(e) = pool.copy_fork_tail(&plan, stream) {
+        pool.alias_rollback(dst, &plan, stream);
+        let _ = pool.truncate(dst, 0, stream);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Synchronize `k` and run `vmm_fork_local_on_stream` on `k.stream()`.
+pub fn vmm_fork_local(
+    k: &crate::nemochonk::gpu::NemoChonkKernels,
+    pool: &PlanePool,
+    src: usize,
+    dst: usize,
+    reuse: usize,
+    want_vmm: usize,
+    victims: &[usize],
+) -> Result<()> {
+    k.sync()?;
+    vmm_fork_local_on_stream(pool, k.stream(), src, dst, reuse, want_vmm, victims)
+}
+
 /// Resolve `helix_world` (`1` = standard head-parallel KV, `world` = 16-token striped Helix KV).
 #[inline]
 pub fn resolve_helix_world(
@@ -707,6 +754,74 @@ impl NemoChonkState {
         }
     }
 
+    /// Pure byte-cost calculation shared between `estimate_snapshot_bytes` and host unit tests.
+    pub(crate) fn estimate_kv_snapshot_bytes_raw(
+        seq_len: usize,
+        mtp_seq_len: usize,
+        row_start: usize,
+        rank: usize,
+        helix_world: usize,
+        dsa_kv_strides: &[(usize, bool)],
+        mtp_stride: Option<(usize, bool)>,
+        gdp_bytes: usize,
+        slot_h_bytes: usize,
+        include_h: bool,
+    ) -> u64 {
+        let start = row_start.min(seq_len);
+        let loc_start = helix_local_rows(start, rank, helix_world);
+        let loc_len = helix_local_rows(seq_len, rank, helix_world);
+        let nrows = loc_len.saturating_sub(loc_start);
+        let mut total = 0usize;
+        for &(kv_stride, has_idx) in dsa_kv_strides {
+            total += nrows * kv_stride;
+            if has_idx {
+                total += nrows * NC_IDX_K_STRIDE;
+            }
+        }
+        if let Some((mtp_kv_stride, has_idx)) = mtp_stride {
+            let mtp_start = start.min(mtp_seq_len);
+            let mtp_rows = mtp_seq_len.saturating_sub(mtp_start);
+            total += mtp_rows * mtp_kv_stride;
+            if has_idx {
+                total += mtp_rows * NC_IDX_K_STRIDE;
+            }
+        }
+        total += gdp_bytes;
+        if include_h {
+            total += slot_h_bytes;
+        }
+        total as u64
+    }
+
+    /// Exact byte cost of `save_snapshot_from(dev, k, row_start)` + optional `first_tok` `h_final`
+    /// before any GPU/UMA allocation occurs. Must stay in lockstep with `save_snapshot_from` and
+    /// `stage::attach_snapshot_first_tok_h` so pre-allocation pressure eviction never under-estimates.
+    pub fn estimate_snapshot_bytes(&self, row_start: usize, include_h: bool) -> u64 {
+        let strides: Vec<(usize, bool)> = self
+            .dsa_layers
+            .iter()
+            .map(|lc| (lc.kv_stride, lc.idx_k_cache.is_some()))
+            .collect();
+        let mtp = self
+            .mtp_cache
+            .as_ref()
+            .map(|mc| (mc.kv_stride, mc.idx_k_cache.is_some()));
+        let gdp = self.gdp_states.len() * 4
+            + (self.gdp_conv_q.len() + self.gdp_conv_k.len() + self.gdp_conv_v.len()) * 2;
+        Self::estimate_kv_snapshot_bytes_raw(
+            self.seq_len,
+            self.mtp_seq_len,
+            row_start,
+            self.rank,
+            self.helix_world,
+            &strides,
+            mtp,
+            gdp,
+            self.slot_h_final.len() * 2,
+            include_h,
+        )
+    }
+
     /// Save a `PFXPOOL2` prefix checkpoint covering DSA KV rows `[row_start..self.seq_len)` +
     /// full leaf GDP recurrent & conv1d state (`cuMemcpyDtoDAsync_v2` on UMA).
     pub fn save_snapshot_from(
@@ -959,5 +1074,114 @@ mod tests {
         assert!(resolve_helix_world("helix", 4, 4096, false).is_err());
         assert_eq!(resolve_helix_world("auto", 2, 262_144, true).unwrap(), 1);
         assert_eq!(resolve_helix_world("auto", 4, 262_144, true).unwrap(), 4);
+    }
+
+    #[test]
+    fn snapshot_byte_estimator_matches_helix_tp3_flash422b_layout() {
+        // Flash-422B TP=3 (helix_world=3): 12 DSA layers (bf12 = 768+192? 256+64 bf12=480? wait stride=512*1.5=768 B + idx 128 B)
+        let dsa = vec![(832usize, true); 12];
+        let gdp_bytes = 256usize << 20;
+        let slot_h = 5632 * 2;
+        let full_ranks: u64 = (0..3)
+            .map(|r| {
+                NemoChonkState::estimate_kv_snapshot_bytes_raw(
+                    219_000,
+                    219_000,
+                    0,
+                    r,
+                    3,
+                    &dsa,
+                    Some((832, true)),
+                    gdp_bytes,
+                    slot_h,
+                    true,
+                )
+            })
+            .sum();
+        let delta_r0 = NemoChonkState::estimate_kv_snapshot_bytes_raw(
+            219_000,
+            219_000,
+            192_000,
+            0,
+            3,
+            &dsa,
+            Some((832, true)),
+            gdp_bytes,
+            slot_h,
+            false,
+        );
+        let full_r0 = NemoChonkState::estimate_kv_snapshot_bytes_raw(
+            219_000,
+            219_000,
+            0,
+            0,
+            3,
+            &dsa,
+            Some((832, true)),
+            gdp_bytes,
+            slot_h,
+            true,
+        );
+        assert!(delta_r0 < full_r0);
+        // Across 3 Helix ranks, total equals 3x(gdp+mtp) + 12 layers * 219_000 rows:
+        let expected_dsa_all = (219_000 * 12 * (832 + NC_IDX_K_STRIDE)) as u64;
+        let expected_shared = 3 * ((219_000 * (832 + NC_IDX_K_STRIDE) + gdp_bytes + slot_h) as u64);
+        assert_eq!(full_ranks, expected_dsa_all + expected_shared);
+    }
+
+    #[test]
+    fn vmm_fork_local_maps_tail_before_copy_and_rolls_back_on_oom() {
+        use crate::kv_vmm::{Mode, PAGE};
+
+        let dev = CudaDevice::new(0).expect("cuda dev 0");
+        dev.bind_to_thread().unwrap();
+        // 2 slots x 32768 rows x 512 B/row = 16 MiB/slot (8 pages/slot); pool = 8 pages (16 MiB)
+        let mut pool = PlanePool::new(dev.clone(), Mode::Lazy, Some(8 * PAGE), 2, 32_768, 4096).unwrap();
+        let base = pool.reserve_slab_linear(1, 32_768, 512, 1, false).unwrap();
+        let _buf = unsafe { KvBuf::<u8>::from_vmm(&dev, base, 2 * 32_768 * 512) };
+        pool.seal_and_map_floor().unwrap();
+        // Floor = extent(4096) = 8192 rows = 2 pages/slot -> 4 mapped, 4 free.
+        assert_eq!(pool.free_pages(), 4);
+
+        // Grow slot 0 to 15000 rows -> 4 pages (2 shared + 1 tail + 1 extra) -> 2 free.
+        pool.ensure(0, 15_000).unwrap();
+        assert_eq!(pool.free_pages(), 2);
+
+        let reuse = 10_000usize; // 8192 rows (2 full pages) + 1808 rows unaligned tail in page 2!
+        let nbytes = reuse * 512;
+        let pat: Vec<u8> = (0..nbytes).map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8).collect();
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(base as cudarc::driver::sys::CUdeviceptr, &pat).unwrap();
+        }
+
+        // Slot 1 only has floor (pages 0..2), so page 2 (the fork tail) is unmapped before ensure.
+        // Calling ensure before copy_fork_tail avoids SIGSEGV and copies tail exact bytes.
+        let null_stream: cudarc::driver::sys::CUstream = std::ptr::null_mut();
+        vmm_fork_local_on_stream(&pool, null_stream, 0, 1, reuse, 10_500, &[]).unwrap();
+        dev.synchronize().unwrap();
+        assert_eq!(pool.shared_mappings(), 2);
+
+        let dst_base = base + (32_768 * 512) as u64;
+        let mut got = vec![0u8; nbytes];
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_sync(&mut got, dst_base as cudarc::driver::sys::CUdeviceptr).unwrap();
+        }
+        assert_eq!(got, pat);
+
+        // Release slot 1 aliases back to floor cleanly, then trigger pool-exhausted failure on ensure
+        // and verify alias_rollback + truncate leaves 0 shared mappings and keeps slot 0 writable.
+        pool.privatize_past(1, 0, null_stream).unwrap();
+        pool.truncate(1, 0, null_stream).unwrap();
+        assert_eq!(pool.shared_mappings(), 0);
+
+        let err = vmm_fork_local_on_stream(&pool, null_stream, 0, 1, reuse, 32_768, &[])
+            .expect_err("over-budget fork ensure must fail cleanly");
+        assert!(format!("{err:#}").contains("pool exhausted"), "unexpected err: {err:#}");
+        assert_eq!(pool.shared_mappings(), 0, "failed fork must roll back RO aliases on src");
+
+        let probe = vec![0x5Au8; 4096];
+        unsafe {
+            cudarc::driver::result::memcpy_htod_sync(base as cudarc::driver::sys::CUdeviceptr, &probe).unwrap();
+        }
     }
 }

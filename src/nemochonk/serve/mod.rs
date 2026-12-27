@@ -623,14 +623,30 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             } else {
                 crate::mtp_reprobe::ReProbeCfg::default()
             };
-            let pfx_cap = crate::prefix_pool::cap_bytes_from_opts_with_vram(
+            let mut pfx_cap = crate::prefix_pool::cap_bytes_from_opts_with_vram(
                 32,
                 crate::memwatch::is_integrated_uma(),
                 crate::memwatch::device_available_bytes(),
                 14u64 << 30,
                 12u64 << 30,
             );
-            if !crate::memwatch::is_integrated_uma()
+            if crate::memwatch::is_integrated_uma()
+                && crate::opts::lookup("prefix-pool-gb").and_then(crate::opts::get).is_none()
+            {
+                let uma_cap = crate::prefix_pool::auto_cap_uma_bytes(
+                    pfx_cap,
+                    crate::memwatch::mem_available_bytes(),
+                    crate::memwatch::watchdog_floor_bytes(),
+                    crate::prefix_pool::UMA_PRESSURE_MARGIN_BYTES + (2u64 << 30),
+                );
+                if uma_cap < pfx_cap {
+                    crate::boot_report::notice(&format!(
+                        "nemochonk Tier-1 UMA prefix pool auto-capped to {:.1} GiB for host headroom",
+                        uma_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                    ));
+                    pfx_cap = uma_cap;
+                }
+            } else if !crate::memwatch::is_integrated_uma()
                 && crate::opts::lookup("prefix-pool-gb").and_then(crate::opts::get).is_none()
             {
                 crate::boot_report::notice(&format!(

@@ -16,8 +16,7 @@ use super::sample::{
     verify_leviathan_rows, SplitMixRng,
 };
 use super::{
-    hash_prefix_tokens, EndReason, Job, WorkerEvent, PREFIX_CACHE_MAX_ENTRIES,
-    PREFIX_CACHE_MAX_TOKENS,
+    hash_prefix_tokens, EndReason, Job, WorkerEvent, PREFIX_CACHE_MAX_TOKENS,
 };
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::cuda_graph::GraphCache;
@@ -374,34 +373,13 @@ fn publish_kv_occupancy(ctx: &WorkerCtx<'_>, active: &[ActiveReq]) {
 }
 
 fn evict_prefix_bytes(ctx: &mut WorkerCtx<'_>, target_bytes: u64) {
-    if ctx.prefix_pool.is_empty() || target_bytes == 0 {
-        return;
-    }
-    let evicted = ctx.prefix_pool.evict_for_pressure(target_bytes);
-    if !evicted.is_empty() {
-        let n_ev = evicted.len() as u64;
-        let _ = ctx.k.sync();
-        ctx.tier
-            .handle_tier1_evictions(ctx.dev, ctx.k, ctx.tp_coord, evicted);
-        crate::uma_mem::trim(ctx.dev);
-        crate::metrics::pfx_pool_evict(n_ev);
-        crate::metrics::pfx_pool_state(
-            ctx.prefix_pool.cap_bytes(),
-            ctx.prefix_pool.bytes(),
-            ctx.prefix_pool.len() as u64,
-        );
-    }
+    ctx.tier
+        .evict_prefix_pool_bytes(ctx.dev, ctx.k, ctx.prefix_pool, ctx.tp_coord, target_bytes);
 }
 
-fn evict_prefix_with_extra(ctx: &mut WorkerCtx<'_>, extra_vram_reserve: u64) {
-    if ctx.prefix_pool.is_empty() {
-        return;
-    }
-    let deficit = crate::prefix_pool::uma_pressure_deficit_live()
-        .max(crate::prefix_pool::discrete_vram_pressure_deficit_live(extra_vram_reserve));
-    if deficit > 0 {
-        evict_prefix_bytes(ctx, deficit);
-    }
+fn evict_prefix_with_extra(ctx: &mut WorkerCtx<'_>, extra_reserve: u64) {
+    ctx.tier
+        .reclaim_prefix_headroom(ctx.dev, ctx.k, ctx.prefix_pool, ctx.tp_coord, extra_reserve);
 }
 
 fn evict_prefix_if_pressure(ctx: &mut WorkerCtx<'_>) {
@@ -487,6 +465,7 @@ fn try_vmm_fork_from_active(
     ctx: &mut WorkerCtx<'_>,
     dst_slot: usize,
     toks: &[u32],
+    want_rows: usize,
     vl_digest: u64,
     active: &[ActiveReq],
 ) -> Result<usize> {
@@ -534,9 +513,10 @@ fn try_vmm_fork_from_active(
     let Some((src_slot, reuse, snap_key)) = best_src else {
         return Ok(0);
     };
-    let want = toks.len();
+    let want = want_rows.max(toks.len());
+    let want_vmm = crate::nemochonk::model::state::vmm_ensure_rows(want, hw);
     let busy: Vec<usize> = active.iter().map(|r| r.slot_idx).collect();
-    let victims: Vec<usize> = if pool.fork_pages_needed(src_slot, dst_slot, reuse, want)? > pool.free_pages() {
+    let victims: Vec<usize> = if pool.fork_pages_needed(src_slot, dst_slot, reuse, want_vmm)? > pool.free_pages() {
         (0..ctx.slots.len())
             .filter(|&s| s != dst_slot && s != src_slot && !busy.contains(&s) && pool.mapped_rows(s) > 0)
             .collect()
@@ -553,13 +533,15 @@ fn try_vmm_fork_from_active(
             gdp_snap_key: Some(snap_key),
         })?;
     }
-    ctx.k.sync()?;
-    for v in victims {
-        let _ = pool.truncate(v, 0, ctx.k.stream())?;
-    }
-    let plan = pool.alias_fork(src_slot, dst_slot, reuse, ctx.k.stream())?;
-    pool.copy_fork_tail(&plan, ctx.k.stream())?;
-    pool.ensure(dst_slot, crate::nemochonk::model::state::vmm_ensure_rows(want, hw))?;
+    crate::nemochonk::model::state::vmm_fork_local(
+        ctx.k,
+        pool,
+        src_slot,
+        dst_slot,
+        reuse,
+        want_vmm,
+        &victims,
+    )?;
     if let Some((ei, hit)) = ctx
         .prefix_pool
         .lookup_matching(&toks[..reuse], reuse, |&(_, d, ref ps)| {
@@ -594,133 +576,22 @@ fn save_prefix_checkpoint_ex(
     include_h: bool,
     first_tok: Option<u32>,
 ) {
-    if !ctx.prefix_on || !ctx.prefix_pool.on() || toks.len() < 64 || toks.len() > PREFIX_CACHE_MAX_TOKENS {
+    if !ctx.prefix_on {
         return;
     }
-    let kvd = ctx.kv_dtype;
-    if ctx.slots[slot_idx].seq_len != toks.len()
-        || ctx
-            .prefix_pool
-            .contains_matching(toks, |&(_, dig, ref ps)| {
-                dig == vl_digest && ps.kv_dtype == kvd && (!include_h || ps.slot_h_final.is_some())
-            })
-    {
-        crate::metrics::pfx_pool_skip();
-        return;
-    }
-    let t0 = Instant::now();
-    let key = hash_prefix_tokens(toks) ^ vl_digest;
-    let parent_cand: Option<(u64, usize)> = ctx
-        .prefix_pool
-        .best_parent_by_prefix(
-            toks,
-            crate::prefix_pool::PFXPOOL2_MAX_DEPTH,
-            |&(_, dig, ref ps)| dig == vl_digest && ps.kv_dtype == ctx.kv_dtype,
-        )
-        .and_then(|(pi, plen)| {
-            (plen >= 64 && plen < toks.len()).then(|| (ctx.prefix_pool.get(pi).unwrap().id, plen))
-        });
-    let row_start = parent_cand.map_or(0, |(_, r)| r);
-    let keep_parent = parent_cand.map(|(pid, _)| pid);
-    evict_prefix_with_extra(ctx, 2u64 << 30);
-    match ctx.slots[slot_idx].save_snapshot_from(ctx.dev, ctx.k, row_start) {
-        Ok(mut snap) => {
-            if include_h {
-                if let Err(e) = crate::nemochonk::model::stage::attach_snapshot_first_tok_h(
-                    ctx.dev,
-                    ctx.k,
-                    &ctx.slots[slot_idx],
-                    &mut snap,
-                    first_tok,
-                ) {
-                    crate::dreprintln!("[nemochonk-prefix] attach h_final failed: {e:#}");
-                }
-            }
-            if let Some((d, _, dfl)) = ctx.df2_bundle.as_ref() {
-                if let Some(Some(dl)) = dfl.get(slot_idx) {
-                    match d.save_snapshot_from(ctx.k, dl, row_start) {
-                        Ok(ds) => {
-                            let _ = ctx.k.sync();
-                            snap.byte_cost += ds.byte_cost;
-                            snap.df2 = Some(ds);
-                        }
-                        Err(e) => {
-                            crate::metrics::pfx_pool_refused();
-                            crate::rprintln!(
-                                "[nemochonk-prefix] df2 save_snapshot_from(slot={slot_idx}, len={}) failed: {e}",
-                                toks.len()
-                            );
-                            let relief = (ctx.prefix_pool.bytes() / 4).max(2u64 << 30);
-                            evict_prefix_bytes(ctx, relief);
-                            return;
-                        }
-                    }
-                }
-            }
-            let sbytes = snap.byte_cost as u64;
-            if let Some(mut evicted) = ctx.prefix_pool.make_room_keeping(sbytes, toks.len(), keep_parent) {
-                while ctx.prefix_pool.len() >= PREFIX_CACHE_MAX_ENTRIES {
-                    let popped = ctx.prefix_pool.pop_lru_keeping(keep_parent);
-                    if popped.is_empty() {
-                        break;
-                    }
-                    evicted.extend(popped);
-                }
-                let n_ev = evicted.len() as u64;
-                if !evicted.is_empty() {
-                    let _ = ctx.k.sync();
-                    ctx.tier
-                        .handle_tier1_evictions(ctx.dev, ctx.k, ctx.tp_coord, evicted);
-                }
-                if let Some(c) = ctx.tp_coord.as_mut() {
-                    if let Err(e) = c.broadcast(&TpOp::SavePrefix {
-                        slot_idx,
-                        key,
-                        row_start,
-                        include_h,
-                        first_tok,
-                    }) {
-                        crate::metrics::pfx_pool_refused();
-                        crate::boot_report::warn(&format!("nemochonk TP SavePrefix broadcast failed: {e:#}"));
-                        return;
-                    }
-                }
-                let _ = ctx.prefix_pool.insert_marked_matching(
-                    toks.to_vec(),
-                    sbytes,
-                    (key, vl_digest, snap),
-                    Vec::new(),
-                    parent_cand,
-                    vec![(toks.len(), key)],
-                    |&(_, dig, ref ps)| {
-                        dig == vl_digest
-                            && ps.kv_dtype == kvd
-                            && (!include_h || ps.slot_h_final.is_some())
-                    },
-                );
-                if n_ev > 0 {
-                    crate::metrics::pfx_pool_evict(n_ev);
-                }
-                crate::metrics::pfx_pool_capture(t0.elapsed().as_micros() as u64);
-                crate::metrics::pfx_pool_state(
-                    ctx.prefix_pool.cap_bytes(),
-                    ctx.prefix_pool.bytes(),
-                    ctx.prefix_pool.len() as u64,
-                );
-            } else {
-                crate::metrics::pfx_pool_refused();
-            }
-        }
-        Err(e) => {
-            crate::metrics::pfx_pool_refused();
-            crate::rprintln!(
-                "[nemochonk-prefix] save_snapshot_from(slot={slot_idx}, len={}, row_start={row_start}) failed: {e}",
-                toks.len()
-            );
-            let relief = (ctx.prefix_pool.bytes() / 4).max(2u64 << 30);
-            evict_prefix_bytes(ctx, relief);
-        }
-    }
+    ctx.tier.capture_prefix_snapshot(
+        ctx.dev,
+        ctx.k,
+        ctx.slots,
+        ctx.df2_bundle.as_ref(),
+        ctx.prefix_pool,
+        ctx.tp_coord,
+        slot_idx,
+        toks,
+        vl_digest,
+        include_h,
+        first_tok,
+    );
 }
 
 fn ensure_slot_allocated(ctx: &mut WorkerCtx<'_>, slot_idx: usize) -> Result<bool> {
@@ -1058,6 +929,7 @@ fn prepare_first_prefill(
             ctx,
             slot_idx,
             &req.job.prompt_ids[..req.bulk_end],
+            p_len,
             req.job.vl_digest,
             other_active,
         )?;

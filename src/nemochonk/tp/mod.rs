@@ -428,6 +428,20 @@ impl TpCoordinator {
         Ok(())
     }
 
+    /// Broadcast a control op requiring a 1-byte non-fatal success vote (`1` = ok, `0` = refused)
+    /// from every peer rank. Returns `Ok(true)` iff all peers succeeded cleanly.
+    pub fn broadcast_agree(&mut self, op: &TpOp) -> anyhow::Result<bool> {
+        use std::io::Read as _;
+        self.broadcast(op)?;
+        let mut all_ok = true;
+        for s in &mut self.peers {
+            let mut ack = [0u8; 1];
+            s.read_exact(&mut ack)?;
+            all_ok &= ack[0] != 0;
+        }
+        Ok(all_ok)
+    }
+
     /// Broadcast a `TpOp` control message followed immediately by raw little-endian `u16` binary
     /// payload bytes on every peer socket (bypasses JSON integer array overhead and 64 MiB cap).
     pub fn broadcast_with_u16_blob(&mut self, op: &TpOp, payload: &[u16]) -> anyhow::Result<()> {
@@ -880,5 +894,70 @@ mod tests {
             assert_eq!(dec.seq, i as u64);
             assert_eq!(serde_json::to_string(&dec.op).unwrap(), serde_json::to_string(op).unwrap());
         }
+    }
+
+    #[test]
+    fn broadcast_agree_returns_false_on_any_worker_refusal_and_keeps_seq_lockstep() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let addr2 = l2.local_addr().unwrap();
+
+        let h1 = std::thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let mut len_b = [0u8; 4];
+            s.read_exact(&mut len_b).unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len_b) as usize];
+            s.read_exact(&mut body).unwrap();
+            let f1 = decode_tp_frame_slice(&body).unwrap();
+            assert_eq!(f1.seq, 0);
+            s.write_all(&[1u8]).unwrap();
+            s.flush().unwrap();
+
+            s.read_exact(&mut len_b).unwrap();
+            let mut body2 = vec![0u8; u32::from_be_bytes(len_b) as usize];
+            s.read_exact(&mut body2).unwrap();
+            let f2 = decode_tp_frame_slice(&body2).unwrap();
+            assert_eq!(f2.seq, 1);
+            assert!(matches!(f2.op, TpOp::EvictPrefix { key: 0xDEAD }));
+        });
+        let h2 = std::thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            let mut len_b = [0u8; 4];
+            s.read_exact(&mut len_b).unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len_b) as usize];
+            s.read_exact(&mut body).unwrap();
+            let f1 = decode_tp_frame_slice(&body).unwrap();
+            assert_eq!(f1.seq, 0);
+            s.write_all(&[0u8]).unwrap(); // Peer 2 refuses due to tight headroom
+            s.flush().unwrap();
+
+            s.read_exact(&mut len_b).unwrap();
+            let mut body2 = vec![0u8; u32::from_be_bytes(len_b) as usize];
+            s.read_exact(&mut body2).unwrap();
+            let f2 = decode_tp_frame_slice(&body2).unwrap();
+            assert_eq!(f2.seq, 1);
+            assert!(matches!(f2.op, TpOp::EvictPrefix { key: 0xDEAD }));
+        });
+
+        let c1 = std::net::TcpStream::connect(addr1).unwrap();
+        let c2 = std::net::TcpStream::connect(addr2).unwrap();
+        let mut coord = TpCoordinator::new(vec![c1, c2]);
+        let agreed = coord
+            .broadcast_agree(&TpOp::SavePrefix {
+                slot_idx: 0,
+                key: 0xDEAD,
+                row_start: 192_000,
+                include_h: true,
+                first_tok: Some(42),
+            })
+            .unwrap();
+        assert!(!agreed, "worker refusal must report agreed=false");
+        coord.broadcast(&TpOp::EvictPrefix { key: 0xDEAD }).unwrap();
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 }

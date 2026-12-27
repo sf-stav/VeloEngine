@@ -157,6 +157,90 @@ pub struct Glm53Scratch {
 }
 
 impl Glm53Scratch {
+    /// Estimate total bytes allocated by [`Self::alloc_with_i_moe`] without touching CUDA.
+    pub fn estimate_bytes(
+        cfg: &Glm53Config,
+        shard: &Glm53Shard,
+        max_seq_len: usize,
+        moe_i: usize,
+    ) -> u64 {
+        let h = cfg.hidden_size;
+        let nh_loc = shard.n_heads_local();
+        let nkda_loc = shard.n_kda_heads_local().max(1);
+        let c_loc = shard.kda_channels_local().max(128);
+        let v_loc = shard.vocab_local();
+        let n_kda = cfg
+            .attn_kinds
+            .iter()
+            .filter(|&&k| k == LayerAttnKind::Kda)
+            .count();
+        let score_stride = if cfg.index_kpool == 4 {
+            (max_seq_len / 4 + 16).max(512)
+        } else {
+            (max_seq_len + 16).max(2048)
+        };
+        let max_k_in = (2 * h).max(nh_loc * 256).max(shard.dense_inter_local());
+        let max_n_out_prefill = (nh_loc * 256)
+            .max(shard.dense_inter_local())
+            .max(c_loc)
+            .max(32 * 128);
+        let c_raw_elems = (4 * MAX_VERIFY_GLM53 * v_loc).max(4 * 64 * max_n_out_prefill);
+        let max_inter = shard.dense_inter_local().max(shard.shared_inter_local());
+        let dense_buf_elems = (ATTN_SUB_M * max_inter).max(MAX_M * shard.shared_inter_local());
+        let mla_sub_m = if nh_loc <= 32 { 2048 } else { 1024 };
+        let nw_schema = (cfg.vocab_size + 31) / 32;
+        let mla_kv_cap = max_seq_len.min(65536).max(1);
+        let mla_union_compact_sub = (mla_kv_cap / SEL_STRIDE).max(1).min(mla_sub_m);
+        let hd_page_stride = crate::hidraft::pages_for(max_seq_len.min(crate::hidraft::HIDRAFT_MAX_CTX));
+
+        let mut b: u64 = 0;
+        let mut add = |elems: usize, elem_bytes: usize| {
+            b = b.saturating_add((elems as u64).saturating_mul(elem_bytes as u64));
+        };
+        // Core stream & EXL3 scratch
+        add(MAX_M * h * 4, 2);
+        if cfg.mhc {
+            add(MAX_M * 4 * h + MAX_M * h, 2);
+            add(MAX_M * (4 + 16 + 24 + 1), 4);
+        }
+        add((MAX_M * h).max(shard.world * 2 * MAX_VERIFY_GLM53 * 64), 4);
+        add(2 * 64 * max_k_in + 3 * MAX_VERIFY_GLM53 * h, 2);
+        add(c_raw_elems + 4 * 64 * h.max(max_inter), 4);
+        // KDA / WY / snapshot / journal scratch
+        if n_kda > 0 {
+            add(MAX_M * (c_loc * 6 + 256 + nkda_loc) + 3 * 64 * c_loc, 2);
+            let wy_nchk = WY_MAX_SUB / 64;
+            add(
+                7 * WY_MAX_SUB * c_loc
+                    + WY_MAX_SUB * nkda_loc
+                    + wy_nchk * nkda_loc * 4096
+                    + wy_nchk * nkda_loc * 128,
+                4,
+            );
+            add(3 * n_kda * MAX_VERIFY_GLM53 * 3 * c_loc, 2);
+            add(3 * n_kda * KDA_JOURNAL_CAP * c_loc, 4);
+        }
+        // MLA + DSA indexer scratch
+        add(MAX_M * (2 * cfg.q_lora_rank + nh_loc * 256 + 640 + 32 * 128 + 256 + 32), 2);
+        add(MAX_M * 32 + IDX_SUB_MAX * score_stride + mla_sub_m * nh_loc * (576 + 512), 4);
+        add(MAX_VERIFY_GLM53 * MAX_SPLIT_K * nh_loc * (512 + 2), 4);
+        add(2 * (mla_sub_m * SEL_STRIDE + mla_sub_m) + mla_union_compact_sub * SEL_STRIDE, 4);
+        add(MAX_M * nh_loc * 256, 2);
+        add(mla_kv_cap * 128 + mla_kv_cap + 2 * max_seq_len.max(1) + mla_kv_cap, 4);
+        add(MAX_VERIFY_GLM53 * hd_page_stride, 4);
+        // Dense & MoE scratch
+        add(3 * dense_buf_elems + MAX_M * (h + 512), 2);
+        add(2 * ((MAX_M * 8 * h / 2).max(MAX_VERIFY_GLM53 * 8 * h)), 2);
+        add((MAX_M * 8 * moe_i / 2).max(MAX_VERIFY_GLM53 * 8 * moe_i), 2);
+        let moe_raw_m = if cfg.pack_format.is_tfq5 { MAX_VERIFY_GLM53 } else { MAX_M };
+        add(moe_raw_m * 8 * (2 * moe_i + h), 4);
+        add(MAX_M * 8 * (2 * (h / 128) + (moe_i / 128).max(1) + 7), 4);
+        // Logits, schema, sampling
+        add(2 * MAX_VERIFY_GLM53 * v_loc + MAX_VERIFY_GLM53 * 2 * h, 2);
+        add(MAX_VERIFY_GLM53 * nw_schema + shard.world * 2 * MAX_VERIFY_GLM53 * 64, 4);
+        b
+    }
+
     pub fn alloc(
         dev: &Arc<CudaDevice>,
         cfg: &Glm53Config,

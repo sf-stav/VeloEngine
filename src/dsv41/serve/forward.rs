@@ -159,6 +159,11 @@ pub trait Forward {
     /// Leg MEM1: what the prefix pool may hold now, given the `pool_bytes` it holds and its configured `budget` (the TP forward
     /// follows the box's free memory against the memory watchdog's floor); None = no change this time.
     fn pool_allowance(&mut self, _pool_bytes: u64, _budget: u64) -> Option<u64> { None }
+    /// Immediate pressure-governor poll bypassing any cooldown (called right before heavy prefill chunks
+    /// and snapshot captures when the pool is populated).
+    fn pool_allowance_now(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
+        self.pool_allowance(pool_bytes, budget)
+    }
     /// Leg MEM1: the device bytes a prefix state at `pos` positions takes (None = unknown: the engine takes it and the pool
     /// decides); the engine does not copy a state the pool has no room for.
     fn state_bytes(&self, _pos: usize) -> Option<u64> { None }

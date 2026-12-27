@@ -302,13 +302,20 @@ impl Tfp5ExpertExtentTable {
 
     /// Open and index `(layer_idx, path)` `.tffp5` files restricted to an optional EP-sharded
     /// expert range `[e0, e1)` (re-indexed locally as `0..(e1 - e0)`).
-    ///
-    /// For multi-GPU `EP=2 / EP=W` deployments, each rank indexes only its own disjoint slice
-    /// `[e0, e1)`: zero duplicate experts in L1 VRAM, half per-rank L2 RAM, and half per-rank
-    /// Tideway prefill staging!
     pub fn open_layers_ep_range(
         layer_paths: &[(usize, PathBuf)],
         ep_range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        Self::open_layers_ep_range_with_base(layer_paths, ep_range, None)
+    }
+
+    /// Open and index `(layer_idx, path)` `.tffp5` files with an optional in-file expert range
+    /// `ep_range` AND an optional `global_e0_override` (used when reading pre-sliced `-moe2d` rank
+    /// files where file experts `0..e_local` correspond to global expert ids `global_e0..`).
+    pub fn open_layers_ep_range_with_base(
+        layer_paths: &[(usize, PathBuf)],
+        ep_range: Option<(usize, usize)>,
+        global_e0_override: Option<usize>,
     ) -> Result<Self> {
         ensure!(
             !layer_paths.is_empty(),
@@ -322,7 +329,7 @@ impl Tfp5ExpertExtentTable {
         let mut device_distribution: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
 
         for (file_idx, (layer_idx, path)) in layer_paths.iter().enumerate() {
-            let layer = Self::index_one_layer(*layer_idx, file_idx, path, ep_range)?;
+            let layer = Self::index_one_layer(*layer_idx, file_idx, path, ep_range, global_e0_override)?;
             max_expert_aligned_bytes = max_expert_aligned_bytes.max(layer.max_aligned_len);
             total_pinned_meta_bytes += layer.pinned_meta_bytes();
             let indexed_bytes = if ep_range.is_some() {
@@ -369,11 +376,44 @@ impl Tfp5ExpertExtentTable {
         Self::open_layers(&discovered)
     }
 
+    /// Peek `(total_file_experts, moe_ni_in_file)` from header + tensor[0] metadata (~192 bytes)
+    /// to distinguish pre-sliced `-moe2d` rank files from full un-sliced `.tffp5` layer files.
+    pub fn peek_layer_shape(path: &Path) -> Result<(usize, usize)> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut hbuf = [0u8; 64];
+        file.read_exact_at(&mut hbuf, 0)
+            .with_context(|| format!("read TFP5 header {}", path.display()))?;
+        let r32 = |o: usize| u32::from_le_bytes(hbuf[o..o + 4].try_into().unwrap());
+        let r64 = |o: usize| u64::from_le_bytes(hbuf[o..o + 8].try_into().unwrap());
+        let magic = r32(0);
+        let ver = r32(4);
+        let num_tensors = r32(8) as usize;
+        let off_meta = r64(16);
+        ensure!(
+            magic == TFP5_MAGIC && ver == TFP5_VERSION && num_tensors > 0,
+            "{}: bad TFP5 header magic={magic:#x} ver={ver} tensors={num_tensors}",
+            path.display()
+        );
+        let mut mbuf = [0u8; 128];
+        file.read_exact_at(&mut mbuf, off_meta)
+            .with_context(|| format!("read first TFP5 meta {}", path.display()))?;
+        let m0 = RawTfp5Meta::from_bytes(&mbuf);
+        let name0 = m0.name.to_ascii_lowercase();
+        let stride = if name0.contains("gate") { 3 } else { 2 };
+        ensure!(
+            num_tensors % stride == 0,
+            "{}: num_tensors={num_tensors} not divisible by {stride}",
+            path.display()
+        );
+        Ok((num_tensors / stride, m0.r as usize))
+    }
+
     fn index_one_layer(
         layer_idx: usize,
         file_idx: usize,
         path: &Path,
         ep_range: Option<(usize, usize)>,
+        global_e0_override: Option<usize>,
     ) -> Result<LayerExtentTable> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let file_bytes = file
@@ -532,7 +572,7 @@ impl Tfp5ExpertExtentTable {
             file_bytes,
             layout,
             num_experts,
-            ep_e0,
+            ep_e0: global_e0_override.unwrap_or(ep_e0),
             total_file_experts,
             scales,
             su_sv,
@@ -779,6 +819,29 @@ mod tests {
             r0.layers[0].disk_weight_bytes() + r1.layers[0].disk_weight_bytes(),
             full.layers[0].disk_weight_bytes()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_presliced_moe2d_with_global_e0_override_works_for_upper_ep_ranks() {
+        let dir = std::env::temp_dir().join(format!("tier_io_moe2d_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let l0_path = dir.join("moe_L00.tffp5");
+        // Simulates TP=8 ranks 4..7 `-moe2d` file: already sliced to 8 local experts x ni=128 (H=256).
+        let presliced = make_synthetic_layer(8, 256, 128);
+        presliced.write_tfp5(&mut File::create(&l0_path).unwrap()).unwrap();
+
+        let (tfe, fni) = Tfp5ExpertExtentTable::peek_layer_shape(&l0_path).unwrap();
+        assert_eq!((tfe, fni), (8, 128));
+
+        let paths = vec![(0usize, l0_path)];
+        // Passing old global range (8..16) would fail, while file_ep_range=None + global_e0_override=Some(8) succeeds!
+        let tbl = Tfp5ExpertExtentTable::open_layers_ep_range_with_base(&paths, None, Some(8)).unwrap();
+        assert_eq!(tbl.layers[0].total_file_experts, 8);
+        assert_eq!(tbl.layers[0].num_experts, 8);
+        assert_eq!(tbl.layers[0].ep_e0, 8);
+        assert_eq!(tbl.layers[0].experts.len(), 8);
+        assert_eq!(tbl.layers[0].experts[0].mats[0].r, 128);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

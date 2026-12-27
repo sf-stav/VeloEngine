@@ -120,6 +120,41 @@ pub fn partition_heads(
     }
 }
 
+/// Partition global attention heads across `world` ranks with uniform `nkv` across every rank so
+/// lazy KV-VMM (`kv_vmm::Mode::Lazy`) keeps identical page tables on non-divisible `TP=3` and `TP=6`.
+///
+/// Uses disjoint KV slices when `world <= total_kv && total_kv % world == 0`; otherwise splits Q
+/// heads evenly across ranks and pads `nkv` to the cluster maximum so `local_kv_for_q(lq) < nkv`.
+pub fn partition_global_heads(
+    total_q: usize,
+    total_kv: usize,
+    head_dim: usize,
+    rank: usize,
+    world: usize,
+) -> Result<HeadSlice> {
+    if world <= total_kv && total_kv > 0 && total_kv % world == 0 {
+        return partition_heads(total_q, total_kv, head_dim, rank, world);
+    }
+    ensure!(SUPPORTED_WORLDS.contains(&world) && rank < world,
+            "gemma4 HeadPlan: invalid rank {rank} for world {world}");
+    ensure!(total_kv > 0 && total_q % total_kv == 0,
+            "total_q {total_q} not divisible by total_kv {total_kv}");
+    ensure!(total_q >= world, "gemma4 HeadPlan: {total_q} Q heads < world {world}");
+    let gqa = total_q / total_kv;
+    let q_span_kv = |r: usize| -> (usize, usize, usize, usize) {
+        let (base_q, rem_q) = (total_q / world, total_q % world);
+        let q0: usize = (0..r).map(|i| base_q + usize::from(i < rem_q)).sum();
+        let nq = base_q + usize::from(r < rem_q);
+        let kv0 = q0 / gqa;
+        let kv_last = (q0 + nq - 1) / gqa;
+        (q0, nq, kv0, kv_last - kv0 + 1)
+    };
+    let (q0, nq, raw_kv0, _) = q_span_kv(rank);
+    let max_nkv = (0..world).map(|r| q_span_kv(r).3).max().unwrap_or(1).min(total_kv);
+    let kv0 = raw_kv0.min(total_kv - max_nkv);
+    Ok(HeadSlice { q0, nq, kv0, nkv: max_nkv, gqa, head_dim, kv_replicated: true })
+}
+
 /// 128-aligned slice `[start, end)` of `dim` across `world` ranks.
 pub fn aligned128_range(dim: usize, rank: usize, world: usize) -> Result<(usize, usize)> {
     let r = crate::dist::placement::aligned_shard_range(dim, rank, world, 128)?;
@@ -154,7 +189,7 @@ impl Rank {
         ensure!(SUPPORTED_WORLDS.contains(&world) && rank < world,
                 "gemma4 TP: rank {rank}/{world} (supported worlds: 1, 2, 3, 4, 6, 8)");
         let sliding = partition_heads(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, rank, world)?;
-        let global = partition_heads(cfg.num_attention_heads, cfg.num_global_key_value_heads, cfg.global_head_dim, rank, world)?;
+        let global = partition_global_heads(cfg.num_attention_heads, cfg.num_global_key_value_heads, cfg.global_head_dim, rank, world)?;
         let (c0, c1) = if cfg.intermediate_size % 128 == 0 {
             aligned128_range(cfg.intermediate_size, rank, world)?
         } else {
@@ -341,8 +376,13 @@ mod tests {
                 }
             }
             assert_eq!(ranks.iter().map(|r| r.vn).sum::<usize>(), 262_144, "w={w}");
-            // TP2/TP4 zero global KV duplication; TP6/TP8 replicated
-            if w <= 4 {
+            // TP1/TP2/TP4 zero global KV duplication; TP3/TP6/TP8 replicated with uniform nkv across all ranks
+            assert!(
+                ranks.windows(2).all(|p| p[0].global.nkv == p[1].global.nkv),
+                "w={w}: global.nkv must be uniform across ranks: {:?}",
+                ranks.iter().map(|r| r.global.nkv).collect::<Vec<_>>()
+            );
+            if 4 % w == 0 {
                 assert!(ranks.iter().all(|r| !r.global.kv_replicated));
                 assert_eq!(ranks.iter().map(|r| r.global.nkv).sum::<usize>(), 4);
             } else {
@@ -355,9 +395,11 @@ mod tests {
     fn head_plan_accommodates_gemma4_26b_a4b_moe_two_global_kv_heads() {
         for &w in &SUPPORTED_WORLDS {
             let mut sum_q = 0;
+            let mut gl_nkvs = Vec::new();
             for r in 0..w {
-                let g = partition_heads(16, 2, 512, r, w).unwrap();
+                let g = partition_global_heads(16, 2, 512, r, w).unwrap();
                 sum_q += g.nq;
+                gl_nkvs.push(g.nkv);
                 assert_eq!(g.q_dim() % 128, 0);
                 assert_eq!(g.kv_dim() % 128, 0);
                 for lq in 0..g.nq {
@@ -365,6 +407,7 @@ mod tests {
                 }
             }
             assert_eq!(sum_q, 16, "26B-A4B global Q heads tile at w={w}");
+            assert!(gl_nkvs.windows(2).all(|p| p[0] == p[1]), "w={w}: uniform global nkv {gl_nkvs:?}");
         }
     }
 

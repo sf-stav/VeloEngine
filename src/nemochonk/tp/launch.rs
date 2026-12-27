@@ -420,6 +420,90 @@ fn ensure_node_stager<'a>(
     Ok(stager.as_mut().unwrap())
 }
 
+fn try_worker_save_prefix(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    k: &NemoChonkKernels,
+    slots: &[NemoChonkState],
+    df2_bundle: Option<&(NemoChonkDFlash2, Df2Work, Vec<Option<Df2Lane>>)>,
+    snaps: &mut HashMap<u64, NemoChonkKvSnapshot>,
+    slot_idx: usize,
+    key: u64,
+    row_start: usize,
+    include_h: bool,
+    first_tok: Option<u32>,
+) -> Result<bool> {
+    if slot_idx >= slots.len() {
+        return Ok(false);
+    }
+    let est_bytes = slots[slot_idx].estimate_snapshot_bytes(row_start, include_h)
+        + df2_bundle
+            .and_then(|(d, _, dfl)| {
+                dfl.get(slot_idx)
+                    .and_then(|x| x.as_ref())
+                    .map(|dl| d.estimate_snapshot_bytes(dl, row_start))
+            })
+            .unwrap_or(0);
+    let floor = crate::memwatch::watchdog_floor_bytes();
+    if crate::memwatch::is_integrated_uma() && floor > 0 {
+        let need = floor.saturating_add(2u64 << 30).saturating_add(est_bytes);
+        if crate::memwatch::mem_available_bytes().is_some_and(|av| av < need) {
+            k.sync()?;
+            crate::uma_mem::trim(dev);
+            if let Some(av2) = crate::memwatch::mem_available_bytes() {
+                if av2 < need {
+                    crate::rprintln!(
+                        "[nemochonk-tp-node] refusing SavePrefix(key={key:#x}, {:.2} GiB): MemAvailable {:.2} GiB < {:.2} GiB headroom",
+                        est_bytes as f64 / (1u64 << 30) as f64,
+                        av2 as f64 / (1u64 << 30) as f64,
+                        need as f64 / (1u64 << 30) as f64,
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    } else if !crate::memwatch::is_integrated_uma() {
+        let need_vram = est_bytes.saturating_add(512u64 << 20);
+        if crate::memwatch::device_available_bytes().is_some_and(|vf| vf < need_vram) {
+            return Ok(false);
+        }
+    }
+    let mut snap = match slots[slot_idx].save_snapshot_from(dev, k, row_start) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::uma_mem::trim(dev);
+            crate::rprintln!("[nemochonk-tp-node] SavePrefix alloc failed safely (key={key:#x}): {e:#}");
+            return Ok(false);
+        }
+    };
+    if include_h {
+        if let Err(e) = stage::attach_snapshot_first_tok_h(dev, k, &slots[slot_idx], &mut snap, first_tok) {
+            drop(snap);
+            crate::uma_mem::trim(dev);
+            crate::rprintln!("[nemochonk-tp-node] SavePrefix attach_h failed safely (key={key:#x}): {e:#}");
+            return Ok(false);
+        }
+    }
+    if let Some((d, _, dfl)) = df2_bundle {
+        if let Some(Some(dl)) = dfl.get(slot_idx) {
+            match d.save_snapshot_from(k, dl, row_start) {
+                Ok(ds) => {
+                    k.sync()?;
+                    snap.byte_cost += ds.byte_cost;
+                    snap.df2 = Some(ds);
+                }
+                Err(e) => {
+                    drop(snap);
+                    crate::uma_mem::trim(dev);
+                    crate::rprintln!("[nemochonk-tp-node] SavePrefix df2 failed safely (key={key:#x}): {e:#}");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    snaps.insert(key, snap);
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn node_loop(
     dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
@@ -854,19 +938,21 @@ fn node_loop(
                 include_h,
                 first_tok,
             } => {
-                let mut snap = slots[slot_idx].save_snapshot_from(dev, k, row_start)?;
-                if include_h {
-                    stage::attach_snapshot_first_tok_h(dev, k, &slots[slot_idx], &mut snap, first_tok)?;
-                }
-                if let Some((d, _, dfl)) = df2_bundle.as_ref() {
-                    if let Some(Some(dl)) = dfl.get(slot_idx) {
-                        let ds = d.save_snapshot_from(k, dl, row_start)?;
-                        k.sync()?;
-                        snap.byte_cost += ds.byte_cost;
-                        snap.df2 = Some(ds);
-                    }
-                }
-                snaps.insert(key, snap);
+                use std::io::Write as _;
+                let ok = try_worker_save_prefix(
+                    dev,
+                    &k,
+                    slots,
+                    df2_bundle.as_ref(),
+                    &mut snaps,
+                    slot_idx,
+                    key,
+                    row_start,
+                    include_h,
+                    first_tok,
+                )?;
+                stream.write_all(&[u8::from(ok)])?;
+                stream.flush()?;
             }
             TpOp::RestorePrefix {
                 slot_idx,
@@ -902,7 +988,9 @@ fn node_loop(
             }
             TpOp::EvictPrefix { key } => {
                 k.sync()?;
-                snaps.remove(&key);
+                if snaps.remove(&key).is_some() {
+                    crate::uma_mem::trim(dev);
+                }
             }
             TpOp::VmmBootAgree { digest } => {
                 let mine = vmm_pool.map_or(0, |p| p.boot_digest());
@@ -930,13 +1018,16 @@ fn node_loop(
             } => {
                 if let Some(pool) = vmm_pool {
                     let hw = slots.first().map_or(1, |s| s.helix_world);
-                    k.sync()?;
-                    for v in victims {
-                        let _ = pool.truncate(v, 0, k.stream())?;
-                    }
-                    let plan = pool.alias_fork(src, dst, reuse, k.stream())?;
-                    pool.copy_fork_tail(&plan, k.stream())?;
-                    pool.ensure(dst, crate::nemochonk::model::state::vmm_ensure_rows(want, hw))?;
+                    let want_vmm = crate::nemochonk::model::state::vmm_ensure_rows(want, hw);
+                    crate::nemochonk::model::state::vmm_fork_local(
+                        k,
+                        pool,
+                        src,
+                        dst,
+                        reuse,
+                        want_vmm,
+                        &victims,
+                    )?;
                     if let Some(gk) = gdp_snap_key {
                         if let Some(snap) = snaps.get(&gk) {
                             slots[dst].restore_snapshot_slice(k, snap, snap.seq_len, snap.seq_len, true)?;

@@ -474,6 +474,16 @@ impl<'a> TpModel<'a> {
         // the lanes (leg FW): each holds its windows, its KV-source caches and its Engram hash state
         let mut vmm_pool = if allow_vmm {
             let floor = 4096usize.min(max_seq);
+            if crate::kv_vmm::mode_from_opts() == Some(crate::kv_vmm::Mode::Lazy) {
+                if let Some(pb) = crate::kv_vmm::pool_bytes_from_opts() {
+                    // `PlanePool::from_opts` runs before `new_lane_on_pool` (`n_lanes * non_vmm_lane_bytes`),
+                    // `Pa1`, and DSpark allocations: require post-VMM headroom on EVERY TP rank.
+                    let post_vmm_reserve = crate::memwatch::default_boot_headroom_bytes(!crate::kv_vmm::is_tp_role())
+                        .saturating_add((n_lanes as u64).saturating_mul(super::mem::non_vmm_lane_bytes(cfg, max_rows)))
+                        .saturating_add(super::mem::spec_bytes(n_lanes));
+                    crate::memwatch::check_boot_kv_fit("dsv41-kv-vmm", n_lanes, max_seq, pb as u64, post_vmm_reserve)?;
+                }
+            }
             crate::kv_vmm::planes::PlanePool::from_opts(g.dev.clone(), n_lanes, max_seq, floor)?
         } else {
             None

@@ -332,6 +332,9 @@ fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32]
     }
     let key = hash_prefix_tokens(toks) ^ vl_digest;
     let swa_win = ctx.engine.weights.cfg.sliding_window;
+    if !ctx.slots[slot_idx].is_swa_fork_safe(toks.len(), swa_win) {
+        return;
+    }
     let parent_cand: Option<(u64, usize)> = ctx
         .prefix_pool
         .best_parent_by_prefix(toks, crate::prefix_pool::PFXPOOL2_MAX_DEPTH, |&(_, dig, _)| dig == vl_digest)
@@ -534,6 +537,8 @@ fn step_prefill(
         let max_usable = prompt_len.saturating_sub(1);
 
         // 1. Check active/warm resident VMM slot fork (`alias_fork_from`) when no custom vision embeds differ
+        //    and the source slot's rolling SWA ring still holds the full `[reuse - swa_win .. reuse)` window.
+        let swa_win = ctx.engine.weights.cfg.sliding_window;
         let mut best_live: Option<(usize, usize)> = None;
         if ctx.opts.kv_prefix_cache && max_usable >= 64 {
             for (s, (stoks, dig)) in slot_toks.iter().enumerate() {
@@ -546,7 +551,10 @@ fn step_prefill(
                     .take_while(|(a, b)| a == b)
                     .count()
                     .min(max_usable);
-                if lcp >= 64 && best_live.map_or(true, |b| lcp > b.1) {
+                if lcp >= 64
+                    && ctx.slots.get(s).is_some_and(|st| st.is_swa_fork_safe(lcp, swa_win))
+                    && best_live.map_or(true, |b| lcp > b.1)
+                {
                     best_live = Some((s, lcp));
                 }
             }
@@ -555,7 +563,9 @@ fn step_prefill(
         // 2. Check prefix_pool checkpoint
         let pool_match = if ctx.opts.kv_prefix_cache && max_usable >= 64 {
             ctx.prefix_pool
-                .lookup_matching(&req.job.prompt_ids, max_usable, |&(_, dig, _)| dig == req.job.vl_digest)
+                .lookup_matching(&req.job.prompt_ids, max_usable, |&(_, dig, ref snap)| {
+                    dig == req.job.vl_digest && snap.swa_tail_start <= snap.seq_len
+                })
         } else {
             None
         };
@@ -581,7 +591,7 @@ fn step_prefill(
                         let (a, b) = ctx.slots.split_at_mut(src);
                         (&b[0], &mut a[slot_idx])
                     };
-                    dst_ref.alias_fork_from(src_ref, Some(pool), reuse, ctx.engine.stream())?;
+                    dst_ref.alias_fork_from(src_ref, Some(pool), reuse, swa_win, ctx.engine.stream())?;
                     cached_tokens = reuse;
                 }
             }

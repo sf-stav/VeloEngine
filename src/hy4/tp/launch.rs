@@ -491,7 +491,7 @@ fn node_loop(
                     let (a, b) = slots.split_at_mut(src_slot);
                     (&b[0], &mut a[dst_slot])
                 };
-                second.alias_fork_from(first, vmm_pool, keep_len, eng.stream())?;
+                second.alias_fork_from(first, vmm_pool, keep_len, swa_win, eng.stream())?;
             }
             Hy4TpOp::VmmPrepare { slot_idx, keep, want, victims } => {
                 if let Some(pool) = vmm_pool {

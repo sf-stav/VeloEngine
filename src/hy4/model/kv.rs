@@ -100,6 +100,10 @@ pub struct Hy4SequenceState {
     pub hidden_size: usize,
     pub index_topk: usize,
     pub seq_len: usize,
+    /// Highest positional index ever written into rolling `SWA_RING_CAP` layers on this slot.
+    pub swa_peak_pos: usize,
+    /// Earliest positional index guaranteed un-overwritten inside this slot's rolling `SWA_RING_CAP` rings.
+    pub swa_valid_from: usize,
     pub max_seq_len: usize,
     pub kv_mode: KvMode,
     pub kpool: usize,
@@ -129,6 +133,24 @@ pub struct Hy4PrefixSnapshot {
     pub swa_kv: Vec<CudaSlice<u8>>,
     pub history_tail: Vec<u32>,
     pub byte_cost: usize,
+}
+
+#[inline]
+pub(crate) fn swa_ring_lost_before(swa_peak_pos: usize, swa_valid_from: usize) -> usize {
+    swa_valid_from.max(swa_peak_pos.saturating_sub(SWA_RING_CAP))
+}
+
+#[inline]
+pub(crate) fn swa_window_intact(
+    seq_len: usize,
+    swa_peak_pos: usize,
+    swa_valid_from: usize,
+    reuse: usize,
+    swa_window: usize,
+) -> bool {
+    let needed_start = reuse.saturating_sub(swa_window);
+    let lost_before = swa_ring_lost_before(swa_peak_pos, swa_valid_from);
+    reuse <= seq_len && lost_before <= needed_start
 }
 
 impl Hy4SequenceState {
@@ -287,6 +309,8 @@ impl Hy4SequenceState {
             hidden_size: cfg.hidden_size,
             index_topk: cfg.index_topk,
             seq_len: 0,
+            swa_peak_pos: 0,
+            swa_valid_from: 0,
             max_seq_len,
             kv_mode,
             kpool,
@@ -316,6 +340,26 @@ impl Hy4SequenceState {
     #[inline]
     pub fn dfly_tgt_sel_len_ptr(&self, idx: usize) -> u64 {
         dp(&self.dfly_tgt_sel_len) + (idx * 4) as u64
+    }
+
+    /// Record that positions up to `pos_end` were written into the rolling `SWA_RING_CAP` ring.
+    #[inline]
+    pub fn note_swa_write(&mut self, pos_end: usize) {
+        self.swa_peak_pos = self.swa_peak_pos.max(pos_end);
+        self.swa_valid_from = self.swa_valid_from.max(pos_end.saturating_sub(SWA_RING_CAP));
+    }
+
+    /// True iff all SWA KV rows `[reuse.saturating_sub(swa_window)..reuse)` remain intact in this
+    /// slot's rolling SWA ring (have not been overwritten by later ring writes `>= SWA_RING_CAP`).
+    #[inline]
+    pub fn is_swa_fork_safe(&self, reuse: usize, swa_window: usize) -> bool {
+        swa_window_intact(
+            self.seq_len,
+            self.swa_peak_pos,
+            self.swa_valid_from,
+            reuse,
+            swa_window,
+        )
     }
 
     pub fn ensure_rows(&self, pool: Option<&PlanePool>, pos_end: usize) -> Result<()> {
@@ -364,10 +408,19 @@ impl Hy4SequenceState {
         src: &Self,
         pool: Option<&PlanePool>,
         keep_len: usize,
+        swa_window: usize,
         stream: sys::CUstream,
     ) -> Result<()> {
         ensure!(keep_len <= src.seq_len && keep_len <= self.max_seq_len);
+        ensure!(
+            src.is_swa_fork_safe(keep_len, swa_window),
+            "hy4 alias_fork_from: src slot {} SWA ring wrapped past reuse window (keep_len={keep_len}, swa_window={swa_window}, swa_peak={}, swa_valid_from={})",
+            src.slot_idx,
+            src.swa_peak_pos,
+            src.swa_valid_from
+        );
         self.reset(pool, stream)?;
+        let swa_start = keep_len.saturating_sub(swa_window.min(SWA_RING_CAP)).max(src.swa_valid_from);
         if let Some(p) = pool {
             let plan = p.alias_fork(src.slot_idx, self.slot_idx, keep_len, stream)?;
             if let Err(e) = p.ensure(self.slot_idx, keep_len) {
@@ -378,9 +431,8 @@ impl Hy4SequenceState {
             p.note_fork();
             let row_b = self.kv_mode.row_bytes();
             for (sl, dl) in src.layers.iter().zip(self.layers.iter_mut()) {
-                if !dl.is_sparse && keep_len > 0 {
-                    let tail = keep_len.min(dl.ring_cap);
-                    let start = keep_len - tail;
+                if !dl.is_sparse && keep_len > swa_start {
+                    let start = keep_len.saturating_sub(dl.ring_cap).max(swa_start);
                     for r in start..keep_len {
                         let ss = r % sl.ring_cap;
                         let ds = r % dl.ring_cap;
@@ -402,9 +454,8 @@ impl Hy4SequenceState {
                     if ng > 0 {
                         d2d(stream, dp(dl.group_k.as_ref().unwrap()), dp(sl.group_k.as_ref().unwrap()), ng * 128 * 2)?;
                     }
-                } else if keep_len > 0 {
-                    let tail = keep_len.min(dl.ring_cap);
-                    let start = keep_len - tail;
+                } else if keep_len > swa_start {
+                    let start = keep_len.saturating_sub(dl.ring_cap).max(swa_start);
                     for r in start..keep_len {
                         let ss = r % sl.ring_cap;
                         let ds = r % dl.ring_cap;
@@ -414,6 +465,8 @@ impl Hy4SequenceState {
             }
         }
         self.seq_len = keep_len;
+        self.swa_peak_pos = keep_len;
+        self.swa_valid_from = swa_start;
         self.tok_history = src.tok_history[..keep_len.min(src.tok_history.len())].to_vec();
         if keep_len > 0
             && src.dfly_verify_len > 0
@@ -437,6 +490,8 @@ impl Hy4SequenceState {
 
     pub fn reset(&mut self, pool: Option<&PlanePool>, stream: sys::CUstream) -> Result<()> {
         self.seq_len = 0;
+        self.swa_peak_pos = 0;
+        self.swa_valid_from = 0;
         self.tok_history.clear();
         self.dfly_verify_base = 0;
         self.dfly_verify_len = 0;
@@ -459,6 +514,13 @@ impl Hy4SequenceState {
         swa_window: usize,
     ) -> Result<Hy4PrefixSnapshot> {
         ensure!(row_start <= self.seq_len);
+        ensure!(
+            self.is_swa_fork_safe(self.seq_len, swa_window),
+            "hy4 capture_snapshot: SWA ring wrapped past swa_window (seq_len={}, swa_window={swa_window}, swa_peak={}, swa_valid_from={})",
+            self.seq_len,
+            self.swa_peak_pos,
+            self.swa_valid_from
+        );
         let row_b = self.kv_mode.row_bytes();
         let rows = self.seq_len - row_start;
         let g0 = row_start / self.kpool;
@@ -555,8 +617,8 @@ impl Hy4SequenceState {
                     d2d(stream, dp(l.group_k.as_ref().unwrap()) + (snap.sparse_g0 * 128 * 2) as u64, dp(&snap.sparse_group_k[si]), ng * 128 * 2)?;
                 }
                 si += 1;
-            } else if target == snap.seq_len {
-                let cnt = snap.seq_len - snap.swa_tail_start;
+            } else if target >= snap.swa_tail_start {
+                let cnt = target - snap.swa_tail_start;
                 if cnt > 0 {
                     let s0 = snap.swa_tail_start % l.ring_cap;
                     let first = (l.ring_cap - s0).min(cnt);
@@ -566,9 +628,16 @@ impl Hy4SequenceState {
                     }
                 }
                 wi += 1;
+            } else {
+                anyhow::bail!(
+                    "hy4 restore_snapshot_slice: target={target} < swa_tail_start={}",
+                    snap.swa_tail_start
+                );
             }
         }
         self.seq_len = target;
+        self.swa_peak_pos = target;
+        self.swa_valid_from = snap.swa_tail_start;
         self.tok_history = snap.history_tail[..target.min(snap.history_tail.len())].to_vec();
         Ok(())
     }
@@ -582,4 +651,35 @@ fn d2d(stream: sys::CUstream, dst: u64, src: u64, bytes: usize) -> Result<()> {
     let r = unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream) };
     ensure!(r == sys::CUresult::CUDA_SUCCESS, "hy4 kv d2d({bytes} B): {r:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swa_wrap_guard_blocks_overwritten_prompt_forks() {
+        let swa_win = 512usize;
+        // Scenario 1: Prompt 155 + 1893 generated tokens (total 2048 == SWA_RING_CAP):
+        // Ring has not wrapped yet -> rows [0..154) are still intact.
+        assert!(swa_window_intact(2048, 2048, 0, 154, swa_win));
+
+        // Scenario 2 (Bug #6 conc_8/16/32 exact reproduction): Prompt 155 + 2048 generated tokens
+        // -> seq_len = 2203 -> ring positions [0..155) were overwritten by [2048..2203).
+        // Forking reuse=154 requires SWA rows [0..154), so it MUST be rejected.
+        assert!(!swa_window_intact(2203, 2203, 155, 154, swa_win));
+
+        // Scenario 3: Long shared prefix reuse=2100 on slot at 2203 requires [1588..2100),
+        // which IS still intact inside [155..2203).
+        assert!(swa_window_intact(2203, 2203, 155, 2100, swa_win));
+
+        // Scenario 4: Rollback after wrap (from peak 2203 back to keep_len 500) must remember
+        // peak=2203/valid_from=155 so later reuse=154 is still rejected.
+        assert!(!swa_window_intact(500, 2203, 155, 154, swa_win));
+
+        // Scenario 5: Transitive fork preserving swa_valid_from=1988 after fork at keep_len=2500
+        // allows re-forking at 2500 (`needed_start=1988`) but blocks shorter reuse=2400 (`1888 < 1988`).
+        assert!(swa_window_intact(2500, 2500, 1988, 2500, swa_win));
+        assert!(!swa_window_intact(2500, 2500, 1988, 2400, swa_win));
+    }
 }

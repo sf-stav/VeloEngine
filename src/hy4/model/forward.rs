@@ -722,6 +722,7 @@ impl Hy4Engine {
         }
 
         state.seq_len = pos_end;
+        state.note_swa_write(pos_end);
         state.tok_history.extend_from_slice(tok_ids);
         if record_h_prev {
             let keep_m = m.min(MAX_VERIFY_HY4);
@@ -1107,6 +1108,7 @@ impl Hy4Engine {
         for (&sid, &cnt) in lane_sids.iter().zip(lane_counts.iter()) {
             let st = &mut slots[sid];
             st.seq_len += cnt;
+            st.note_swa_write(st.seq_len);
             st.tok_history.extend_from_slice(&tok_ids[off_row..off_row + cnt]);
             let keep_c = cnt.min(MAX_VERIFY_HY4);
             self.kernels.d2d_copy_async_on(
@@ -1434,6 +1436,7 @@ impl Hy4Engine {
         } else {
             body(self, sc, state)?;
         }
+        state.note_swa_write(pos_end);
         Ok(())
     }
 
@@ -1739,6 +1742,7 @@ impl Hy4Engine {
             h * 2,
         )?;
         state.seq_len = new_len;
+        state.note_swa_write(new_len);
         state.tok_history.extend_from_slice(committed_input_tokens);
         state.dfly_verify_base = new_len - 1;
         state.dfly_verify_len = 1;

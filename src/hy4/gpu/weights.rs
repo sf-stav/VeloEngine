@@ -386,7 +386,10 @@ impl Hy4Weights {
         let presliced: HashSet<String> = shard_info.map(|si| si.presliced.into_iter().collect()).unwrap_or_default();
         let can_defer_moe = tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
             && cfg.is_veloq1_tfp5
-            && (shard.world == 1 || (tier_opts.ep_enabled() && cfg.n_routed_experts % shard.world == 0));
+            && (shard.world == 1
+                || (tier_opts.ep_enabled()
+                    && matches!(shard.moe, MoeParallelMode::EpRange { .. })
+                    && cfg.n_routed_experts % shard.world == 0));
         let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
 
         let vmm = VmmArena::new(dev).ok();
@@ -579,25 +582,39 @@ impl Hy4Weights {
                     tfp5_layer_paths.push((l, p));
                 }
             }
-            let ep_range = if shard.world > 1 {
-                let per = cfg.n_routed_experts / shard.world;
-                Some((shard.rank * per, (shard.rank + 1) * per))
+            let Some(first_tfp5) = tfp5_layer_paths.first().map(|(_, p)| p) else {
+                anyhow::bail!("hy4 can_defer_moe: model has zero LatentMoe layers");
+            };
+            let (file_experts, file_moe_ni) =
+                crate::tier_io::tfp5_stream::Tfp5ExpertExtentTable::peek_layer_shape(first_tfp5)?;
+            let tier_plan = plan_hy4_tfp5_tier(
+                shard.world,
+                shard.rank,
+                cfg.n_routed_experts,
+                cfg.moe_intermediate_size,
+                file_experts,
+                file_moe_ni,
+                tier_opts.ep_enabled(),
+            )?;
+            let tiered = if let Some(plan) = tier_plan.as_ref() {
+                crate::moe_tier::MoeTierManager::try_init_tfp5_ep_slice(
+                    dev,
+                    vmm.as_ref(),
+                    &tfp5_layer_paths,
+                    cfg.moe_hidden_size,
+                    plan.file_moe_ni,
+                    cfg.num_experts_per_tok,
+                    None,
+                    plan.file_ep_range,
+                    Some(plan.global_e0),
+                    &tier_opts,
+                )?
             } else {
                 None
             };
-            if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
-                dev,
-                vmm.as_ref(),
-                &tfp5_layer_paths,
-                cfg.moe_hidden_size,
-                cfg.moe_intermediate_size,
-                cfg.num_experts_per_tok,
-                None,
-                ep_range,
-                &tier_opts,
-            )? {
-                if let Some((e0, e1)) = ep_range {
-                    effective_shard.moe = MoeParallelMode::EpRange { e0, e1 };
+            if let Some((mgr, metas)) = tiered {
+                if let Some(moe_mode) = tier_plan.and_then(|p| p.effective_moe) {
+                    effective_shard.moe = moe_mode;
                 }
                 for meta in metas {
                     if let LayerMlpWeights::LatentMoe(ref mut m) = layers[meta.layer_idx].mlp {
@@ -1526,4 +1543,110 @@ fn load_bf16_rows(
 ) -> Result<WeightBuf<u16>> {
     let host = load_bf16_rows_host(pack, presliced, name, r0, r1, cols)?;
     WeightBuf::upload(dev, vmm, &host)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hy4Tfp5TierPlan {
+    file_ep_range: Option<(usize, usize)>,
+    global_e0: usize,
+    file_moe_ni: usize,
+    effective_moe: Option<MoeParallelMode>,
+}
+
+/// Resolve how deferred `.tffp5` MoE tiering maps global expert IDs against an on-disk
+/// container that may be full (`TP=1` / shared NAS), EP-presliced (`TP=8`, e.g. `64` experts
+/// keeping `e{e0:03}..e{e1-1:03}`), or TP-presliced (`TP=2,3,4,6`, `file_moe_ni < full_moe_ni`).
+fn plan_hy4_tfp5_tier(
+    world: usize,
+    rank: usize,
+    total_model_experts: usize,
+    full_moe_ni: usize,
+    file_experts: usize,
+    file_moe_ni: usize,
+    ep_enabled: bool,
+) -> Result<Option<Hy4Tfp5TierPlan>> {
+    if world <= 1 {
+        anyhow::ensure!(
+            file_experts == total_model_experts && file_moe_ni == full_moe_ni,
+            "TP=1 expected ({total_model_experts} experts, moe_ni={full_moe_ni}) in .tffp5, got ({file_experts}, {file_moe_ni})"
+        );
+        return Ok(Some(Hy4Tfp5TierPlan {
+            file_ep_range: None,
+            global_e0: 0,
+            file_moe_ni,
+            effective_moe: None,
+        }));
+    }
+    if file_moe_ni < full_moe_ni {
+        return Ok(None);
+    }
+    if !ep_enabled || total_model_experts == 0 || total_model_experts % world != 0 {
+        return Ok(None);
+    }
+    let per = total_model_experts / world;
+    let e0 = rank * per;
+    let e1 = (rank + 1) * per;
+    if file_experts == per {
+        Ok(Some(Hy4Tfp5TierPlan {
+            file_ep_range: None,
+            global_e0: e0,
+            file_moe_ni,
+            effective_moe: Some(MoeParallelMode::EpRange { e0, e1 }),
+        }))
+    } else if file_experts == total_model_experts {
+        Ok(Some(Hy4Tfp5TierPlan {
+            file_ep_range: Some((e0, e1)),
+            global_e0: e0,
+            file_moe_ni,
+            effective_moe: Some(MoeParallelMode::EpRange { e0, e1 }),
+        }))
+    } else {
+        anyhow::bail!(
+            "unexpected .tffp5 shape for TP={world} rank={rank}: file has {file_experts} experts (expected {total_model_experts} or {per}), file_moe_ni={file_moe_ni}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_hy4_tfp5_tier_handles_tp1_presliced_ep8_unsliced_ep_and_tpslice() -> Result<()> {
+        // TP=1 full file
+        assert_eq!(
+            plan_hy4_tfp5_tier(1, 0, 512, 1536, 512, 1536, true)?,
+            Some(Hy4Tfp5TierPlan {
+                file_ep_range: None,
+                global_e0: 0,
+                file_moe_ni: 1536,
+                effective_moe: None,
+            })
+        );
+        // TP=8 pre-sliced EP container (64 experts on rank 1 -> global 64..128, no inner file slice)
+        assert_eq!(
+            plan_hy4_tfp5_tier(8, 1, 512, 1536, 64, 1536, true)?,
+            Some(Hy4Tfp5TierPlan {
+                file_ep_range: None,
+                global_e0: 64,
+                file_moe_ni: 1536,
+                effective_moe: Some(MoeParallelMode::EpRange { e0: 64, e1: 128 }),
+            })
+        );
+        // TP=8 unsliced container (e.g. IPC / head NAS 512 experts)
+        assert_eq!(
+            plan_hy4_tfp5_tier(8, 2, 512, 1536, 512, 1536, true)?,
+            Some(Hy4Tfp5TierPlan {
+                file_ep_range: Some((128, 192)),
+                global_e0: 128,
+                file_moe_ni: 1536,
+                effective_moe: Some(MoeParallelMode::EpRange { e0: 128, e1: 192 }),
+            })
+        );
+        // TP=4 pre-sliced TP container (512 experts, moe_ni=384) must not enter EP tiering
+        assert_eq!(plan_hy4_tfp5_tier(4, 1, 512, 1536, 512, 384, true)?, None);
+        // Mismatched expert count fails loudly
+        assert!(plan_hy4_tfp5_tier(8, 1, 512, 1536, 32, 1536, true).is_err());
+        Ok(())
+    }
 }

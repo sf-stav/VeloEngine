@@ -95,6 +95,47 @@ impl MlaCache {
         total
     }
 
+    /// Exact 2 MiB-aligned physical VMM bytes for `rows` tokens of one MLA(+indexer) layer,
+    /// matching the separate per-tensor `reserve_slot_linear` segments in [`Self::alloc_on_pool`].
+    pub fn vmm_bytes_for_rows(
+        rows: usize,
+        max_seq: usize,
+        kv_mode: KvMode,
+        full_indexer: bool,
+        kpool: usize,
+        has_rope: bool,
+    ) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        let page = crate::kv_vmm::PAGE as u64;
+        let round_p = |b: u64| if b == 0 { 0 } else { b.div_ceil(page) * page };
+        let r = rows.min(max_seq) as u64;
+        let pool_rows = if full_indexer && kpool == 4 {
+            rows.div_ceil(4).min(max_seq / 4 + 2) as u64
+        } else {
+            0
+        };
+        let mut total = match kv_mode {
+            KvMode::Bf16 => round_p(r.saturating_mul(576 * 2)),
+            KvMode::Bf12 => round_p(r.saturating_mul(864)),
+            KvMode::Fp8 => round_p(r.saturating_mul(128 * 4))
+                .saturating_add(round_p(r.saturating_mul(4)))
+                .saturating_add(if has_rope { round_p(r.saturating_mul(64 * 2)) } else { 0 }),
+            KvMode::Nvfp4 => round_p(r.saturating_mul(288))
+                .saturating_add(if has_rope { round_p(r.saturating_mul(64 * 2)) } else { 0 }),
+        };
+        if full_indexer {
+            total = total.saturating_add(round_p(r.saturating_mul(128 * 2)));
+            if kpool == 4 {
+                total = total
+                    .saturating_add(round_p(r.saturating_mul(128 * 2)))
+                    .saturating_add(round_p(pool_rows.saturating_mul(128 * 2)));
+            }
+        }
+        total
+    }
+
     pub fn alloc(
         dev: &Arc<CudaDevice>,
         max_seq: usize,
@@ -377,6 +418,47 @@ impl Glm53SequenceState {
         (trunk, idx, draft)
     }
 
+    /// Exact 2 MiB-aligned physical VMM bytes for `rows` tokens of one MLA(+indexer) layer,
+    /// matching the separate per-tensor `reserve_slot_linear` segments in [`Self::alloc_on_pool`].
+    pub fn vmm_bytes_for_rows(
+        rows: usize,
+        max_seq: usize,
+        kv_mode: KvMode,
+        full_indexer: bool,
+        kpool: usize,
+        has_rope: bool,
+    ) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        let page = crate::kv_vmm::PAGE as u64;
+        let round_p = |b: u64| if b == 0 { 0 } else { b.div_ceil(page) * page };
+        let r = rows.min(max_seq) as u64;
+        let pool_rows = if full_indexer && kpool == 4 {
+            rows.div_ceil(4).min(max_seq / 4 + 2) as u64
+        } else {
+            0
+        };
+        let mut total = match kv_mode {
+            KvMode::Bf16 => round_p(r.saturating_mul(576 * 2)),
+            KvMode::Bf12 => round_p(r.saturating_mul(864)),
+            KvMode::Fp8 => round_p(r.saturating_mul(128 * 4))
+                .saturating_add(round_p(r.saturating_mul(4)))
+                .saturating_add(if has_rope { round_p(r.saturating_mul(64 * 2)) } else { 0 }),
+            KvMode::Nvfp4 => round_p(r.saturating_mul(288))
+                .saturating_add(if has_rope { round_p(r.saturating_mul(64 * 2)) } else { 0 }),
+        };
+        if full_indexer {
+            total = total.saturating_add(round_p(r.saturating_mul(128 * 2)));
+            if kpool == 4 {
+                total = total
+                    .saturating_add(round_p(r.saturating_mul(128 * 2)))
+                    .saturating_add(round_p(pool_rows.saturating_mul(128 * 2)));
+            }
+        }
+        total
+    }
+
     pub fn alloc(
         dev: &Arc<CudaDevice>,
         cfg: &Glm53Config,
@@ -452,10 +534,128 @@ impl Glm53SequenceState {
         enable_mtp: bool,
         allow_vmm: bool,
     ) -> u64 {
+        let vmm_mode = if allow_vmm {
+            crate::kv_vmm::mode_from_opts()
+        } else {
+            None
+        };
+        Self::estimate_boot_bytes_for_mode(
+            cfg,
+            shard,
+            max_batch,
+            max_seq_len,
+            kv_mode,
+            enable_mtp,
+            vmm_mode,
+        )
+    }
+
+    /// Exact 2 MiB-aligned physical VMM backing bytes for `rows` tokens across all MLA(+MTP)
+    /// layers of one `Glm53SequenceState` slot.
+    pub fn estimate_vmm_slot_bytes(
+        cfg: &Glm53Config,
+        max_seq_len: usize,
+        rows: usize,
+        kv_mode: KvMode,
+        enable_mtp: bool,
+    ) -> u64 {
+        let mut sum = 0u64;
+        for &ak in &cfg.attn_kinds {
+            if let LayerAttnKind::Mla { full_indexer, kpool, has_rope } = ak {
+                sum = sum.saturating_add(MlaCache::vmm_bytes_for_rows(
+                    rows, max_seq_len, kv_mode, full_indexer, kpool, has_rope,
+                ));
+            }
+        }
+        if enable_mtp {
+            if let Some(LayerAttnKind::Mla { full_indexer, kpool, has_rope }) = cfg.mtp_attn_kind {
+                sum = sum.saturating_add(MlaCache::vmm_bytes_for_rows(
+                    rows, max_seq_len, kv_mode, full_indexer, kpool, has_rope,
+                ));
+            }
+        }
+        sum
+    }
+
+    /// Single source of truth for `PlanePool` sizing (`(floor_rows, pool_bytes)`):
+    /// - Under `Mode::Lazy`, sets `floor_rows = 0` (`sched` + `tp::launch` map active lanes
+    ///   transactionally via `PlanePool::ensure` on admission/decode, leaving 0 MiB pinned on
+    ///   idle lanes), and when `--kv-pool-gb` is omitted (`None`), auto-sizes a finite physical
+    ///   pool (`cap = 6 GiB`, always covering >= 1 full `max_seq_len` lane + `512 MiB` margin,
+    ///   and bounded by `slots * one_lane`) instead of letting `KvVmm::new(..., None)` trigger
+    ///   `cover_all = true` (~90 GiB eager `cuMemCreate` across 32 slots at 256K).
+    /// - Under `Mode::Full`, passes `(0, None)` so `KvVmm` maps all slots eagerly.
+    pub(crate) fn resolve_vmm_pool_spec(
+        cfg: &Glm53Config,
+        slots: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        enable_mtp: bool,
+        mode: crate::kv_vmm::Mode,
+        explicit_pool_bytes: Option<usize>,
+    ) -> (usize, Option<usize>) {
+        match mode {
+            crate::kv_vmm::Mode::Full => (0, None),
+            crate::kv_vmm::Mode::Lazy => {
+                let floor_rows = 0usize;
+                let pool_b = match explicit_pool_bytes {
+                    Some(pb) => pb,
+                    None => {
+                        let page = crate::kv_vmm::PAGE as u64;
+                        let one_lane = Self::estimate_vmm_slot_bytes(
+                            cfg,
+                            max_seq_len,
+                            max_seq_len,
+                            kv_mode,
+                            enable_mtp,
+                        );
+                        let all_slots = (slots.max(1) as u64).saturating_mul(one_lane);
+                        let min_workable = one_lane.saturating_add(512u64 << 20);
+                        let cap = (6u64 << 30).max(min_workable);
+                        let target = all_slots.min(cap).max(page);
+                        (target.div_ceil(page) * page) as usize
+                    }
+                };
+                (floor_rows, Some(pool_b))
+            }
+        }
+    }
+
+    pub fn estimate_boot_bytes_for_mode(
+        cfg: &Glm53Config,
+        shard: &Glm53Shard,
+        max_batch: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        enable_mtp: bool,
+        vmm_mode: Option<crate::kv_vmm::Mode>,
+    ) -> u64 {
+        Self::estimate_boot_bytes_for_mode_and_pool(
+            cfg,
+            shard,
+            max_batch,
+            max_seq_len,
+            kv_mode,
+            enable_mtp,
+            vmm_mode,
+            crate::kv_vmm::pool_bytes_from_opts(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn estimate_boot_bytes_for_mode_and_pool(
+        cfg: &Glm53Config,
+        shard: &Glm53Shard,
+        max_batch: usize,
+        max_seq_len: usize,
+        kv_mode: KvMode,
+        enable_mtp: bool,
+        vmm_mode: Option<crate::kv_vmm::Mode>,
+        explicit_pool_bytes: Option<usize>,
+    ) -> u64 {
         let slots_n = max_batch.max(1) as u64;
         let per_slot = Self::estimate_slot_bytes(cfg, shard, max_seq_len, kv_mode, enable_mtp);
-        if allow_vmm && crate::kv_vmm::mode_from_opts().is_some() {
-            let mode = crate::kv_vmm::mode_from_opts().unwrap();
+        if let Some(mode) = vmm_mode {
             if mode == crate::kv_vmm::Mode::Lazy {
                 let n_kda = cfg
                     .attn_kinds
@@ -466,18 +666,30 @@ impl Glm53SequenceState {
                     (shard.n_kda_heads_local() as u64) * 16384 * 4
                         + (3 * 3 * shard.kda_channels_local() as u64) * 2,
                 );
-                let floor_rows = 4096usize.min(max_seq_len);
-                let mla_per_slot_floor = per_slot.saturating_sub(kda_only);
-                let mla_floor = if max_seq_len > 0 {
-                    slots_n
-                        .saturating_mul(mla_per_slot_floor)
-                        .saturating_mul(floor_rows as u64)
-                        / (max_seq_len as u64)
-                } else {
+                let (floor_rows, pool_opt) = Self::resolve_vmm_pool_spec(
+                    cfg,
+                    max_batch.max(1),
+                    max_seq_len,
+                    kv_mode,
+                    enable_mtp,
+                    mode,
+                    explicit_pool_bytes,
+                );
+                let floor_extent = if floor_rows == 0 {
                     0
+                } else {
+                    floor_rows.saturating_add(crate::kv_vmm::planes::DEFAULT_MARGIN_ROWS)
                 };
-                let pool_b = crate::kv_vmm::pool_bytes_from_opts()
-                    .map_or(mla_floor, |pb| (pb as u64).max(mla_floor));
+                let floor_vmm = slots_n.saturating_mul(Self::estimate_vmm_slot_bytes(
+                    cfg,
+                    max_seq_len,
+                    floor_extent,
+                    kv_mode,
+                    enable_mtp,
+                ));
+                let pool_b = (pool_opt.unwrap_or(0) as u64)
+                    .max(floor_vmm)
+                    .saturating_add(crate::kv_vmm::PAGE as u64);
                 return slots_n.saturating_mul(kda_only).saturating_add(pool_b);
             }
             return slots_n.saturating_mul(per_slot);
@@ -502,14 +714,16 @@ impl Glm53SequenceState {
         } else {
             None
         };
-        let est_bytes = Self::estimate_boot_bytes(
+        let explicit_pool = crate::kv_vmm::pool_bytes_from_opts();
+        let est_bytes = Self::estimate_boot_bytes_for_mode_and_pool(
             cfg,
             shard,
             slots_n,
             max_seq_len,
             kv_mode,
             enable_mtp,
-            allow_vmm,
+            vmm_mode,
+            explicit_pool,
         );
         crate::memwatch::check_boot_kv_fit(
             "glm53",
@@ -519,11 +733,19 @@ impl Glm53SequenceState {
             crate::memwatch::default_boot_headroom_bytes(shard.world <= 1),
         )?;
         if let Some(mode) = vmm_mode {
-            let floor = 4096usize.min(max_seq_len);
+            let (floor, resolved_pool_bytes) = Self::resolve_vmm_pool_spec(
+                cfg,
+                slots_n,
+                max_seq_len,
+                kv_mode,
+                enable_mtp,
+                mode,
+                explicit_pool,
+            );
             match PlanePool::new(
                 dev.clone(),
                 mode,
-                crate::kv_vmm::pool_bytes_from_opts(),
+                resolved_pool_bytes,
                 slots_n,
                 max_seq_len,
                 floor,
@@ -1213,6 +1435,62 @@ mod tests {
                 100.0 * (1.0 - pool.bytes() as f64 / full_sum as f64)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_vmm_pool_auto_sizes_finite_pool_instead_of_cover_all() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("glm53_vmm_pool_spec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+  "model_type": "glm5_next",
+  "vocab_size": 154880,
+  "hidden_size": 4096,
+  "intermediate_size": 12288,
+  "moe_intermediate_size": 2048,
+  "num_hidden_layers": 45,
+  "num_attention_heads": 64,
+  "num_key_value_heads": 64,
+  "q_lora_rank": 1536,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 256,
+  "qk_rope_head_dim": 0,
+  "qk_head_dim": 256,
+  "v_head_dim": 256,
+  "n_routed_experts": 288,
+  "max_position_embeddings": 262144
+}"#,
+        )?;
+        let cfg = Glm53Config::load(&dir, None)?;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let one_lane = Glm53SequenceState::estimate_vmm_slot_bytes(&cfg, 262_144, 262_144, KvMode::Fp8, false);
+        let (floor, pool_opt) = Glm53SequenceState::resolve_vmm_pool_spec(
+            &cfg,
+            32,
+            262_144,
+            KvMode::Fp8,
+            false,
+            crate::kv_vmm::Mode::Lazy,
+            None,
+        );
+        // CRITICAL (Bug #8): omitting `--kv-pool-gb` MUST NOT yield `None` (which sets cover_all=true
+        // and eagerly cuMemCreate-allocates ~90 GiB at boot); instead floor=0 and finite 6 GiB pool!
+        assert_eq!(floor, 0);
+        let pb = pool_opt.expect("lazy pool without --kv-pool-gb must resolve finite pool_bytes") as u64;
+        assert!(pb >= one_lane.saturating_add(512u64 << 20), "pb={pb} < one_lane={one_lane}");
+        assert!(pb <= (7u64 << 30), "pb={pb} too large for 128 GB UMA TP=1");
+
+        // Explicit --kv-pool-gb is honored verbatim.
+        assert_eq!(
+            Glm53SequenceState::resolve_vmm_pool_spec(
+                &cfg, 32, 262_144, KvMode::Fp8, false, crate::kv_vmm::Mode::Lazy, Some(12 << 30)
+            ),
+            (0, Some(12 << 30))
+        );
         Ok(())
     }
 }

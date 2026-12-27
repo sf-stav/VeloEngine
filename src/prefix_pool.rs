@@ -62,13 +62,43 @@ pub fn uma_pressure_deficit(avail_bytes: Option<u64>, floor_bytes: u64, margin_b
     floor_bytes.saturating_add(margin_bytes).saturating_sub(avail)
 }
 
-/// Live GB10 UMA pressure deficit using `/proc/meminfo` `MemAvailable` and `--mem-watchdog-gb`.
-pub fn uma_pressure_deficit_live() -> u64 {
+/// Live GB10 UMA pressure deficit plus an extra reserve (e.g. an incoming KV snapshot or
+/// lazy slot allocation that would otherwise overshoot `--mem-watchdog-gb`).
+pub fn uma_pressure_deficit_live_with_extra(extra_reserve: u64) -> u64 {
     uma_pressure_deficit(
         crate::memwatch::mem_available_bytes(),
         crate::memwatch::watchdog_floor_bytes(),
-        UMA_PRESSURE_MARGIN_BYTES,
+        UMA_PRESSURE_MARGIN_BYTES.saturating_add(extra_reserve),
     )
+}
+
+/// Live GB10 UMA pressure deficit using `/proc/meminfo` `MemAvailable` and `--mem-watchdog-gb`.
+pub fn uma_pressure_deficit_live() -> u64 {
+    uma_pressure_deficit_live_with_extra(0)
+}
+
+/// Auto-cap UMA default `--prefix-pool-gb` against post-boot `MemAvailable` so large TP models
+/// keep `--mem-watchdog-gb + reserve_bytes` free for active slots and decode/prefill scratch.
+/// Explicit `--prefix-pool-gb N` overrides bypass auto-capping.
+pub fn auto_cap_uma_bytes(
+    cap_bytes: u64,
+    avail_bytes: Option<u64>,
+    floor_bytes: u64,
+    reserve_bytes: u64,
+) -> u64 {
+    if crate::opts::lookup("prefix-pool-gb")
+        .and_then(crate::opts::get)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some()
+    {
+        return cap_bytes;
+    }
+    let Some(avail) = avail_bytes else {
+        return cap_bytes;
+    };
+    avail
+        .saturating_sub(floor_bytes.saturating_add(reserve_bytes))
+        .min(cap_bytes)
 }
 
 /// Discrete-GPU VRAM pressure deficit using `(free_vram, total_vram)` plus an extra reserve.
@@ -897,6 +927,24 @@ mod tests {
         assert_eq!(
             cap_bytes_from_opts_with_vram(32, true, Some(8 << 30), 14 << 30, 12 << 30),
             32 << 30
+        );
+        // Post-boot UMA headroom cap bounds default 32 GiB when MemAvailable is tight, keeping floor + reserve free
+        assert_eq!(
+            auto_cap_uma_bytes(32 << 30, Some(15 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES + (2 << 30)),
+            4 << 30
+        );
+        assert_eq!(
+            auto_cap_uma_bytes(32 << 30, Some(9 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES + (2 << 30)),
+            0
+        );
+        assert_eq!(
+            auto_cap_uma_bytes(32 << 30, Some(60 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES + (2 << 30)),
+            32 << 30
+        );
+        // Extra reserve raises UMA deficit so pre-alloc eviction frees room BEFORE allocating large snapshots
+        assert_eq!(
+            uma_pressure_deficit(Some(10 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES + (3 << 30)),
+            2 << 30
         );
     }
 

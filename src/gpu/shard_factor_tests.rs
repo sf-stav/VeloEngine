@@ -273,3 +273,75 @@
             }
         }
     }
+
+    #[test]
+    fn qwen4_shared_expert_int8_g128_alignment_matches_load_gate() {
+        // Bug #1 regression: Qwen4-35B-A3B (`si=512`) under `--dense-dtype int8-g128` (`fp8_is_i8g`)
+        // must only set `shared_sharded=true` when every rank's `si_local` is 128-aligned (TP=2,4),
+        // and keep `shared_sharded=false` (`si_local=512`) on uneven/odd TP=3,6,8 (`si_local=192,96,64`)
+        // matching `LoadShardOp::None` when `g8[..].4 > 0`.
+        let mut c = cfg(0, 16, 2, 16, 32, 248320, 256, 512);
+        c.head_dim = 256;
+        c.moe_intermediate_size = 512;
+        let dn = ["model.language_model.layers.0.mlp.shared_expert.down_proj.weight".to_string()];
+
+        for w in [2usize, 4] {
+            assert!(shared_expert_quant_aligned(&c, w, true, true, false), "TP={w} must shard int8-g128 shared");
+            for r in 0..w {
+                let (_, scnt) = shared_expert_span_for(&c, r, w, true);
+                assert_eq!(scnt % 128, 0);
+                assert!(matches!(qwen_load_shard_op_rank(&dn, &c, true, r, w), LoadShardOp::RowSlice(_, k) if k == scnt));
+            }
+        }
+
+        for w in [3usize, 6, 8] {
+            assert!(!shared_expert_quant_aligned(&c, w, true, true, false), "TP={w} must replicate int8-g128 shared");
+            // Even when NVFP4 (`is_nv4=true`) is NOT set (`int8-g128`), uneven spans (`192, 96, 64`) fail k128 align:
+            assert!(!shared_expert_blk_aligned(&c, w, true));
+            for r in 0..w {
+                let (_, scnt) = shared_expert_span_for(&c, r, w, true);
+                assert_ne!(scnt % 128, 0, "TP={w} r={r} span={scnt} unexpectedly 128-aligned");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_tfq5_tier_2d_handles_presliced_moe2d_across_all_tp_worlds() {
+        // Bug #4 regression: TP=8 ranks 4..7 hold presliced `-moe2d` files (`128` local experts x `128` ni)
+        // covering global `[128..256)`. `file_ep_range` must be `None` (0..128 in file) while `global_e0` is `128`!
+        let (ne, full_ni) = (256usize, 512usize);
+
+        // TP=1 un-sliced source
+        let p1 = resolve_tfq5_tier_2d(1, 0, false, ne, full_ni, ne, full_ni);
+        assert_eq!((p1.ep_w, p1.it_w, p1.file_ep_range, p1.global_e0, p1.moe_ni, p1.tier_supported), (1, 1, None, 0, 512, true));
+
+        // TP=2/3/4/6/8 pre-sliced `-moe2d` rank files
+        for w in [2usize, 3, 4, 6, 8] {
+            for r in 0..w {
+                let (ep_w, it_w, (e0, e1), (ni0, ni1)) = moe_2d_span_for(ne, full_ni, 128, r, w, true);
+                let sp = resolve_tfq5_tier_2d(w, r, true, ne, full_ni, e1 - e0, ni1 - ni0);
+                assert_eq!(sp.ep_w, ep_w);
+                assert_eq!(sp.it_w, it_w);
+                assert_eq!(sp.file_ep_range, None, "presliced w={w} r={r} must index 0..e_loc in file");
+                assert_eq!(sp.global_e0, e0, "global_e0 must preserve EP base at w={w} r={r}");
+                assert_eq!(sp.moe_ni, ni1 - ni0);
+                assert!(sp.tier_supported, "w={w} r={r}");
+            }
+        }
+
+        // Pin exact TP=8 expectations for ranks 0..3 and 4..7:
+        for r in 0..4 {
+            let sp = resolve_tfq5_tier_2d(8, r, true, ne, full_ni, 128, 128);
+            assert_eq!((sp.ep_w, sp.it_w, sp.file_ep_range, sp.global_e0, sp.moe_ni, sp.tier_supported), (2, 4, None, 0, 128, true));
+        }
+        for r in 4..8 {
+            let sp = resolve_tfq5_tier_2d(8, r, true, ne, full_ni, 128, 128);
+            assert_eq!((sp.ep_w, sp.it_w, sp.file_ep_range, sp.global_e0, sp.moe_ni, sp.tier_supported), (2, 4, None, 128, 128, true));
+        }
+
+        // Pure-EP un-sliced source (TP=3, it_w=1) keeps `Some((e0, e1))`; `it_w > 1` on un-sliced declines tiering safely:
+        let pure_ep = resolve_tfq5_tier_2d(3, 2, true, ne, full_ni, ne, full_ni);
+        assert_eq!((pure_ep.file_ep_range, pure_ep.global_e0, pure_ep.tier_supported), (Some((171, 256)), 171, true));
+        let unsliced_2d = resolve_tfq5_tier_2d(8, 4, true, ne, full_ni, ne, full_ni);
+        assert!(!unsliced_2d.tier_supported);
+    }

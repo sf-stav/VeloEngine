@@ -227,7 +227,7 @@ mod tests {
         vmm_pool.seal_and_map_floor().expect("seal");
         let (ervm, epvm) = engine.prepare_engram_host(&prompt, &[], 0).expect("engvmm");
         engine.forward_tokens(&mut vst0, &mut sc, Some(&vmm_pool), &prompt, None, None, None, &ervm, &epvm, true, true, false).expect("vmm fwd");
-        vst1.alias_fork_from(&vst0, Some(&vmm_pool), vst0.seq_len, engine.stream()).expect("vmm fork");
+        vst1.alias_fork_from(&vst0, Some(&vmm_pool), vst0.seq_len, engine.weights.cfg.sliding_window, engine.stream()).expect("vmm fork");
         vst1.rollback(Some(&vmm_pool), 4, engine.stream()).expect("vmm rollback");
         engine.kernels.sync().expect("vmm sync");
         assert_eq!(vst1.seq_len, 4);

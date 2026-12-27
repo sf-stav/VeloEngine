@@ -10,6 +10,47 @@
 > initialize the `v0.9.0` layout; all subsequent upgrades work in place via `velo_inference --update`
 > on both `aarch64` and `x86_64`.
 
+## v0.9.2 — Bug-Fix Release (Model Sweep Hardening)
+
+`v0.9.2` is a **bug-fix-only** release. It carries no new model families and no performance
+changes — only the fixes found by an extensive testing sweep across all supported models
+(NemoChonk, Hy4, GLM-5.3-Flash, Kimi-K3.1, Gemma-4, Ergo, Qwen4, DeepSeek-V4.1-Flash, EXL3,
+`TP=1..8` and the discrete RTX paths).
+
+---
+
+### Resolved Issue #83 — NemoChonk `--kv-pool lazy` Fork SIGSEGV
+
+- **Resolved [issue #83](https://github.com/sf-stav/VeloEngine/issues/83) (`SIGSEGV` in `copy_fork_tail` on an active-lane fork)**
+  - **Thanks to [@s3644](https://github.com/s3644)** — issue [#83](https://github.com/sf-stav/VeloEngine/issues/83) reported the crash with a full reproducer on a DGX Spark (TP=1, NemoChonk `Nano-95B-A7B-Preview`, built-in MTP drafter, `--kv-pool lazy --prefix-cache on`); this release carries the fix.
+  - On `v0.9.1`, a new request that forked from an **active** lane (two concurrent requests, the second one sharing a prefix on a rolling KV slot) exited with `SIGSEGV` (exit 139) and no engine log line: the fork path called `pool.copy_fork_tail(&plan, …)` **before** `pool.ensure(dst_slot, …)`, so the destination VMM pages the tail copy writes into did not exist yet.
+  - Fixed by moving the destination-page ensure **before** the tail copy (`vmm_fork_local`: `victims` truncate → `alias_fork` → `ensure` → `copy_fork_tail`, with alias/private-mapping rollback if `ensure` or `copy_fork_tail` fails), and by rounding the required row count up with `vmm_ensure_rows` so Helix stripe-boundary headroom is included. Applied to both the fork path in `sched.rs` and the `tp/launch.rs` site.
+  - Verified by the reporter on their own DGX Spark (`TP=1`): 13 of 13 crash-reproduction runs passed, both racing requests returned the correct content with `velogb10_kv_vmm_forks_total` increasing, and single-user decode speed was unchanged. The `tp/launch.rs` site is patched the same way but was **not** exercised by the reporter (one Spark: the `TP` rank path is by analogy only).
+
+---
+
+### Model-Sweep Fixes
+
+- **NemoChonk `SavePrefix` OOM abort and Tier-1 UMA prefix-pool sizing:**
+  - Fix the `SavePrefix` OOM abort under `--prefix-cache on` by evicting LRU Tier-1 entries (`evict_for_pressure` → Tier-2 offload/drop, TP-rank aware, CUDA UMA slab trim) before a save, and by auto-capping the UMA Tier-1 prefix pool for host headroom (`auto_cap_uma_bytes` with the memory-watchdog floor, when `--prefix-pool-gb` is not explicitly set).
+- **Qwen4 `int8-g128` shared-expert `TP` panic and pre-sliced `-moe2d` indexing:**
+  - Fixed the shared-expert `TP` panic on `int8-g128` packs (`num_experts % tp` divisibility gate for the expert-parallel path) and the pre-sliced two-dimensional MoE `ep_range` / `moe_ni` indexing on multi-rank `TP=2..8` (global expert name lookup across the three `.tffp5` EP layouts).
+- **Gemma-4 `KV`-VMM `TP=3/6` and `--kv-cache` CLI:**
+  - Uniform global KV-head count across `TP=3/6` with an accurate fallback hint; `--kv-cache fp8/f16` is now accepted for Gemma-4 and `--kv-cache fp8` for Ergo (previously rejected at argument parsing).
+- **Hy4 / Kimi-K3.1:**
+  - Hy4: pre-sliced `EP8` weights, rolling-`SWA` fork safety (`is_swa_fork_safe`, wrap-guard rejecting forks past the `SWA_RING_CAP` ring window, `note_swa_write` bookkeeping across rollback and transitive forks), and `TP` wiring for the `SWA` ring guard.
+  - Kimi-K3.1: `TFQ5` gate/up/down slice lookup across pre-sliced EP files.
+- **GLM-5.3-Flash:**
+  - Fixed the reopened `eager cover_all` VMM allocation when `--kv-pool-gb` is omitted, the `TP` check, and the tier reserve.
+- **DeepSeek-V4.1-Flash lazy pool / prefill headroom:**
+  - Fixed `--kv-pool lazy` / prefill UMA headroom (`fit.rs` + engine/serve/tp memory accounting).
+- **EXL3 `io_uring` `ShardReader`:**
+  - Drain in-flight `ShardReader` reads before dropping their buffers (fixes a use-after-free on early return).
+- **Release ratchets and CLI registration:**
+  - Registered `--embed-vram` / `--ple-gpu-cache-rows` as first-class CLI options (`opts_table.rs`, `--help-advanced`, fixtures), and fixed the release ratchet tests and the GPU test stream synchronisation.
+
+---
+
 ## v0.9.1 — NemoChonk Crash Fix & Lossless Frontier Performance + Discrete 16 GiB RTX Low-VRAM Serving
 
 `v0.9.1` fixes the **Mistral NemoChonk** long-context crash reported on GitHub (`#81` — `CUDA_ERROR_ILLEGAL_ADDRESS` at `~16K+` context) and lands lossless frontier performance across single-GPU, `32`-lane concurrent, and `TP=1..8` execution. It also ships the **discrete 16 GiB RTX low-VRAM serving stack** (RTX 5060 Ti `16 GB` with only `16 GB` of Host RAM, `0 B` swap) for **Qwen4-35B-A3B**, raising sampled decode `13.8×` over the `v0.9.0` baseline at `256K` context / `32` lanes.

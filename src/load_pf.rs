@@ -89,10 +89,10 @@ pub fn pread_u32_into(
 }
 
 /// Drain all remaining in-flight SQEs before releasing `dst` or returning an error.
-fn drain_ring(ring: &mut crate::dsv41::engram::uring::Ring, inflight: &mut usize) {
+pub(crate) fn drain_ring(ring: &mut crate::dsv41::engram::uring::Ring, inflight: &mut usize) {
     while *inflight > 0 {
         while ring.pop().is_some() {
-            *inflight -= 1;
+            *inflight = inflight.saturating_sub(1);
         }
         if *inflight == 0 {
             break;
@@ -104,7 +104,7 @@ fn drain_ring(ring: &mut crate::dsv41::engram::uring::Ring, inflight: &mut usize
             }
             Err(_) => {
                 while ring.pop().is_some() {
-                    *inflight -= 1;
+                    *inflight = inflight.saturating_sub(1);
                 }
                 break;
             }

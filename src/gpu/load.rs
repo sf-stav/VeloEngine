@@ -857,9 +857,7 @@ impl GpuModel {
             let tier_opts_preflight = crate::moe_tier::MoeTierOpts::from_cli().unwrap_or_default();
             let tfq5_tierable = is_tfq5
                 && tier_opts_preflight.mode != crate::moe_tier::ExpertTierMode::Vram
-                && (sal.is_none()
-                    || (tier_opts_preflight.ep_enabled()
-                        && cfg.num_experts % (world.max(1) as usize) == 0));
+                && (sal.is_none() || tier_opts_preflight.ep_enabled());
             let calc_discrete_vram_ex = |ple_b: usize, allow_moe_tier: bool| -> u64 {
                 let (w_div, mo_div) = if sal.is_some() {
                     let wd = world.max(2) as usize;
@@ -1458,6 +1456,9 @@ impl GpuModel {
                     let s_is_blk = fp8_is_blk.contains(&sg_name)
                         || fp8_is_blk.contains(&su_name)
                         || fp8_is_blk.contains(&sd_name);
+                    let s_is_i8g = fp8_is_i8g.contains(&sg_name)
+                        || fp8_is_i8g.contains(&su_name)
+                        || fp8_is_i8g.contains(&sd_name);
                     let s_has_nv4 = variants.get(&sg_name).copied() == Some(1)
                         || variants.get(&su_name).copied() == Some(1)
                         || variants.get(&sd_name).copied() == Some(1);
@@ -1466,8 +1467,7 @@ impl GpuModel {
                         && variants.contains_key(&sd_name);
                     let shared_sharded = e8_on && !dequant_at_load && exp_sharded && s_all_present && sal_main
                         && shared_expert_shard_factor_for(&cfg, w_u, true) > 1
-                        && (!s_is_blk || shared_expert_blk_aligned(&cfg, w_u, true))
-                        && (!s_has_nv4 || shared_expert_nvfp4_aligned(&cfg, w_u, true));
+                        && shared_expert_quant_aligned(&cfg, w_u, true, s_is_blk || s_is_i8g, s_has_nv4);
                     if record_pass.get() && shared_sharded {
                         let mut ss = sharded_shared.borrow_mut();
                         ss.insert(sg_name.clone());
@@ -3467,12 +3467,11 @@ impl GpuModel {
                     tier_opts.mode
                 );
             }
-            let moe_tier_opt: Option<Arc<crate::moe_tier::MoeTierManager>> = if tier_opts.mode
-                != crate::moe_tier::ExpertTierMode::Vram
-                && (w_u == 1 || (tier_opts.ep_enabled() && cfg.num_experts % w_u == 0))
-            {
+            let can_probe_tier = tier_opts.mode != crate::moe_tier::ExpertTierMode::Vram
+                && (w_u == 1 || tier_opts.ep_enabled());
+            let mut tier_paths: Vec<(usize, std::path::PathBuf)> = Vec::new();
+            let slice_plan = if can_probe_tier {
                 let extra_nvme_dirs = crate::tier_io::TierIoOpts::from_opts().nvme_dirs;
-                let mut tier_paths: Vec<(usize, std::path::PathBuf)> = Vec::new();
                 for (li, layer) in layers.iter().enumerate() {
                     if matches!(layer.mlp, Ffn::Moe(_)) {
                         let fname = format!("moe_L{li:02}.tffp5");
@@ -3484,12 +3483,24 @@ impl GpuModel {
                         tier_paths.push((li, p));
                     }
                 }
-                let ep_range = if w_u > 1 {
-                    let n_loc = cfg.num_experts / w_u;
-                    Some((rank_u * n_loc, (rank_u + 1) * n_loc))
-                } else {
-                    None
-                };
+                tier_paths
+                    .first()
+                    .and_then(|(_, p0)| crate::tier_io::tfp5_stream::Tfp5ExpertExtentTable::peek_layer_shape(p0).ok())
+                    .map(|(tfe, fni)| {
+                        resolve_tfq5_tier_2d(
+                            w_u,
+                            rank_u,
+                            sal.is_some(),
+                            cfg.num_experts,
+                            cfg.moe_intermediate_size,
+                            tfe,
+                            fni,
+                        )
+                    })
+            } else {
+                None
+            };
+            let moe_tier_opt: Option<Arc<crate::moe_tier::MoeTierManager>> = if let Some(sp) = slice_plan.filter(|sp| sp.tier_supported) {
                 // On discrete GPUs, compute an accurate post-tier VRAM reserve covering:
                 // 1) per-layer TFQ5 pinned scales/su/sv + `Tfq5Scratch` + `moe_g`/`moe_g_pf`/`vmask`,
                 // 2) optional external drafter (`DWarp` / `DFlash2` / `DSpark`) + optional `moe_mtp.tffp5`,
@@ -3521,11 +3532,11 @@ impl GpuModel {
                         .is_some_and(|d| !d.trim().is_empty() && std::path::Path::new(&d).is_dir());
 
                     // 1) Post-tier `load.rs` allocations: ~2% pinned scales/su/sv + Tfq5Scratch + grouped scratch + MTP MoE (if kept).
-                    let nbr_mi = cfg.moe_intermediate_size / 128;
+                    let nbr_mi = sp.moe_ni / 128;
                     let nbc_h = cfg.hidden_size / 128;
-                    let e_loc = cfg.num_experts / w_u;
+                    let e_loc = sp.e1 - sp.e0;
                     let meta_per_layer = e_loc
-                        * (3 * nbr_mi * nbc_h + 3 * (cfg.hidden_size + cfg.moe_intermediate_size))
+                        * (3 * nbr_mi * nbc_h + 3 * (cfg.hidden_size + sp.moe_ni))
                         * 2
                         + e_loc * 3 * 8;
                     let tfq_meta_b = (tier_paths.len() * meta_per_layer) as u64;
@@ -3657,15 +3668,16 @@ impl GpuModel {
                 } else {
                     None
                 };
-                if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_range(
+                if let Some((mgr, metas)) = crate::moe_tier::MoeTierManager::try_init_tfp5_ep_slice(
                     &dev,
                     vmm_arena.as_ref(),
                     &tier_paths,
                     cfg.hidden_size,
-                    cfg.moe_intermediate_size,
+                    sp.moe_ni,
                     cfg.num_experts_per_tok,
                     discrete_vram_reserve,
-                    ep_range,
+                    sp.file_ep_range,
+                    Some(sp.global_e0),
                     &tier_opts,
                 )? {
                     for m in metas {
@@ -3703,7 +3715,7 @@ impl GpuModel {
                             moe.e_base = m.ep_e0 as i32;
                             moe.e_span = m.e_local as i32;
                             moe.mi_local = m.moe_ni;
-                            layout_summary = (w_u, 1, m.e_local, m.moe_ni);
+                            layout_summary = (sp.ep_w, sp.it_w, m.e_local, m.moe_ni);
                             let gt_wo_d = dev.htod_sync_copy(&m.gt_word_offs)?;
                             let up_wo_d = dev.htod_sync_copy(&m.up_word_offs)?;
                             let dn_wo_d = dev.htod_sync_copy(&m.dn_word_offs)?;

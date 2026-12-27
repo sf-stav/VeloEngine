@@ -542,6 +542,20 @@ impl Glm53Weights {
         enable_mtp: bool,
         dense_dtype: DenseDtype,
     ) -> Result<Self> {
+        Self::load_with_options(dev, pack, shard, enable_mtp, dense_dtype, None)
+    }
+
+    /// Load GLM-5.3 / GLM-5.3-Flash weights with an explicit post-MoE VRAM/UMA reserve budget
+    /// passed through to auto `moe-tier` L1 sizing (covering KV cache, scratch, drafter, and
+    /// `memwatch` boot headroom on unified-memory GPUs).
+    pub fn load_with_options(
+        dev: &Arc<CudaDevice>,
+        pack: &Glm53Pack,
+        shard: &Glm53Shard,
+        enable_mtp: bool,
+        dense_dtype: DenseDtype,
+        vram_reserve_override: Option<u64>,
+    ) -> Result<Self> {
         let _dt_guard = DenseDtypeGuard::enter(dense_dtype);
         let cfg = &pack.cfg;
         let tier_opts = crate::moe_tier::MoeTierOpts::from_cli()?;
@@ -755,7 +769,7 @@ impl Glm53Weights {
                 h,
                 cfg.moe_intermediate_size,
                 cfg.num_experts_per_tok,
-                None,
+                vram_reserve_override,
                 ep_range,
                 &tier_opts,
             )? {

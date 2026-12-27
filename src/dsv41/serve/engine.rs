@@ -637,7 +637,16 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
 /// Leg MEM1 / PFX2: the pool's budget from the forward's allowance (the box's free memory above the floor + reserve);
 /// any evicted device snapshots are freed and trimmed immediately so `MemAvailable` recovers before the next poll.
 fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
-    if let Some(a) = fwd.pool_allowance(p.bytes(), budget) {
+    govern_ex(fwd, p, budget, false);
+}
+
+fn govern_ex(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, force: bool) {
+    let allowance = if force {
+        fwd.pool_allowance_now(p.bytes(), budget)
+    } else {
+        fwd.pool_allowance(p.bytes(), budget)
+    };
+    if let Some(a) = allowance {
         let ev = p.set_budget(a);
         if ev > 0 {
             crate::dsv41::tp::mem::pressure_evicted(ev);
@@ -654,7 +663,7 @@ fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
                 if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after UMA pressure eviction failed: {e:#}"); }
             }
             m::set(&m::PFX_BUDGET, p.budget());
-        } else if p.budget() < budget {
+        } else if !force && p.budget() < budget {
             let _ = p.set_budget(budget);
             m::set(&m::PFX_BUDGET, p.budget());
         }
@@ -675,6 +684,9 @@ fn take_snapshot(
     let pos = tokens.len();
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
     if pos < min_pos { return Ok(None); }
+    // Sample live MemAvailable immediately before planning admission so rapid prefill-chunk
+    // chains never capture into a dwindling UMA buffer behind a 250 ms governor cooldown.
+    govern_ex(fwd, pool, pool.budget(), true);
     let parent_cand = pool.best_parent_vl(tokens, spans, is_tail);
     let keep_parent = parent_cand.map(|(pid, _)| pid);
     let est = match parent_cand {
@@ -880,6 +892,9 @@ fn prefill_batch_lanes(
     lanes: &mut [Option<Lane>],
     batch: &[usize],
 ) -> anyhow::Result<()> {
+    if let Some(p) = pool.as_deref_mut() {
+        govern_ex(fwd, p, p.budget(), true);
+    }
     let outs = {
         let items: Vec<PrefillItem<'_>> = batch.iter().map(|&li| {
             let l = lanes[li].as_ref().expect("lane");
@@ -981,7 +996,10 @@ fn start_ready_lanes(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, c
     }
 }
 
-fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, lanes: &mut [Option<Lane>], li: usize, defer_start: bool) -> anyhow::Result<Option<Finish>> {
+fn prefill_chunk(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, cfg: &EngineCfg, lanes: &mut [Option<Lane>], li: usize, defer_start: bool) -> anyhow::Result<Option<Finish>> {
+    if let Some(p) = pool.as_deref_mut() {
+        govern_ex(fwd, p, p.budget(), true);
+    }
     let n_decoding = lanes.iter().enumerate()
         .filter(|&(i, l)| i != li && l.as_ref().is_some_and(|l| l.pf_next >= l.job.prompt.len() && !l.need_start))
         .count();

@@ -132,6 +132,105 @@ pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
     crate::request_opts::load_gen_sampling_defaults(dir, 1.0, 0.95, 0)
 }
 
+/// Parse and strictly validate `--tp <N>` upfront before hashing/shipping shards.
+pub(crate) fn parse_glm53_tp_world(args: &[String]) -> Result<usize> {
+    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
+    anyhow::ensure!(
+        matches!(tp_asked, 1 | 2 | 4 | 8),
+        "GLM-5.3 / GLM-5.3-Flash supports --tp 1, 2, 4, or 8 (got --tp {tp_asked}; \
+         non-power-of-2 topologies like TP=3/TP=6 are unsupported because 64 attention/KDA heads and 256 experts do not divide evenly)"
+    );
+    Ok(tp_asked)
+}
+
+/// Compute post-MoE UMA/VRAM headroom that `moe-tier` L1 auto-sizing MUST leave free so
+/// subsequent allocations (`Glm53Scratch`, drafter weights + workspace + KV rings, `Glm53` KV/state,
+/// internal tier metadata/QoS slack, and `memwatch` boot headroom) fit cleanly without failing `check_boot_kv_fit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estimate_post_moe_vram_reserve_bytes(
+    cfg: &Glm53Config,
+    shard: &Glm53Shard,
+    max_batch: usize,
+    max_seq_len: usize,
+    kv_mode: KvMode,
+    mtp_on: bool,
+    lazy_vmm: bool,
+    draft_dir: Option<&Path>,
+    is_uma: bool,
+    total_vram_bytes: u64,
+    boot_headroom_bytes: u64,
+) -> u64 {
+    let vmm_mode = if lazy_vmm {
+        Some(crate::kv_vmm::Mode::Lazy)
+    } else {
+        None
+    };
+    let init_n = if lazy_vmm { max_batch.max(1) } else { 1 };
+    let kv_b = Glm53SequenceState::estimate_boot_bytes_for_mode(
+        cfg,
+        shard,
+        max_batch,
+        max_seq_len,
+        kv_mode,
+        mtp_on,
+        vmm_mode,
+    );
+    let drafter_b = draft_dir.map_or(0, |dd| {
+        DrafterKvSlot::estimate_boot_overhead_bytes(
+            dd,
+            shard.world,
+            shard.vocab_local(),
+            init_n,
+            max_seq_len,
+        )
+    });
+    let moe_i = if cfg.pack_format.is_tfq5 && shard.world <= 1 {
+        cfg.moe_intermediate_size
+    } else if cfg.pack_format.is_tfq5 {
+        (cfg.moe_intermediate_size / shard.world.max(1)).max(128)
+    } else {
+        cfg.moe_intermediate_size
+    };
+    let scratch_b = Glm53Scratch::estimate_bytes(cfg, shard, max_seq_len, moe_i);
+    // Margin for S3FIFO/DualQos host/UMA pinned buffers, VMM page tables, and CUDA graph capture workspace.
+    const TIER_AND_GRAPH_SLACK: u64 = 5u64 << 30;
+    let needed = kv_b
+        .saturating_add(drafter_b)
+        .saturating_add(scratch_b)
+        .saturating_add(boot_headroom_bytes)
+        .saturating_add(TIER_AND_GRAPH_SLACK);
+    needed.max(crate::moe_tier::opts::default_vram_reserve_bytes(is_uma, total_vram_bytes))
+}
+
+pub(crate) fn compute_live_post_moe_reserve_bytes(
+    cfg: &Glm53Config,
+    shard: &Glm53Shard,
+    su: &Setup,
+    draft_dir: Option<&Path>,
+) -> u64 {
+    let is_uma = crate::memwatch::is_integrated_uma();
+    let total_vram = if is_uma {
+        crate::memwatch::mem_available_bytes().unwrap_or(64u64 << 30)
+    } else {
+        crate::memwatch::device_mem_info().map_or(16u64 << 30, |(_, t)| t)
+    };
+    let lazy_vmm = crate::kv_vmm::mode_from_opts().is_some();
+    let headroom = crate::memwatch::default_boot_headroom_bytes(shard.world <= 1);
+    estimate_post_moe_vram_reserve_bytes(
+        cfg,
+        shard,
+        su.max_batch,
+        su.max_seq_len,
+        su.kv_mode,
+        su.mtp_on,
+        lazy_vmm,
+        draft_dir,
+        is_uma,
+        total_vram,
+        headroom,
+    )
+}
+
 pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     let arg = |f: &str| crate::arg_value(args, f).map(str::to_string);
     let dir = Path::new(model_dir);
@@ -143,13 +242,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     )?;
     let cfg = Glm53Config::load(dir, core_view)?;
 
-    let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
-    let tp = match tp_asked {
-        0 | 1 => 1,
-        2 | 3 => 2,
-        4..=7 => 4,
-        _ => 8,
-    };
+    let tp = parse_glm53_tp_world(args)?;
 
     let def_ctx = if tp >= 2 {
         DEFAULT_CTX_TP_MULTI.min(cfg.max_position_embeddings)
@@ -338,6 +431,14 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let tok = load_tokenizer(dir)?;
 
     let (mut engine, drafter, mut tp_coord) = if su.tp >= 2 {
+        let cfg_probe = Glm53Config::load(dir, su.core_view)?;
+        let shard0 = Glm53Shard::new(&cfg_probe, su.tp, 0)?;
+        let reserve_b = compute_live_post_moe_reserve_bytes(
+            &cfg_probe,
+            &shard0,
+            &su,
+            su.draft_dir.as_deref(),
+        );
         let boot = boot_head(
             args,
             dir,
@@ -350,6 +451,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             su.dense_dtype,
             su.litetree_mode,
             su.litetree_dir.as_deref(),
+            Some(reserve_b),
         )?;
         crate::boot_report::notice(&format!("glm53 TP={}: {}", su.tp, boot.describe));
         (boot.engine, boot.drafter, Some(boot.coord))
@@ -357,7 +459,20 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         let dev = cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0")?;
         let pack = Glm53Pack::open(dir, su.core_view)?;
         let shard = Glm53Shard::new(&pack.cfg, 1, 0)?;
-        let weights = Glm53Weights::load_with_dense_dtype(&dev, &pack, &shard, su.mtp_on, su.dense_dtype)?;
+        let reserve_b = compute_live_post_moe_reserve_bytes(
+            &pack.cfg,
+            &shard,
+            &su,
+            su.draft_dir.as_deref(),
+        );
+        let weights = Glm53Weights::load_with_options(
+            &dev,
+            &pack,
+            &shard,
+            su.mtp_on,
+            su.dense_dtype,
+            Some(reserve_b),
+        )?;
         pack.evict_cache();
         let xport = Glm53Xport::solo(weights.cfg.hidden_size);
         let dr = match &su.draft_dir {
@@ -952,6 +1067,93 @@ mod budgetspec_tests {
             k_decay < k_flat,
             "per-depth calibration decay should tighten K: flat={k_flat} decay={k_decay}"
         );
+    }
+
+    #[test]
+    fn glm53_tp_validation_rejects_unsupported_topologies_upfront() {
+        for ok_tp in ["1", "2", "4", "8"] {
+            let args = vec!["--tp".into(), ok_tp.into()];
+            assert_eq!(parse_glm53_tp_world(&args).unwrap(), ok_tp.parse::<usize>().unwrap());
+        }
+        assert_eq!(parse_glm53_tp_world(&[]).unwrap(), 1);
+        for bad_tp in ["0", "3", "5", "6", "7", "16"] {
+            let args = vec!["--tp".into(), bad_tp.into()];
+            let err = parse_glm53_tp_world(&args).expect_err("non-power-of-2 TP must fail upfront");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("1, 2, 4, or 8"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn glm53_tp1_post_moe_reserve_covers_32_lanes_256k_and_drafter() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("glm53_reserve_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+  "model_type": "glm5_next",
+  "vocab_size": 154880,
+  "hidden_size": 4096,
+  "intermediate_size": 12288,
+  "moe_intermediate_size": 2048,
+  "num_hidden_layers": 45,
+  "num_attention_heads": 64,
+  "num_key_value_heads": 64,
+  "q_lora_rank": 1536,
+  "kv_lora_rank": 512,
+  "qk_nope_head_dim": 256,
+  "qk_rope_head_dim": 0,
+  "qk_head_dim": 256,
+  "v_head_dim": 256,
+  "n_routed_experts": 288,
+  "max_position_embeddings": 262144,
+  "quantization_config": {"quant_method": "veloq1-tfq5", "bits": 2.25}
+}"#,
+        )?;
+        let cfg = Glm53Config::load(&dir, None)?;
+        let shard = Glm53Shard::new(&cfg, 1, 0)?;
+
+        // Compare small c=1 non-drafter (must keep >= 24 GiB default floor) vs full c=32 + 256K + drafter.
+        let small = estimate_post_moe_vram_reserve_bytes(
+            &cfg,
+            &shard,
+            1,
+            8192,
+            KvMode::Fp8,
+            false,
+            false,
+            None,
+            true,
+            100u64 << 30,
+            12u64 << 30,
+        );
+        assert_eq!(small, 24u64 << 30);
+
+        let fake_draft_dir = Path::new("/nonexistent_glm53_draft_dir");
+        let full = estimate_post_moe_vram_reserve_bytes(
+            &cfg,
+            &shard,
+            32,
+            262_144,
+            KvMode::Fp8,
+            false,
+            true,
+            Some(fake_draft_dir),
+            true,
+            100u64 << 30,
+            12u64 << 30,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Must clear >= 35 GiB (covers KDA + 6 GiB auto lazy VMM pool + 32 DrafterKvSlots +
+        // drafter + scratch + 12 GiB headroom + 5 GiB slack), trimming L1 to ~60-61 GiB so
+        // MemAvailable stays cleanly > 10 GB past boot and never trips the 5.0 GB [memwatch] floor.
+        assert!(
+            full >= (35u64 << 30),
+            "full reserve too small: {full} ({:.2} GiB)",
+            full as f64 / (1u64 << 30) as f64
+        );
+        Ok(())
     }
 }
 

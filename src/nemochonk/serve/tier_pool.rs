@@ -354,6 +354,281 @@ impl TierMgr {
     }
 
     /// Promote a matching Tier-2 host entry back into GPU Tier-1 `prefix_pool`.
+    /// Evict up to `target_bytes` LRU entries from Tier-1 `prefix_pool`, offloading or dropping
+    /// cleanly across TP ranks and trimming CUDA UMA slabs.
+    pub(super) fn evict_prefix_pool_bytes(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        k: &NemoChonkKernels,
+        prefix_pool: &mut Pool<(u64, u64, NemoChonkKvSnapshot)>,
+        tp_coord: &mut Option<TpCoordinator>,
+        target_bytes: u64,
+    ) {
+        if prefix_pool.is_empty() || target_bytes == 0 {
+            return;
+        }
+        let evicted = prefix_pool.evict_for_pressure(target_bytes);
+        if !evicted.is_empty() {
+            let n_ev = evicted.len() as u64;
+            let _ = k.sync();
+            self.handle_tier1_evictions(dev, k, tp_coord, evicted);
+            crate::uma_mem::trim(dev);
+            crate::metrics::pfx_pool_evict(n_ev);
+            crate::metrics::pfx_pool_state(
+                prefix_pool.cap_bytes(),
+                prefix_pool.bytes(),
+                prefix_pool.len() as u64,
+            );
+        }
+    }
+
+    /// Reclaim UMA and discrete-VRAM headroom (keeping `extra_reserve` above `--mem-watchdog-gb`
+    /// margin) by evicting Tier-1 LRU families and Tier-2 UMA host slabs.
+    pub(super) fn reclaim_prefix_headroom(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        k: &NemoChonkKernels,
+        prefix_pool: &mut Pool<(u64, u64, NemoChonkKvSnapshot)>,
+        tp_coord: &mut Option<TpCoordinator>,
+        extra_reserve: u64,
+    ) {
+        let deficit = crate::prefix_pool::uma_pressure_deficit_live_with_extra(extra_reserve)
+            .max(crate::prefix_pool::discrete_vram_pressure_deficit_live(extra_reserve));
+        if deficit == 0 {
+            return;
+        }
+        self.evict_prefix_pool_bytes(dev, k, prefix_pool, tp_coord, deficit);
+        if crate::memwatch::is_integrated_uma() && self.host_pool.on() && !self.host_pool.is_empty() {
+            let rem = crate::prefix_pool::uma_pressure_deficit_live_with_extra(extra_reserve);
+            if rem > 0 {
+                let hev = self.host_pool.evict_for_pressure(rem);
+                if !hev.is_empty() {
+                    for he in hev {
+                        if let Some(c) = tp_coord.as_mut() {
+                            let _ = c.broadcast(&TpOp::HostEvictPrefix { key: he.buf.0 });
+                        }
+                    }
+                    crate::uma_mem::trim(dev);
+                }
+            }
+        }
+    }
+
+    /// Estimate snapshot byte size, evict pressure & displaced entries *before* allocation, guard
+    /// UMA/VRAM headroom on head + every TP worker, and insert atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_prefix_snapshot(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        k: &NemoChonkKernels,
+        slots: &[NemoChonkState],
+        df2_bundle: Option<&(NemoChonkDFlash2, Df2Work, Vec<Option<Df2Lane>>)>,
+        prefix_pool: &mut Pool<(u64, u64, NemoChonkKvSnapshot)>,
+        tp_coord: &mut Option<TpCoordinator>,
+        slot_idx: usize,
+        toks: &[u32],
+        vl_digest: u64,
+        include_h: bool,
+        first_tok: Option<u32>,
+    ) {
+        if !prefix_pool.on()
+            || toks.len() < 64
+            || toks.len() > super::PREFIX_CACHE_MAX_TOKENS
+            || slot_idx >= slots.len()
+        {
+            return;
+        }
+        let kvd = slots[slot_idx].kv_dtype;
+        if slots[slot_idx].seq_len != toks.len()
+            || prefix_pool.contains_matching(toks, |&(_, dig, ref ps)| {
+                dig == vl_digest && ps.kv_dtype == kvd && (!include_h || ps.slot_h_final.is_some())
+            })
+        {
+            crate::metrics::pfx_pool_skip();
+            return;
+        }
+        let t0 = Instant::now();
+        let key = hash_prefix_tokens(toks) ^ vl_digest;
+        let find_parent = |pool: &Pool<(u64, u64, NemoChonkKvSnapshot)>| -> Option<(u64, usize)> {
+            pool.best_parent_by_prefix(toks, PFXPOOL2_MAX_DEPTH, |&(_, dig, ref ps)| {
+                dig == vl_digest && ps.kv_dtype == kvd
+            })
+            .and_then(|(pi, plen)| (plen >= 64 && plen < toks.len()).then(|| (pool.get(pi).unwrap().id, plen)))
+        };
+        let mut parent_cand = find_parent(prefix_pool);
+        let mut row_start = parent_cand.map_or(0, |(_, r)| r);
+        let mut keep_parent = parent_cand.map(|(pid, _)| pid);
+
+        let est_for = |rs: usize| -> u64 {
+            slots[slot_idx].estimate_snapshot_bytes(rs, include_h)
+                + df2_bundle
+                    .and_then(|(d, _, dfl)| {
+                        dfl.get(slot_idx)
+                            .and_then(|x| x.as_ref())
+                            .map(|dl| d.estimate_snapshot_bytes(dl, rs))
+                    })
+                    .unwrap_or(0)
+        };
+        let mut est_bytes = est_for(row_start);
+
+        self.reclaim_prefix_headroom(dev, k, prefix_pool, tp_coord, est_bytes.max(2u64 << 30));
+        if keep_parent.is_some_and(|pid| prefix_pool.index_of(pid).is_none()) {
+            parent_cand = find_parent(prefix_pool);
+            row_start = parent_cand.map_or(0, |(_, r)| r);
+            keep_parent = parent_cand.map(|(pid, _)| pid);
+            est_bytes = est_for(row_start);
+        }
+
+        let Some(mut evicted) = prefix_pool.make_room_keeping(est_bytes, toks.len(), keep_parent) else {
+            crate::metrics::pfx_pool_refused();
+            return;
+        };
+        while prefix_pool.len() >= super::PREFIX_CACHE_MAX_ENTRIES {
+            let popped = prefix_pool.pop_lru_keeping(keep_parent);
+            if popped.is_empty() {
+                break;
+            }
+            evicted.extend(popped);
+        }
+        let n_ev = evicted.len() as u64;
+        if !evicted.is_empty() {
+            let _ = k.sync();
+            self.handle_tier1_evictions(dev, k, tp_coord, evicted);
+            crate::uma_mem::trim(dev);
+        }
+
+        let floor = crate::memwatch::watchdog_floor_bytes();
+        if crate::memwatch::is_integrated_uma() && floor > 0 {
+            let need = floor.saturating_add(3u64 << 30).saturating_add(est_bytes);
+            if crate::memwatch::mem_available_bytes().is_some_and(|av| av < need) {
+                crate::uma_mem::trim(dev);
+                if crate::memwatch::mem_available_bytes().is_some_and(|av2| av2 < need) {
+                    crate::metrics::pfx_pool_refused();
+                    if n_ev > 0 {
+                        crate::metrics::pfx_pool_evict(n_ev);
+                        crate::metrics::pfx_pool_state(
+                            prefix_pool.cap_bytes(),
+                            prefix_pool.bytes(),
+                            prefix_pool.len() as u64,
+                        );
+                    }
+                    return;
+                }
+            }
+        } else if !crate::memwatch::is_integrated_uma() {
+            let need_vram = est_bytes.saturating_add(512u64 << 20);
+            if crate::memwatch::device_available_bytes().is_some_and(|vf| vf < need_vram) {
+                crate::metrics::pfx_pool_refused();
+                return;
+            }
+        }
+
+        let mut snap = match slots[slot_idx].save_snapshot_from(dev, k, row_start) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::uma_mem::trim(dev);
+                crate::metrics::pfx_pool_refused();
+                crate::rprintln!(
+                    "[nemochonk-prefix] save_snapshot_from(slot={slot_idx}, len={}, row_start={row_start}) failed: {e}",
+                    toks.len()
+                );
+                let relief = (prefix_pool.bytes() / 4).max(2u64 << 30);
+                self.evict_prefix_pool_bytes(dev, k, prefix_pool, tp_coord, relief);
+                return;
+            }
+        };
+        if include_h {
+            if let Err(e) = stage::attach_snapshot_first_tok_h(dev, k, &slots[slot_idx], &mut snap, first_tok) {
+                crate::dreprintln!("[nemochonk-prefix] attach h_final failed: {e:#}");
+            }
+        }
+        if let Some((d, _, dfl)) = df2_bundle {
+            if let Some(Some(dl)) = dfl.get(slot_idx) {
+                match d.save_snapshot_from(k, dl, row_start) {
+                    Ok(ds) => {
+                        let _ = k.sync();
+                        snap.byte_cost += ds.byte_cost;
+                        snap.df2 = Some(ds);
+                    }
+                    Err(e) => {
+                        drop(snap);
+                        crate::uma_mem::trim(dev);
+                        crate::metrics::pfx_pool_refused();
+                        crate::rprintln!(
+                            "[nemochonk-prefix] df2 save_snapshot_from(slot={slot_idx}, len={}) failed: {e}",
+                            toks.len()
+                        );
+                        let relief = (prefix_pool.bytes() / 4).max(2u64 << 30);
+                        self.evict_prefix_pool_bytes(dev, k, prefix_pool, tp_coord, relief);
+                        return;
+                    }
+                }
+            }
+        }
+        let sbytes = snap.byte_cost as u64;
+        if prefix_pool.bytes().saturating_add(sbytes) > prefix_pool.cap_bytes() {
+            let Some(extra_ev) = prefix_pool.make_room_keeping(sbytes, toks.len(), keep_parent) else {
+                drop(snap);
+                crate::uma_mem::trim(dev);
+                crate::metrics::pfx_pool_refused();
+                return;
+            };
+            if !extra_ev.is_empty() {
+                let _ = k.sync();
+                self.handle_tier1_evictions(dev, k, tp_coord, extra_ev);
+            }
+        }
+
+        if let Some(c) = tp_coord.as_mut() {
+            match c.broadcast_agree(&TpOp::SavePrefix {
+                slot_idx,
+                key,
+                row_start,
+                include_h,
+                first_tok,
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    drop(snap);
+                    let _ = c.broadcast(&TpOp::EvictPrefix { key });
+                    crate::uma_mem::trim(dev);
+                    crate::metrics::pfx_pool_refused();
+                    return;
+                }
+                Err(e) => {
+                    drop(snap);
+                    crate::uma_mem::trim(dev);
+                    crate::metrics::pfx_pool_refused();
+                    crate::boot_report::warn(&format!("nemochonk TP SavePrefix broadcast failed: {e:#}"));
+                    return;
+                }
+            }
+        }
+
+        let _ = prefix_pool.insert_marked_matching(
+            toks.to_vec(),
+            sbytes,
+            (key, vl_digest, snap),
+            Vec::new(),
+            parent_cand,
+            vec![(toks.len(), key)],
+            |&(_, dig, ref ps)| {
+                dig == vl_digest
+                    && ps.kv_dtype == kvd
+                    && (!include_h || ps.slot_h_final.is_some())
+            },
+        );
+        if n_ev > 0 {
+            crate::metrics::pfx_pool_evict(n_ev);
+        }
+        crate::metrics::pfx_pool_capture(t0.elapsed().as_micros() as u64);
+        crate::metrics::pfx_pool_state(
+            prefix_pool.cap_bytes(),
+            prefix_pool.bytes(),
+            prefix_pool.len() as u64,
+        );
+    }
+
     pub fn promote_host_hit_to_gpu(
         &mut self,
         dev: &Arc<CudaDevice>,
@@ -741,60 +1016,19 @@ impl TierMgr {
                     let kvd = slots[sl].kv_dtype;
                     self.record_release(sl, false, &tj.hint[..full_len], 0, kvd);
                     // Save compacted Turn-1 checkpoint into `prefix_pool` so Turn 2 hits regardless of slot!
-                    if prefix_pool.on() && full_len >= 64 {
-                        let key = hash_prefix_tokens(&tj.hint[..full_len]);
-                        if !prefix_pool.contains_matching(&tj.hint[..full_len], |&(_, vd, ref ps)| vd == 0 && ps.kv_dtype == kvd) {
-                            let parent = prefix_pool
-                                .best_parent_by_prefix(&tj.hint[..full_len], PFXPOOL2_MAX_DEPTH, |&(_, vd, ref ps)| vd == 0 && ps.kv_dtype == kvd)
-                                .and_then(|(pi, plen)| (plen >= 64 && plen < full_len).then(|| (prefix_pool.get(pi).unwrap().id, plen)));
-                            let r0 = parent.map_or(0, |(_, r)| r);
-                            let keep_p = parent.map(|(pid, _)| pid);
-                            if let Ok(mut snap) = slots[sl].save_snapshot_from(&k.dev, k, r0) {
-                                let mut df2_ok = true;
-                                if let Some((d, _, dfl)) = df2_bundle.as_ref() {
-                                    if let Some(Some(dl)) = dfl.get(sl) {
-                                        match d.save_snapshot_from(k, dl, r0) {
-                                            Ok(ds) => {
-                                                let _ = k.sync();
-                                                snap.byte_cost += ds.byte_cost;
-                                                snap.df2 = Some(ds);
-                                            }
-                                            Err(_) => df2_ok = false,
-                                        }
-                                    }
-                                }
-                                if df2_ok {
-                                    let sb = snap.byte_cost as u64;
-                                    if let Some(ev) = prefix_pool.make_room_keeping(sb, full_len, keep_p) {
-                                        let _ = k.sync();
-                                        self.handle_tier1_evictions(&k.dev, k, tp_coord, ev);
-                                        let broadcast_ok = if let Some(c) = tp_coord.as_mut() {
-                                            c.broadcast(&TpOp::SavePrefix {
-                                                slot_idx: sl,
-                                                key,
-                                                row_start: r0,
-                                                include_h: false,
-                                                first_tok: None,
-                                            }).is_ok()
-                                        } else {
-                                            true
-                                        };
-                                        if broadcast_ok {
-                                            let _ = prefix_pool.insert_marked_matching(
-                                                tj.hint[..full_len].to_vec(),
-                                                sb,
-                                                (key, 0, snap),
-                                                Vec::new(),
-                                                parent,
-                                                vec![(full_len, key)],
-                                                |&(_, vd, ref ps)| vd == 0 && ps.kv_dtype == kvd,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    self.capture_prefix_snapshot(
+                        &k.dev,
+                        k,
+                        slots,
+                        df2_bundle.as_ref(),
+                        prefix_pool,
+                        tp_coord,
+                        sl,
+                        &tj.hint[..full_len],
+                        0,
+                        false,
+                        None,
+                    );
                     crate::turn_resume::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.turn_pending[sl] = Some(tj);

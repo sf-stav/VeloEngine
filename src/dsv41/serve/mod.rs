@@ -216,21 +216,16 @@ pub fn apply_memory_fit(args: &[String], dir: &Path, su: &mut Setup, stub: bool)
             }
             if !stub && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) {
                 if let Some(pb) = crate::kv_vmm::pool_bytes_from_opts() {
-                    let ws = crate::dsv41::load::fit::workspace(&c, world, f.chunk, f.engram_cache_mib);
-                    let need = inp.weights.saturating_add(ws).saturating_add(pb as u64);
-                    if need > f.budget {
-                        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-                        anyhow::bail!(
-                            "memory fit failed at --tp {world}: weights ({:.2} GiB) + workspace ({:.2} GiB) + \
-                             --kv-pool lazy --kv-pool-gb ({:.2} GiB) = {:.2} GiB exceeds budget {:.2} GiB. \
-                             Reduce --kv-pool-gb.",
-                            gib(inp.weights),
-                            gib(ws),
-                            gib(pb as u64),
-                            gib(need),
-                            gib(f.budget),
-                        );
-                    }
+                    let non_swap_avail = crate::dsv41::tp::mem::avail().unwrap_or(inp.avail);
+                    crate::dsv41::load::fit::check_lazy_pool(
+                        &c,
+                        inp.weights,
+                        &f,
+                        world,
+                        pb as u64,
+                        non_swap_avail,
+                        inp.floor,
+                    )?;
                 }
             }
         }

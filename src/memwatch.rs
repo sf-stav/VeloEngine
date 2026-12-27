@@ -289,6 +289,20 @@ pub fn default_boot_headroom_bytes(is_tp_solo: bool) -> u64 {
     headroom_bytes_for(is_uma, total, is_tp_solo)
 }
 
+/// Select the lazy-KV remediation hint so we do not tell the user to pass `--kv-pool lazy` when they already did.
+fn kv_fit_lazy_hint(
+    asked: Option<crate::kv_vmm::Mode>,
+    active: Option<crate::kv_vmm::Mode>,
+) -> &'static str {
+    match (asked, active) {
+        (_, Some(crate::kv_vmm::Mode::Lazy)) => "pass a tighter --kv-pool-gb <N>",
+        (Some(crate::kv_vmm::Mode::Lazy), None) => {
+            "switch to a uniform-KV --tp width (requested --kv-pool lazy fell back to fixed allocation on this topology/model)"
+        }
+        _ => "pass --kv-pool lazy --kv-pool-gb <N>",
+    }
+}
+
 /// Pure pre-flight UMA fit check against an explicit `avail_bytes` reading (for unit tests and `check_boot_kv_fit`).
 pub fn check_boot_kv_fit_with_avail(
     family: &str,
@@ -304,11 +318,12 @@ pub fn check_boot_kv_fit_with_avail(
     let budget = avail.saturating_sub(headroom_bytes);
     if need_bytes > budget {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let lazy_hint = kv_fit_lazy_hint(crate::kv_vmm::requested_mode(), crate::kv_vmm::mode_from_opts());
         anyhow::bail!(
             "[{family}] KV/state memory does not fit UMA budget: requested {lanes} lane(s) × {max_seq_len} ctx \
              requires {:.2} GiB, exceeding usable budget {:.2} GiB (MemAvailable {:.2} GiB minus {:.2} GiB headroom). \
              Reduce --max-batch or --max-seq-len, select a tighter --kv-cache (bf12 / fp8 / nvfp4), \
-             or pass --kv-pool lazy --kv-pool-gb <N>.",
+             or {lazy_hint}.",
             gib(need_bytes),
             gib(budget),
             gib(avail),
@@ -448,5 +463,17 @@ slab_reclaimable 22316128
         // 25 GiB limit - ~2.3 GiB non-reclaimable = ~22.8 GiB available.
         assert!(av > (22u64 << 30) && av < (23u64 << 30), "got {av}");
         assert!(parse_cgroup_v2_available("max\n", "1234", None).is_none());
+    }
+
+    #[test]
+    fn kv_fit_lazy_hint_distinguishes_active_vs_fallback_lazy() {
+        use crate::kv_vmm::Mode;
+
+        assert_eq!(kv_fit_lazy_hint(None, None), "pass --kv-pool lazy --kv-pool-gb <N>");
+        assert_eq!(kv_fit_lazy_hint(Some(Mode::Full), Some(Mode::Full)), "pass --kv-pool lazy --kv-pool-gb <N>");
+        assert_eq!(kv_fit_lazy_hint(Some(Mode::Lazy), Some(Mode::Lazy)), "pass a tighter --kv-pool-gb <N>");
+        let fb = kv_fit_lazy_hint(Some(Mode::Lazy), None);
+        assert!(fb.contains("fell back"), "expected fallback explanation, got {fb}");
+        assert!(!fb.contains("pass --kv-pool lazy"), "must not suggest --kv-pool lazy when already requested: {fb}");
     }
 }

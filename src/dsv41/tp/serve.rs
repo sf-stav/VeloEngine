@@ -694,7 +694,15 @@ impl<'a> TpServe<'a> {
                 d.snap_full = s.kind == StateKind::Full;
                 d.snap_tail = s.tail.is_some();
                 self.snaps.insert(id, s);
-                self.upkeep(None);
+                // Reclaim freed CUDA/host pages periodically on EVERY rank under tight UMA pressure
+                // so rapid snapshots during long prefills never accumulate untrimmed driver pools.
+                let trim_gap = (crate::prefix_pool::uma_pressure_deficit(
+                    super::mem::avail(),
+                    super::mem::floor(),
+                    super::mem::RESERVE,
+                ) > 0)
+                    .then_some(std::time::Duration::from_secs(2));
+                self.upkeep(trim_gap);
             }
             Op::Restore { lane, id } => {
                 let mut chain_ids = Vec::new();
@@ -1551,8 +1559,8 @@ impl<'a, 'b> TpForward<'a, 'b> {
         let a = super::mem::pool_allowance(0, free, g.floor, g.reserve, budget);
         if a >= budget { return None; }
         let gb = |b: u64| b as f64 / 1e9;
-        Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor (one 1.5 GB reserve + one state of the longest context); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
-                     gb(a), gb(budget), gb(free), gb(g.reserve), gb(g.floor)))
+        Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor ({:.1} GB reserve + one state of the longest context); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
+                     gb(a), gb(budget), gb(free), gb(g.reserve), gb(g.floor), gb(super::mem::RESERVE)))
     }
 
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(false).map(|_| ()) }
@@ -1647,6 +1655,14 @@ impl Forward for TpForward<'_, '_> {
         let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max));
         g.max = budget;
         g.poll(pool_bytes)
+    }
+
+    fn pool_allowance_now(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
+        if self.dead { return None; }
+        let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
+        let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max));
+        g.max = budget;
+        g.poll_now(pool_bytes)
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }
