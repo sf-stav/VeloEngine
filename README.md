@@ -32,16 +32,9 @@ velo_inference --server --host 0.0.0.0 --port 9000 --model-dir <local-dir-or-hf-
 
 ## PREVIEW - BETA Features in `v0.9.0`
 
-`v0.9.0` introduces two major **PREVIEW - BETA** capabilities alongside four new model families and universal `VeloQ2` / `VeloQ1` upgrades:
+`v0.9.0` introduces the **PREVIEW - BETA** NVIDIA RTX / RTX PRO Blackwell support alongside four new model families and universal `VeloQ2` / `VeloQ1` upgrades. A **PREVIEW - BETA** Cognitive Runtime (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`) is also available — see [docs/COGNITIVE_PREVIEW.md](docs/COGNITIVE_PREVIEW.md).
 
-### 1. Cognitive Runtime (`--cognitive-anti-spin`, `--cognitive-max-think`, `--cognitive-lookup`) — `PREVIEW - BETA`
-Native zero-VRAM, pure-Rust reasoning controls wired directly into the token stream (all default `off` with zero overhead when disabled):
-- **`--cognitive-anti-spin on`:** Dual-mode closed-world semantic spin-loop detector (micro-stutter pivot + long-range compulsive re-verification rescue). Lifts `Qwen4-35B-A3B` sampled (`T=0.7`) exact accuracy from **`50.0% → 88.9%` (`+38.9 pts`)** at a 2K budget and **`66.7% → 94.4%` (`+27.7 pts`) while running `2.29×` faster (`-57.4%` fewer tokens)** at an 8K budget, with `0` regressions across all `32` lanes and `TP=1..8`.
-- **`--cognitive-max-think <off|%N|N>`:** Regime-aware `85%` boundary-deferred soft wrap-up (cleanly closing open Markdown code fences) + `100%` forced `</think>` close + reopen guard (plus per-request `thinking_token_budget`).
-- **`--cognitive-lookup <off|brave|endpoint|on>`:** Mid-thought open-world epistemic Web-RAG powered by our `13.55M` pure-Rust CPU classifier ([`doth4580/velo-epistemic-classifier-electra-13m`](https://huggingface.co/doth4580/velo-epistemic-classifier-electra-13m), `0 B` GPU VRAM). Pauses `<think>` on factual uncertainty spikes, releases the GPU lane during async web retrieval, and injects verified evidence mid-thought — reaching **`94.4%` exact accuracy (`100%` on multi-hop vs `60%` Pre-Turn RAG)** with `-34.8%` fewer tokens.
-- **Read the guide & test instructions:** **[docs/COGNITIVE_PREVIEW.md](docs/COGNITIVE_PREVIEW.md)**
-
-### 2. NVIDIA RTX / RTX PRO Blackwell Support (`x86_64-sm120f`, PCIe `TP=1/2/4`, Tiered MoE Streaming) — `PREVIEW - BETA`
+### NVIDIA RTX / RTX PRO Blackwell Support (`x86_64-sm120f`, PCIe `TP=1/2/4`, Tiered MoE Streaming) — `PREVIEW - BETA`
 The unified `sm_120f` kernel suite now runs natively on discrete `x86_64` Linux Blackwell GPUs (`RTX PRO 6000 96 GB`, `RTX 5090 32 GB`, `RTX PRO 4000 24 GB`, `RTX 5080 16 GB`, `RTX 5070/5060`) with single-host PCIe Tensor Parallelism (`ipc-p2p` BAR1 `7.5 µs` / `ipc-shm`, no NCCL/NVLink), zero-copy Host-DDR5 PLE offload (`0 B` VRAM PLE), and **`13/13` Tiered MoE Expert Streaming (`--expert-tier auto`)**:
 - **`1× RTX 5090 (32 GB)`:** **`518–578` med / `664 tok/s` peak** Code, **`1,217 tok/s` `c=16`** (`0%` CV), `192K` cold prefill in `14.51 s` (`Qwen4-35B-A3B-VeloQ2-4.00bpw`); also runs the **`154 GiB` `Inkling-2-Small-VeloQ1-2.00bpw` (`4.8×` VRAM!)** solo at **`15.5 tok/s` Code** (`0.00 GB` NVMe decode reads via L2 Pinned DDR5)!
 - **`2× RTX 5090 (32 GB, TP=2)`:** **`1,519 tok/s` aggregate at `c=32`** (`256K` ctx) · **`2× RTX PRO 6000 (96 GB, TP=2)`:** **`518–577 tok/s`** Qwen4 Code and **`182–252 tok/s` Code (`432 tok/s` `c=3`, `244.6K` prefill)** on `154 GiB` `Inkling-2-Small`!
