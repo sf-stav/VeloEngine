@@ -764,7 +764,7 @@ fn push_merged_range(ranges: &mut Vec<CopyRange>, src_off: u64, len: u64) {
 }
 
 /// 4096-byte aligned buffer for `O_DIRECT` full-bandwidth NVMe DMA reads (~10.6 GB/s on GB10).
-struct AlignedBuf {
+pub(crate) struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
     len: usize,
@@ -786,7 +786,7 @@ impl AlignedBuf {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -891,7 +891,7 @@ fn tfq5_raw_cache() -> &'static Mutex<VecDeque<(PathBuf, RawCacheCell)>> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-fn shared_odirect_get(path: &Path) -> Result<Arc<AlignedBuf>> {
+pub(crate) fn shared_odirect_get(path: &Path) -> Result<Arc<AlignedBuf>> {
     const MIN_FANOUT_FILES: usize = 3; // >= 3 slots during parallel multi-peer fanout
     let need_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let cell = {
@@ -1846,6 +1846,114 @@ mod tests {
         assert_eq!(relab_as_0_2.w2_w, relab_as_2_4.w2_w);
         // Out-of-bounds global slice overlapping beyond e001 must still error clearly.
         assert!(relab_rd.load_ep_range(1, 3, d_lat, i_moe).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn tp_slice_tfq5_uneven_tp3_and_tp6_matches_full_tp1_exact_cpu() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kimi31_tfq5_tp36_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let full_path = dir.join("moe_L01.tffp5");
+        let num_experts = 2usize;
+        let d_lat = 256usize;
+        let i_moe = 2048usize; // exact GLM-5.3-Flash moe_intermediate_size -> TP3 [768,640,640], TP6 [384x4,256x2]
+        write_synthetic_tfp5(&full_path, num_experts, d_lat, i_moe)?;
+
+        let lut_f32: Vec<f32> = (0..2048).map(|i| ((i as f32) / 1024.0 - 1.0) * 1.25).collect();
+        let x: Vec<f32> = (0..d_lat).map(|i| ((i as f32) * 0.13).sin() * 0.7).collect();
+        let full_rd = KimiTfp5Reader::open(&full_path)?;
+        let full = full_rd.load_ep_range(0, num_experts, d_lat, i_moe)?;
+
+        let run_expert = |host: &KimiTfq5LayerHost, e: usize, i_dim: usize| -> Vec<f32> {
+            let n_sc = (i_dim / 128) * (d_lat / 128);
+            let w1_off = host.w1_word_offs[e] as usize;
+            let w1_end = if e + 1 < host.n_local { host.w1_word_offs[e + 1] as usize } else { host.w1_w.len() };
+            let w3_off = host.w3_word_offs[e] as usize;
+            let w3_end = if e + 1 < host.n_local { host.w3_word_offs[e + 1] as usize } else { host.w3_w.len() };
+            let w2_off = host.w2_word_offs[e] as usize;
+            let w2_end = if e + 1 < host.n_local { host.w2_word_offs[e + 1] as usize } else { host.w2_w.len() };
+            let g = tfq5_gemv_cpu_f32(
+                &host.w1_w[w1_off..w1_end],
+                &host.w1_scales[e * n_sc..(e + 1) * n_sc],
+                &host.w1_su[e * d_lat..(e + 1) * d_lat],
+                &host.w1_sv[e * i_dim..(e + 1) * i_dim],
+                &lut_f32,
+                host.w1_rx2[e] as u32,
+                i_dim,
+                d_lat,
+                &x,
+            );
+            let u = tfq5_gemv_cpu_f32(
+                &host.w3_w[w3_off..w3_end],
+                &host.w3_scales[e * n_sc..(e + 1) * n_sc],
+                &host.w3_su[e * d_lat..(e + 1) * d_lat],
+                &host.w3_sv[e * i_dim..(e + 1) * i_dim],
+                &lut_f32,
+                host.w3_rx2[e] as u32,
+                i_dim,
+                d_lat,
+                &x,
+            );
+            let mid: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| situ_pair_f32(gv, uv, 4.0, 25.0)).collect();
+            tfq5_gemv_cpu_f32(
+                &host.w2_w[w2_off..w2_end],
+                &host.w2_scales[e * n_sc..(e + 1) * n_sc],
+                &host.w2_su[e * i_dim..(e + 1) * i_dim],
+                &host.w2_sv[e * d_lat..(e + 1) * d_lat],
+                &lut_f32,
+                host.w2_rx2[e] as u32,
+                d_lat,
+                i_dim,
+                &mid,
+            )
+        };
+
+        for world in [3usize, 6usize] {
+            let mut streamed_ranks = Vec::with_capacity(world);
+            let mut widths = Vec::with_capacity(world);
+            for r in 0..world {
+                let (mi0, mi1) = crate::glm53::tp::shard::aligned_balanced_range(i_moe, 128, world, r);
+                let direct = full_rd.load_tp_slice(num_experts, mi0, mi1, d_lat, i_moe)?;
+                let gen = Tfp5SliceGenSource::build_tp(&full_path, num_experts, mi0, mi1, d_lat, i_moe)?;
+                let slice_path = dir.join(format!("w{world}_r{r}.tffp5"));
+                {
+                    let mut out_f = File::create(&slice_path)?;
+                    gen.write_to(&mut out_f)?;
+                    out_f.flush()?;
+                }
+                assert_eq!(std::fs::metadata(&slice_path)?.len(), gen.size());
+                let srd = KimiTfp5Reader::open(&slice_path)?;
+                let streamed = srd.load_tp_slice(num_experts, mi0, mi1, d_lat, i_moe)?;
+                assert_eq!(direct.w1_w, streamed.w1_w);
+                assert_eq!(direct.w3_w, streamed.w3_w);
+                assert_eq!(direct.w2_w, streamed.w2_w);
+                assert_eq!(direct.w2_scales, streamed.w2_scales);
+                streamed_ranks.push(streamed);
+                widths.push(mi1 - mi0);
+            }
+            for e in 0..num_experts {
+                let y_ref = run_expert(&full, e, i_moe);
+                let mut y_sum = vec![0.0f32; d_lat];
+                for r in 0..world {
+                    let y_r = run_expert(&streamed_ranks[r], e, widths[r]);
+                    for j in 0..d_lat {
+                        y_sum[j] += y_r[j];
+                    }
+                }
+                let max_diff = y_ref
+                    .iter()
+                    .zip(&y_sum)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "TP={world} uneven TFQ5 expert {e} (widths={widths:?}) diverged from TP=1: max_diff={max_diff}"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

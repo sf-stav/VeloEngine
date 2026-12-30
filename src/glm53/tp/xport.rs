@@ -54,6 +54,8 @@ enum Kind {
     Loop {
         txs: Vec<std::sync::mpsc::Sender<Vec<f32>>>,
         rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<f32>>>,
+        btxs: Vec<std::sync::mpsc::Sender<(usize, Vec<u8>)>>,
+        brx: std::sync::Mutex<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
         barrier: Arc<std::sync::Barrier>,
     },
 }
@@ -94,21 +96,29 @@ impl Glm53Xport {
     pub fn loopback_group(world: usize, hidden: usize) -> Vec<Self> {
         let mut txs = Vec::new();
         let mut rxs = Vec::new();
+        let mut btxs = Vec::new();
+        let mut brxs = Vec::new();
         for _ in 0..world {
             let (t, r) = std::sync::mpsc::channel::<Vec<f32>>();
             txs.push(t);
             rxs.push(r);
+            let (bt, br) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+            btxs.push(bt);
+            brxs.push(br);
         }
         let barrier = Arc::new(std::sync::Barrier::new(world));
         rxs.into_iter()
+            .zip(brxs)
             .enumerate()
-            .map(|(rank, rx)| Self {
+            .map(|(rank, (rx, brx))| Self {
                 rank,
                 world,
                 hidden,
                 kind: Kind::Loop {
                     txs: txs.clone(),
                     rx: std::sync::Mutex::new(rx),
+                    btxs: btxs.clone(),
+                    brx: std::sync::Mutex::new(brx),
                     barrier: barrier.clone(),
                 },
                 describe: format!("glm53 loopback rank {rank}/{world} (canonical FP32)"),
@@ -168,6 +178,209 @@ impl Glm53Xport {
         match &self.kind {
             Kind::Rdma { rdma, .. } => rdma.abort_code(),
             _ => 0,
+        }
+    }
+
+    pub fn supports_sp(&self) -> bool {
+        if self.world <= 1 {
+            return false;
+        }
+        match &self.kind {
+            Kind::Solo => false,
+            Kind::Rdma { rdma, .. } => rdma.can_graph_all_gather(),
+            Kind::Loop { .. } => true,
+        }
+    }
+
+    /// `ST-TP-031` Sequence-Parallel in-place BF16 row-block reduce-scatter (`TP=2,4,8`).
+    pub fn sp_reduce_scatter_bf16(
+        &self,
+        dev: &Arc<CudaDevice>,
+        compute_stream: sys::CUstream,
+        base_ptr: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+    ) -> Result<bool> {
+        if self.world <= 1 || blocks.len() != self.world || row_len == 0 || row_len % 8 != 0 {
+            return Ok(false);
+        }
+        let tot_rows: usize = blocks.iter().map(|b| b.1 - b.0).sum();
+        let own = blocks[self.rank];
+        let own_rows = own.1 - own.0;
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
+                    .map_err(|e| anyhow!("ctx bind: {e}"))?;
+                if self.world == 2 {
+                    let peer = blocks[1 - self.rank];
+                    let peer_rows = peer.1 - peer.0;
+                    if own_rows == peer_rows && (own_rows * row_len) % 8 == 0 {
+                        let peer_ptr = base_ptr + (peer.0 * row_len * 2) as u64;
+                        let own_ptr = base_ptr + (own.0 * row_len * 2) as u64;
+                        if rdma.reduce_scatter_bf16_w2_raw(
+                            compute_stream,
+                            stream,
+                            peer_ptr,
+                            own_ptr,
+                            own_rows * row_len,
+                        )? {
+                            REDUCES.fetch_add(1, Ordering::Relaxed);
+                            BYTES.fetch_add((own_rows * row_len * 2) as u64, Ordering::Relaxed);
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if rdma.reduce_scatter_bf16_rows_wn_raw(
+                    compute_stream,
+                    stream,
+                    base_ptr,
+                    row_len,
+                    blocks,
+                )? {
+                    REDUCES.fetch_add(1, Ordering::Relaxed);
+                    BYTES.fetch_add(((tot_rows - own_rows) * row_len * 2) as u64, Ordering::Relaxed);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Kind::Loop { btxs, brx, barrier, .. } => {
+                crate::host_wait::stream_wait(compute_stream)
+                    .map_err(|e| anyhow!("glm53 loop sp_rs wait: {e:?}"))?;
+                let n_elems = tot_rows * row_len;
+                let mut mine = vec![0u8; n_elems * 2];
+                unsafe { result::memcpy_dtoh_sync(&mut mine, base_ptr) }
+                    .map_err(|e| anyhow!("loop sp_rs dtoh: {e}"))?;
+                REDUCES.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(((tot_rows - own_rows) * row_len * 2) as u64, Ordering::Relaxed);
+                for tx in btxs {
+                    tx.send((self.rank, mine.clone())).map_err(|e| anyhow!("loop sp_rs send: {e}"))?;
+                }
+                let mut by_rank = vec![Vec::<u8>::new(); self.world];
+                {
+                    let g = brx.lock().unwrap();
+                    for _ in 0..self.world {
+                        let (r, v) = g.recv().map_err(|e| anyhow!("loop sp_rs recv: {e}"))?;
+                        by_rank[r] = v;
+                    }
+                }
+                let own_elems = own_rows * row_len;
+                let mut own_sum = vec![0u16; own_elems];
+                let off0 = own.0 * row_len;
+                for i in 0..own_elems {
+                    let g_idx = off0 + i;
+                    let mut acc = 0.0f32;
+                    for r in 0..self.world {
+                        let b0 = by_rank[r][g_idx * 2];
+                        let b1 = by_rank[r][g_idx * 2 + 1];
+                        acc += half::bf16::from_le_bytes([b0, b1]).to_f32();
+                    }
+                    own_sum[i] = half::bf16::from_f32(acc).to_bits();
+                }
+                unsafe { result::memcpy_htod_sync(base_ptr + (off0 * 2) as u64, &own_sum) }
+                    .map_err(|e| anyhow!("loop sp_rs htod: {e}"))?;
+                barrier.wait();
+                Ok(true)
+            }
+        }
+    }
+
+    /// `ST-TP-031` Sequence-Parallel multi-buffer byte-exact row all-gather (`TP=2,4,8`).
+    pub fn sp_all_gather_multi(
+        &self,
+        dev: &Arc<CudaDevice>,
+        compute_stream: sys::CUstream,
+        bufs: &[(u64, usize)],
+        blocks: &[(usize, usize)],
+    ) -> Result<bool> {
+        if self.world <= 1 || bufs.is_empty() || blocks.len() != self.world {
+            return Ok(true);
+        }
+        let own = blocks[self.rank];
+        let own_rows = own.1 - own.0;
+        let rb_sum: usize = bufs.iter().map(|b| b.1).sum();
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, ev_in, ev_out } => {
+                unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
+                    .map_err(|e| anyhow!("ctx bind: {e}"))?;
+                if self.world == 2 && rdma.can_graph_all_gather() {
+                    let peer = blocks[1 - self.rank];
+                    let peer_rows = peer.1 - peer.0;
+                    if own_rows == peer_rows {
+                        let mut ok_all = true;
+                        for &(base, row_bytes) in bufs {
+                            if row_bytes % 2 != 0 || (own_rows * (row_bytes / 2)) % 8 != 0 {
+                                ok_all = false;
+                                break;
+                            }
+                            let n_half = own_rows * (row_bytes / 2);
+                            let own_ptr = base + (own.0 * row_bytes) as u64;
+                            let peer_ptr = base + (peer.0 * row_bytes) as u64;
+                            if !rdma.all_gather_bf16_w2_raw(
+                                compute_stream,
+                                stream,
+                                own_ptr,
+                                peer_ptr,
+                                n_half,
+                            )? {
+                                ok_all = false;
+                                break;
+                            }
+                        }
+                        if ok_all {
+                            REDUCES.fetch_add(1, Ordering::Relaxed);
+                            BYTES.fetch_add((own_rows * rb_sum) as u64, Ordering::Relaxed);
+                            return Ok(true);
+                        }
+                    }
+                }
+                stream_order(compute_stream, stream.stream, ev_in)?;
+                let wire_b = rdma.sp_all_gather_multi(stream, bufs, blocks)?;
+                stream_order(stream.stream, compute_stream, ev_out)?;
+                REDUCES.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(wire_b as u64, Ordering::Relaxed);
+                Ok(true)
+            }
+            Kind::Loop { btxs, brx, barrier, .. } => {
+                crate::host_wait::stream_wait(compute_stream)
+                    .map_err(|e| anyhow!("glm53 loop sp_ag wait: {e:?}"))?;
+                for &(base, row_bytes) in bufs {
+                    let own_bytes = own_rows * row_bytes;
+                    let mut mine = vec![0u8; own_bytes];
+                    unsafe {
+                        result::memcpy_dtoh_sync(&mut mine, base + (own.0 * row_bytes) as u64)
+                    }
+                    .map_err(|e| anyhow!("loop sp_ag dtoh: {e}"))?;
+                    for tx in btxs {
+                        tx.send((self.rank, mine.clone())).map_err(|e| anyhow!("loop sp_ag send: {e}"))?;
+                    }
+                    let mut by_rank = vec![Vec::<u8>::new(); self.world];
+                    {
+                        let g = brx.lock().unwrap();
+                        for _ in 0..self.world {
+                            let (r, v) = g.recv().map_err(|e| anyhow!("loop sp_ag recv: {e}"))?;
+                            by_rank[r] = v;
+                        }
+                    }
+                    for r in 0..self.world {
+                        if r != self.rank {
+                            unsafe {
+                                result::memcpy_htod_sync(
+                                    base + (blocks[r].0 * row_bytes) as u64,
+                                    &by_rank[r],
+                                )
+                            }
+                            .map_err(|e| anyhow!("loop sp_ag htod: {e}"))?;
+                        }
+                    }
+                }
+                REDUCES.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add((own_rows * rb_sum) as u64, Ordering::Relaxed);
+                barrier.wait();
+                Ok(true)
+            }
         }
     }
 
@@ -254,71 +467,89 @@ impl Glm53Xport {
                     return Ok(true);
                 }
 
-                // Wide prefill fast path (`world >= 3`): 2-RTT native BF16 Q8_128 Direct RS+AG (4x less wire),
-                // falling back to `ST-TP-030` G=3 pipelined dual-rail native BF16-IO Wide AR before G=1 chunking!
-                if let Some(q8_chunk) = rdma.wide_bf16_direct_rsag_q8_chunk(n) {
-                    let mut off = 0usize;
-                    let mut ok_all = true;
-                    while off < n {
-                        let chunk = (n - off).min(q8_chunk);
-                        let ok = rdma.all_reduce_bf16_rsag_q8_raw(
+                // Wide prefill fast path (`world >= 3`): 2-RTT native BF16 Q8_128 Direct RS+AG (4x less wire)
+                // over the maximal `128 * world`-aligned prefix, finishing any `< 128 * world` tail (e.g.
+                // `TP=3`/`TP=6` where `H = 4096` is not divisible by 3) cleanly via native BF16-IO!
+                let finish_bf16_range = |start_off: usize| -> Result<bool> {
+                    let rem = n - start_off;
+                    if rem == 0 {
+                        return Ok(true);
+                    }
+                    let rem_ptr = base_ptr + (start_off * 2) as u64;
+                    if self.world >= 3
+                        && rdma.all_reduce_bf16_io_pipe_wn_raw(compute_stream, stream, rem_ptr, rem)?
+                    {
+                        return Ok(true);
+                    }
+                    let cap_bytes = if self.world == 2 {
+                        crate::tp::TP_SLOT_BYTES
+                    } else {
+                        rdma.single_cap_bytes()
+                    };
+                    let max_elems = (cap_bytes.saturating_sub(64) / 2) & !7usize;
+                    if max_elems == 0 {
+                        return Ok(false);
+                    }
+                    if rem <= max_elems {
+                        return rdma.all_reduce_bf16_io_raw(compute_stream, stream, rem_ptr, rem);
+                    }
+                    let mut roff = 0usize;
+                    while roff < rem {
+                        let chunk = (rem - roff).min(max_elems);
+                        let ok = rdma.all_reduce_bf16_io_raw(
                             compute_stream,
                             stream,
-                            base_ptr + (off * 2) as u64,
+                            rem_ptr + (roff * 2) as u64,
                             chunk,
                         )?;
                         if !ok {
-                            if off == 0 {
-                                ok_all = false;
-                                break;
+                            if start_off == 0 && roff == 0 {
+                                return Ok(false);
                             }
                             anyhow::bail!(
-                                "glm53 all_reduce_bf16_rsag_q8 failed mid-transfer at off={off} chunk={chunk} n={n}"
+                                "glm53 all_reduce_bf16 chunk failed mid-transfer at off={} chunk={chunk} n={n}",
+                                start_off + roff
                             );
                         }
-                        off += chunk;
+                        roff += chunk;
                     }
-                    if ok_all {
-                        return Ok(true);
-                    }
-                }
-                if self.world >= 3 && rdma.all_reduce_bf16_io_pipe_wn_raw(compute_stream, stream, base_ptr, n)? {
-                    return Ok(true);
-                }
-
-                // 1-RTT native BF16-in / BF16-out PDL AllReduce directly on `compute_stream`!
-                let cap_bytes = if self.world == 2 {
-                    crate::tp::TP_SLOT_BYTES
-                } else {
-                    rdma.single_cap_bytes()
+                    Ok(true)
                 };
-                let max_elems = (cap_bytes.saturating_sub(64) / 2) & !7usize;
-                if max_elems == 0 {
-                    return Ok(false);
-                }
-                if n <= max_elems {
-                    return rdma.all_reduce_bf16_io_raw(compute_stream, stream, base_ptr, n);
-                }
-                let mut off = 0usize;
-                while off < n {
-                    let chunk = (n - off).min(max_elems);
-                    let ok = rdma.all_reduce_bf16_io_raw(
-                        compute_stream,
-                        stream,
-                        base_ptr + (off * 2) as u64,
-                        chunk,
-                    )?;
-                    if !ok {
-                        if off == 0 {
-                            return Ok(false);
+
+                if let Some(q8_chunk) = rdma.wide_bf16_direct_rsag_q8_chunk(n) {
+                    let g_q8 = 128 * self.world;
+                    let q8_end = (n / g_q8) * g_q8;
+                    if q8_end > 0 {
+                        let mut off = 0usize;
+                        let mut q8_ran = false;
+                        while off < q8_end {
+                            let chunk = (q8_end - off).min(q8_chunk);
+                            let ok = rdma.all_reduce_bf16_rsag_q8_raw(
+                                compute_stream,
+                                stream,
+                                base_ptr + (off * 2) as u64,
+                                chunk,
+                            )?;
+                            if !ok {
+                                break;
+                            }
+                            q8_ran = true;
+                            off += chunk;
                         }
-                        anyhow::bail!(
-                            "glm53 all_reduce_bf16 chunk failed mid-transfer at off={off} chunk={chunk} n={n}"
-                        );
+                        if q8_ran {
+                            if off == n {
+                                return Ok(true);
+                            }
+                            ensure!(
+                                finish_bf16_range(off)?,
+                                "glm53 all_reduce_bf16_rsag_q8 tail failed at off={off} rem={} n={n}",
+                                n - off
+                            );
+                            return Ok(true);
+                        }
                     }
-                    off += chunk;
                 }
-                Ok(true)
+                finish_bf16_range(0)
             }
             Kind::Loop { .. } => Ok(false),
         }
@@ -366,7 +597,7 @@ impl Glm53Xport {
                     rdma.all_reduce_raw(raw_stream, stream, base, n, wide_row)
                 }
             }
-            Kind::Loop { txs, rx, barrier } => {
+            Kind::Loop { txs, rx, barrier, .. } => {
                 crate::host_wait::stream_wait(raw_stream)
                     .map_err(|e| anyhow!("glm53 loop stream_wait: {e:?}"))?;
                 let mut mine = vec![0.0f32; n];

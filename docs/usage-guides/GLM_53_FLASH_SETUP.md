@@ -1,6 +1,6 @@
 # GLM-5.3-Flash & GLM-5.3 (`VeloQ1-2.25bpw`, `EXL3-K4-MC` & Stock `BF16` + `DFlash2-LiteTree`) — step-by-step setup
 
-This guide walks through bringing up **[zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (and full **[zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**) on **VeloEngine** (`velo_inference v0.9.0+`) across **all 6 Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`)** on NVIDIA GB10 / DGX Spark as well as discrete NVIDIA RTX Blackwell GPUs (including `L1 VRAM + L2 DDR5` tiered MoE streaming via `--expert-tier auto`).
+This guide walks through bringing up **[zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (and full **[zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**) on **VeloEngine** (`velo_inference v0.9.0+`) across **all supported Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`)** on NVIDIA GB10 / DGX Spark as well as discrete NVIDIA RTX Blackwell GPUs (including `L1 VRAM + L2 DDR5` tiered MoE streaming via `--expert-tier auto`).
 
 > **Key Architectural & Performance Highlights (`VeloEngine v0.9.0`):**
 > - **Single-Box `TP=1` to 8-Box `TP=8` Scaling:** [`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw) compresses the `305.8 GiB` upstream checkpoint down to **`97.64 GiB`** (`3.13×` smaller), fitting comfortably on a **single 128 GB DGX Spark (`TP=1`)** at `256K` context while scaling cleanly to **`117.5 tok/s` (`T=1.0`) / `150.7 tok/s` (`T=0.6`) / `155.0 tok/s` (`T=0.0`)** at `TP=8` (`99.0%` CUDA graph replay, `8.4 s` warm boot).
@@ -15,9 +15,9 @@ This guide walks through bringing up **[zai-org/GLM-5.3-Flash](https://huggingfa
 
 | Hugging Face Repository | Format & Variant | On-Disk Size | Topologies | Notes |
 | :--- | :--- | :---: | :--- | :--- |
-| **[`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw)** *(Recommended)* | **`VeloQ1` 2.25 bpw** (`TFP5` RTAQ+CMPQ+GHA MoE + Gold `BF16` MLA/DSA/KDA core auto-packed to lossless `bf12`) | **`97.64 GiB`** | `TP=1..8` (GB10) · RTX Blackwell (`--expert-tier auto` or `2× 96 GB`) | Self-contained (`67` files); fits **1× 128 GB GB10** solo with `256K` context |
-| **[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1)** | `EXL3` 4-bit `mul1` MoE + multi-core (`original` BF16 / compact EXL3 core) | `~163.6 GiB` | `TP=2..8` | Community EXL3 multi-core pack |
-| **[`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw)** | `EXL3` `2.5 bpw` | `~98 GiB` | `TP=1..8` | Compact EXL3 variant |
+| **[`doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw`](https://huggingface.co/doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw)** *(Recommended)* | **`VeloQ1` 2.25 bpw** (`TFP5` RTAQ+CMPQ+GHA MoE + Gold `BF16` MLA/DSA/KDA core auto-packed to lossless `bf12`) | **`97.64 GiB`** | `TP=1, 2, 3, 4, 6, 8` (GB10) · RTX Blackwell (`--expert-tier auto` or `2× 96 GB`) | Self-contained (`67` files); fits **1× 128 GB GB10** solo with `256K` context |
+| **[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1)** | `EXL3` 4-bit `mul1` MoE + multi-core (`original` BF16 / compact EXL3 core) | `~163.6 GiB` | `TP=2, 3, 4, 6, 8` | Community EXL3 multi-core pack |
+| **[`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw)** | `EXL3` `2.5 bpw` | `~98 GiB` | `TP=1, 2, 3, 4, 6, 8` | Compact EXL3 variant |
 | **[`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash)** / **[`zai-org/GLM-5.3-Flash-BF16`](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16)** | Official Stock Upstream (`BF16`) | `305.81 GiB` | `TP=4, 6, 8` (or `--expert-tier auto`) | Unmodified upstream weights |
 | **[`wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC)** / **[`zai-org/GLM-5.3-BF16`](https://huggingface.co/zai-org/GLM-5.3-BF16)** | Full **GLM-5.3** (non-Flash `rope_dim=64`) | `~367 GiB` (`EXL3`) | `TP=4, 6, 8` | Pair with [`incoai/GLM-5.3-DFlash2`](https://huggingface.co/incoai/GLM-5.3-DFlash2) |
 
@@ -58,7 +58,7 @@ velo_inference --server --host 0.0.0.0 --port 9000 \
 ```
 *(Measured `TP=1` throughput: `41.8 tok/s` at `T=0.6`, `39.2 tok/s` on `5.3K` `Tree-DSA` NIAH, `27.3–28.6 tok/s` across 12-prompt `T=1.0`, `98.8%` CUDA graph replay.)*
 
-### 3.2 Multi-Node GB10 Cluster (`TP=2`, `TP=4`, or `TP=8` over Velo-Fabric RoCEv2)
+### 3.2 Multi-Node GB10 Cluster (`TP=2, 3, 4, 6, 8` over Velo-Fabric RoCEv2)
 
 Start one worker supervisor on **each peer machine** once:
 
@@ -69,11 +69,29 @@ velo_inference --node --port 29500
 Then launch the head (replace `192.0.2.x` with your peer IPs):
 
 ```bash
+# TP=3 (head + 2 peers — balanced uneven head/MoE sharding, full DFlash2-LiteTree support)
+velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw \
+  --draft-dir doth4580/GLM-5.3-Flash-DFlash2-LiteTree \
+  --tp 3 --nodes 192.0.2.12:29500,192.0.2.13:29500 \
+  --glm53-litetree auto \
+  --kv-cache bf12 --kv-pool lazy --prefix-cache on \
+  --max-batch 32 --max-seq-len 262144 --max-tokens 65536
+
 # TP=4 (head + 3 peers — 107.2 tok/s @ T=0.6, 87.3 tok/s @ T=1.0, 9.5s warm boot)
 velo_inference --server --host 0.0.0.0 --port 9000 \
   --model-dir doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw \
   --draft-dir doth4580/GLM-5.3-Flash-DFlash2-LiteTree \
   --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --glm53-litetree auto \
+  --kv-cache bf12 --kv-pool lazy --prefix-cache on \
+  --max-batch 32 --max-seq-len 262144 --max-tokens 65536
+
+# TP=6 (head + 5 peers — balanced uneven head/MoE sharding, full DFlash2-LiteTree support)
+velo_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir doth4580/GLM-5.3-Flash-VeloQ1-2.25bpw \
+  --draft-dir doth4580/GLM-5.3-Flash-DFlash2-LiteTree \
+  --tp 6 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500 \
   --glm53-litetree auto \
   --kv-cache bf12 --kv-pool lazy --prefix-cache on \
   --max-batch 32 --max-seq-len 262144 --max-tokens 65536

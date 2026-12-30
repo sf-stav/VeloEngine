@@ -3,7 +3,7 @@
 //! speculative verify (`M <= 16`), bundled MTP, 0-ULP KDA rollback, and JSON schema masking.
 
 use crate::glm53::config::{Glm53Config, LayerAttnKind};
-use crate::glm53::gpu::{MappedBuf, MAX_VERIFY_GLM53};
+use crate::glm53::gpu::{Glm53KdaBatchSlot, MappedBuf, MAX_VERIFY_GLM53};
 use crate::glm53::tp::shard::Glm53Shard;
 use anyhow::Result;
 use cudarc::driver::{CudaDevice, CudaSlice};
@@ -85,6 +85,7 @@ pub struct Glm53Scratch {
     pub j_sk_slab: CudaSlice<f32>,         // [n_kda * KDA_JOURNAL_CAP * C_local]
     pub j_sg_slab: CudaSlice<f32>,
     pub j_delta_slab: CudaSlice<f32>,
+    pub kda_batch_slots: MappedBuf<Glm53KdaBatchSlot>, // [n_kda * MAX_VERIFY_GLM53]
     // MLA + DSA scratch
     pub q_lora_buf: CudaSlice<u16>,        // [MAX_M * q_lora_rank]
     pub q_lora_norm: CudaSlice<u16>,       // [MAX_M * q_lora_rank]
@@ -96,6 +97,8 @@ pub struct Glm53Scratch {
     pub idx_hw_bf16: CudaSlice<u16>,       // [MAX_M * 32]
     pub idx_hw_f32: CudaSlice<f32>,        // [MAX_M * 32]
     pub idx_scores: CudaSlice<f32>,        // [MAX_M * score_stride]
+    pub idx_mcta_vals: CudaSlice<f32>,     // [4 * 16 * 2048] Multi-CTA top-K stage-1 values
+    pub idx_mcta_ids: CudaSlice<i32>,      // [4 * 16 * 2048] Multi-CTA top-K stage-1 IDs
     pub sel_indices: CudaSlice<i32>,       // [MAX_M * SEL_STRIDE]
     pub sel_counts: CudaSlice<i32>,        // [MAX_M]
     pub mtp_sel_indices: CudaSlice<i32>,   // [MAX_M * SEL_STRIDE] (saved when index_share_for_mtp_iteration)
@@ -154,6 +157,18 @@ pub struct Glm53Scratch {
     pub topk64_val: MappedBuf<f32>,        // [MAX_VERIFY_GLM53 * 64] zero-copy mapped
     pub topk64_idx: MappedBuf<i32>,        // [MAX_VERIFY_GLM53 * 64] zero-copy mapped
     pub sample_gather: CudaSlice<f32>,     // [world * 2 * MAX_VERIFY_GLM53 * 64] (RDMA device memory)
+    // P7.2 In-kernel EOS / token ban + ST-SAMP-020 GPU log-histogram nucleus buffers
+    pub ban_rows_dev: MappedBuf<i32>,      // [MAX_VERIFY_GLM53 * 8]
+    pub ban_tok_dev: MappedBuf<i32>,       // [MAX_VERIFY_GLM53 * 8]
+    pub nuc_rows_dev: MappedBuf<i32>,      // [MAX_VERIFY_GLM53]
+    pub nuc_probe_dev: MappedBuf<i32>,     // [MAX_VERIFY_GLM53]
+    pub nuc_invt_dev: MappedBuf<f32>,      // [MAX_VERIFY_GLM53]
+    pub nuc_gmax_dev: MappedBuf<f32>,      // [MAX_VERIFY_GLM53]
+    pub nuc_thresh_dev: MappedBuf<f32>,    // [MAX_VERIFY_GLM53]
+    pub nuc_bins_dev: CudaSlice<f32>,      // [MAX_VERIFY_GLM53 * 256] (RDMA AllReduce target)
+    pub nuc_cnt_dev: MappedBuf<i32>,       // [MAX_VERIFY_GLM53]
+    pub nuc_vals_dev: CudaSlice<f32>,      // [MAX_VERIFY_GLM53 * 2048]
+    pub nuc_ids_dev: CudaSlice<i32>,       // [MAX_VERIFY_GLM53 * 2048]
 }
 
 impl Glm53Scratch {
@@ -235,9 +250,14 @@ impl Glm53Scratch {
         let moe_raw_m = if cfg.pack_format.is_tfq5 { MAX_VERIFY_GLM53 } else { MAX_M };
         add(moe_raw_m * 8 * (2 * moe_i + h), 4);
         add(MAX_M * 8 * (2 * (h / 128) + (moe_i / 128).max(1) + 7), 4);
-        // Logits, schema, sampling
-        add(2 * MAX_VERIFY_GLM53 * v_loc + MAX_VERIFY_GLM53 * 2 * h, 2);
-        add(MAX_VERIFY_GLM53 * nw_schema + shard.world * 2 * MAX_VERIFY_GLM53 * 64, 4);
+        // Logits, schema, sampling & MTP concat
+        add(2 * MAX_VERIFY_GLM53 * v_loc + MAX_M * 2 * h, 2);
+        add(
+            MAX_VERIFY_GLM53 * nw_schema
+                + shard.world * 2 * MAX_VERIFY_GLM53 * 64
+                + MAX_VERIFY_GLM53 * (256 + 4096 + 16 + 5),
+            4,
+        );
         b
     }
 
@@ -248,7 +268,7 @@ impl Glm53Scratch {
         max_seq_len: usize,
     ) -> Result<Self> {
         let moe_i = if cfg.pack_format.is_tfq5 {
-            (cfg.moe_intermediate_size / shard.world.max(1)).max(128)
+            shard.shared_inter_local()
         } else {
             cfg.moe_intermediate_size
         };
@@ -373,6 +393,10 @@ impl Glm53Scratch {
             j_sk_slab: dev.alloc_zeros::<f32>(journal_len)?,
             j_sg_slab: dev.alloc_zeros::<f32>(journal_len)?,
             j_delta_slab: dev.alloc_zeros::<f32>(journal_len)?,
+            kda_batch_slots: MappedBuf::alloc_zeros(
+                dev,
+                if n_kda > 0 { n_kda * MAX_VERIFY_GLM53 } else { 1 },
+            )?,
             // Wave 6B: Size MLA/indexer front+back dense projection buffers to `MAX_M = 4096` so
             // `q_a/kv_a/q_b/idx.*/o_proj` run ONCE per 4K chunk (4x fewer BF12 weight sweeps on TP=1!).
             q_lora_buf: dev.alloc_zeros::<u16>(MAX_M * cfg.q_lora_rank)?,
@@ -385,6 +409,8 @@ impl Glm53Scratch {
             idx_hw_bf16: dev.alloc_zeros::<u16>(MAX_M * 32)?,
             idx_hw_f32: dev.alloc_zeros::<f32>(MAX_M * 32)?,
             idx_scores: dev.alloc_zeros::<f32>(IDX_SUB_MAX * score_stride)?,
+            idx_mcta_vals: dev.alloc_zeros::<f32>(4 * 16 * 2048)?,
+            idx_mcta_ids: dev.alloc_zeros::<i32>(4 * 16 * 2048)?,
             sel_indices: dev.alloc_zeros::<i32>(mla_sub_m * SEL_STRIDE)?,
             sel_counts: dev.alloc_zeros::<i32>(mla_sub_m)?,
             mtp_sel_indices: dev.alloc_zeros::<i32>(mla_sub_m * SEL_STRIDE)?,
@@ -418,7 +444,14 @@ impl Glm53Scratch {
             moe_in_sc3: dev.alloc_zeros::<f32>(MAX_M * 8 * (h / 128))?,
             moe_g_raw: dev.alloc_zeros::<f32>((if cfg.pack_format.is_tfq5 { MAX_VERIFY_GLM53 } else { MAX_M }) * 8 * moe_i)?,
             moe_u_raw: dev.alloc_zeros::<f32>((if cfg.pack_format.is_tfq5 { MAX_VERIFY_GLM53 } else { MAX_M }) * 8 * moe_i)?,
-            moe_mid_h128: dev.alloc_zeros::<u16>((MAX_M * 8 * moe_i / 2).max(MAX_VERIFY_GLM53 * 8 * moe_i))?,
+            moe_mid_h128: dev.alloc_zeros::<u16>(
+                (if !cfg.pack_format.is_tfq5 && !cfg.pack_format.is_exl3 {
+                    MAX_M * 8 * moe_i
+                } else {
+                    MAX_M * 8 * moe_i / 2
+                })
+                .max(MAX_VERIFY_GLM53 * 8 * moe_i),
+            )?,
             moe_mid_sc: dev.alloc_zeros::<f32>(MAX_M * 8 * (moe_i / 128).max(1))?,
             moe_w2_raw: dev.alloc_zeros::<f32>((if cfg.pack_format.is_tfq5 { MAX_VERIFY_GLM53 } else { MAX_M }) * 8 * h)?,
             moe_sorted_pairs: dev.alloc_zeros::<i32>(MAX_M * 8)?,
@@ -428,7 +461,7 @@ impl Glm53Scratch {
             moe_tile_start: dev.alloc_zeros::<i32>(MAX_M * 8)?,
             moe_tile_len: dev.alloc_zeros::<i32>(MAX_M * 8)?,
             moe_ntiles: dev.alloc_zeros::<i32>(1)?,
-            mtp_concat: dev.alloc_zeros::<u16>(MAX_VERIFY_GLM53 * 2 * h)?,
+            mtp_concat: dev.alloc_zeros::<u16>(MAX_M * 2 * h)?,
             logits_local: dev.alloc_zeros::<u16>(MAX_VERIFY_GLM53 * v_loc)?,
             mtp_logits_local: dev.alloc_zeros::<u16>(MAX_VERIFY_GLM53 * v_loc)?,
             schema_words_dev: dev.alloc_zeros::<u32>(MAX_VERIFY_GLM53 * nw_schema)?,
@@ -438,6 +471,17 @@ impl Glm53Scratch {
             topk64_val: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53 * 64)?,
             topk64_idx: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53 * 64)?,
             sample_gather: dev.alloc_zeros::<f32>(shard.world * 2 * MAX_VERIFY_GLM53 * 64)?,
+            ban_rows_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53 * 8)?,
+            ban_tok_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53 * 8)?,
+            nuc_rows_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_probe_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_invt_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_gmax_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_thresh_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_bins_dev: dev.alloc_zeros::<f32>(MAX_VERIFY_GLM53 * 256)?,
+            nuc_cnt_dev: MappedBuf::alloc_zeros(dev, MAX_VERIFY_GLM53)?,
+            nuc_vals_dev: dev.alloc_zeros::<f32>(MAX_VERIFY_GLM53 * 2048)?,
+            nuc_ids_dev: dev.alloc_zeros::<i32>(MAX_VERIFY_GLM53 * 2048)?,
         })
     }
 }

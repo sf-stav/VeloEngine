@@ -62,6 +62,8 @@ pub struct ExpertMatrixSlice {
     pub sv_off: u32,
     /// Expected `XXH64` of this matrix's exact weight bytes (`seed = 0`).
     pub weight_xxh64: u64,
+    /// True when pre-sliced TP shard intentionally omitted XXH64 (`weight_xxh64 == 0`, validated by SHA-256).
+    pub skip_xxh64: bool,
 }
 
 /// Single 4 KiB-aligned `O_DIRECT` disk extent covering all matrices of one `(layer, expert)`.
@@ -152,6 +154,7 @@ struct RawTfp5Meta {
     r: u32,
     c: u32,
     rate_x2: u32,
+    flags: u32,
     sc_off: u32,
     su_off: u32,
     sv_off: u32,
@@ -171,6 +174,7 @@ impl RawTfp5Meta {
             r: r32(56),
             c: r32(60),
             rate_x2: r32(72),
+            flags: r32(76),
             sc_off: r32(80),
             su_off: r32(84),
             sv_off: r32(88),
@@ -548,6 +552,8 @@ impl Tfp5ExpertExtentTable {
                     su_off: m.su_off,
                     sv_off: m.sv_off,
                     weight_xxh64: m.weight_xxh64,
+                    skip_xxh64: m.weight_xxh64 == 0
+                        && (m.flags & crate::dsv41::weights::tfq5::io::TFP5_FLAG_TP_SLICED) != 0,
                 };
             }
             let aligned_len = aligned_len_u64 as u32;
@@ -619,6 +625,9 @@ impl Tfp5ExpertExtentTable {
             let slice = dst.as_slice();
             for mi in 0..ext.n_mats as usize {
                 let m = ext.mats[mi];
+                if m.skip_xxh64 {
+                    continue;
+                }
                 let b0 = m.buf_byte_off as usize;
                 let b1 = b0 + m.byte_len as usize;
                 let got = xxh64(&slice[b0..b1], 0);

@@ -37,6 +37,10 @@ struct DenseMeta {
     ntiles: usize,
     k: usize,
     n_valid: usize,
+    #[serde(default)]
+    wht16: bool,
+    #[serde(default)]
+    tensor_gs: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +136,8 @@ struct BlockMeta {
 #[derive(Serialize, Deserialize)]
 struct MtpMeta {
     linear: DenseMeta,
+    #[serde(default)]
+    fc_3tap: Option<DenseMeta>,
     dsa: DsaMeta,
     has_shortcut_pre_norm: bool,
     moe: ShortcutMoeMeta,
@@ -161,6 +167,8 @@ fn dense_meta(d: &NemoChonkDenseDev) -> DenseMeta {
             ntiles: *ntiles,
             k: *k,
             n_valid: *n_valid,
+            wht16: false,
+            tensor_gs: 0.0,
         },
         NemoChonkDenseDev::Bf16B32 {
             ntiles, k, n_valid, ..
@@ -170,6 +178,8 @@ fn dense_meta(d: &NemoChonkDenseDev) -> DenseMeta {
             ntiles: *ntiles,
             k: *k,
             n_valid: *n_valid,
+            wht16: false,
+            tensor_gs: 0.0,
         },
         NemoChonkDenseDev::Bf16 { k, n_valid, .. } => DenseMeta {
             kind: DenseKind::Bf16,
@@ -177,6 +187,8 @@ fn dense_meta(d: &NemoChonkDenseDev) -> DenseMeta {
             ntiles: 0,
             k: *k,
             n_valid: *n_valid,
+            wht16: false,
+            tensor_gs: 0.0,
         },
         NemoChonkDenseDev::Mxfp8 {
             ntiles, k, n_valid, ..
@@ -186,15 +198,24 @@ fn dense_meta(d: &NemoChonkDenseDev) -> DenseMeta {
             ntiles: *ntiles,
             k: *k,
             n_valid: *n_valid,
+            wht16: false,
+            tensor_gs: 0.0,
         },
         NemoChonkDenseDev::Nvfp4 {
-            ntiles, k, n_valid, ..
+            ntiles,
+            k,
+            n_valid,
+            wht16,
+            tensor_gs,
+            ..
         } => DenseMeta {
             kind: DenseKind::Nvfp4,
             e_base: 0,
             ntiles: *ntiles,
             k: *k,
             n_valid: *n_valid,
+            wht16: *wht16,
+            tensor_gs: *tensor_gs,
         },
     }
 }
@@ -270,6 +291,7 @@ fn read_dense(
                 ntiles: m.ntiles,
                 k: m.k,
                 n_valid: m.n_valid,
+                lt_cache: None,
             })
         }
         DenseKind::Nvfp4 => {
@@ -281,6 +303,9 @@ fn read_dense(
                 ntiles: m.ntiles,
                 k: m.k,
                 n_valid: m.n_valid,
+                wht16: m.wht16,
+                tensor_gs: m.tensor_gs,
+                lt_cache: None,
             })
         }
     }
@@ -450,10 +475,7 @@ fn write_moe(wr: &mut StageWriter, dev: &Arc<CudaDevice>, m: &ShortcutMoeDev) ->
             }
             if let Some(wc) = w2_col {
                 wc.w2_col.write_stage(wr, dev)?;
-                wr.write_slice(dev, &wc.s2_base)?;
-                wr.write_slice(dev, &wc.s2_q2)?;
-                wr.write_slice(dev, &wc.s2_esc_off)?;
-                wr.write_slice(dev, &wc.s2_esc_kv)?;
+                wr.write_slice(dev, &wc.s2_raw)?;
             }
             if let Some(bp) = w1_bp {
                 bp.p32.write_stage(wr, dev)?;
@@ -522,10 +544,7 @@ fn read_moe(
             let w2_col = if *has_w2_col {
                 Some(Mxfp4W2ColDev {
                     w2_col: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
-                    s2_base: rd.next_slice::<u8>(dev)?,
-                    s2_q2: rd.next_slice::<u8>(dev)?,
-                    s2_esc_off: rd.next_slice::<i32>(dev)?,
-                    s2_esc_kv: rd.next_slice::<u64>(dev)?,
+                    s2_raw: rd.next_slice::<u8>(dev)?,
                 })
             } else {
                 None
@@ -631,12 +650,14 @@ pub fn stage_fingerprint(
         format!("_pr{}_{h:016x}", cfg.moe.pruned_block_widths.len())
     };
     let pol = super::weights::resolve_col_sparse_policy(cfg, shard, dense_dtype, enable_mtp);
-    let fr_suffix = match super::weights::resolve_nemochonk_fr_vocab(cfg.vocab_size) {
-        Some((_, h)) => format!("_fr{h:016x}"),
-        None => String::new(),
+    let fr_suffix = if crate::numerics::numerics_bitwise() || cfg.vocab_size <= super::weights::NC_FR_VOCAB_TARGET {
+        String::new()
+    } else {
+        let (_, h) = super::weights::build_tekken_fr_rows(super::weights::NC_FR_VOCAB_TARGET, cfg.vocab_size);
+        format!("_fr{h:016x}")
     };
     let tag = format!(
-        "nc_v5_{}_{}_mir{}_mtp{}_{}_{}_dw{}_mw{}_bp{}_al{}{}{}",
+        "nc_v7_{}_{}_mir{}_mtp{}_{}_{}_dw{}_mw{}_md{}_bp{}_al{}{}{}",
         cfg.pack_kind.as_str(),
         shard.moe_layout.as_str(),
         u8::from(shard.ep_mirror),
@@ -644,7 +665,8 @@ pub fn stage_fingerprint(
         dense_dtype.as_str(),
         mtp_prec.as_str(),
         u8::from(pol.dense_w2_col),
-        u8::from(pol.moe_w2_col),
+        if pol.moe_w2_col { 2u8 } else { 0u8 },
+        u8::from(pol.moe_w2_dual),
         u8::from(pol.moe_w1_bp),
         u8::from(pol.alive_mask),
         pruned_suffix,
@@ -760,6 +782,10 @@ pub fn try_load(
             let norm_e = rd.next_slice::<u16>(dev)?;
             let norm_h = rd.next_slice::<u16>(dev)?;
             let linear = read_dense(&mut rd, dev, vmm.as_ref(), &mtm.linear)?;
+            let fc_3tap = match mtm.fc_3tap {
+                Some(ref d) => Some(read_dense(&mut rd, dev, vmm.as_ref(), d)?),
+                None => None,
+            };
             let attention_norm = rd.next_slice::<u16>(dev)?;
             let dsa = read_dsa(&mut rd, dev, vmm.as_ref(), &mtm.dsa)?;
             let ffn_norm = rd.next_slice::<u16>(dev)?;
@@ -774,6 +800,7 @@ pub fn try_load(
                 norm_e,
                 norm_h,
                 linear,
+                fc_3tap,
                 attention_norm,
                 dsa,
                 ffn_norm,
@@ -887,6 +914,7 @@ pub fn save(
         .collect();
     let mtp_meta = model.mtp.as_ref().map(|mt| MtpMeta {
         linear: dense_meta(&mt.linear),
+        fc_3tap: mt.fc_3tap.as_ref().map(dense_meta),
         dsa: dsa_meta(&mt.dsa),
         has_shortcut_pre_norm: mt.shortcut_pre_norm.is_some(),
         moe: moe_meta(&mt.moe),
@@ -978,10 +1006,7 @@ fn plan_moe(lens: &mut Vec<usize>, m: &ShortcutMoeDev) {
             }
             if let Some(wc) = w2_col {
                 push_wb(lens, &wc.w2_col);
-                push_slice(lens, &wc.s2_base);
-                push_slice(lens, &wc.s2_q2);
-                push_slice(lens, &wc.s2_esc_off);
-                push_slice(lens, &wc.s2_esc_kv);
+                push_slice(lens, &wc.s2_raw);
             }
             if let Some(bp) = w1_bp {
                 push_wb(lens, &bp.p32);
@@ -1074,6 +1099,9 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
         push_slice(&mut lens, &mt.norm_e);
         push_slice(&mut lens, &mt.norm_h);
         plan_dense(&mut lens, &mt.linear);
+        if let Some(ref fc3) = mt.fc_3tap {
+            plan_dense(&mut lens, fc3);
+        }
         push_slice(&mut lens, &mt.attention_norm);
         plan_dsa(&mut lens, &mt.dsa);
         push_slice(&mut lens, &mt.ffn_norm);
@@ -1156,6 +1184,9 @@ fn plan_blob_lens(model: &NemoChonkModelDev) -> Vec<usize> {
         wr.write_slice(dev, &mt.norm_e)?;
         wr.write_slice(dev, &mt.norm_h)?;
         write_dense(&mut wr, dev, &mt.linear)?;
+        if let Some(ref fc3) = mt.fc_3tap {
+            write_dense(&mut wr, dev, fc3)?;
+        }
         wr.write_slice(dev, &mt.attention_norm)?;
         write_dsa(&mut wr, dev, &mt.dsa)?;
         wr.write_slice(dev, &mt.ffn_norm)?;

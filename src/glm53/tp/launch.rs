@@ -1,5 +1,5 @@
 //! `glm53::tp::launch` — Head & peer node bring-up for Velo-Fabric GLM-5.3 & GLM-5.3-Flash
-//! (`TP2 / TP4 / TP8`), plus the peer lockstep replay loop (`tpc.exl3_mode.starts_with("glm53-")`).
+//! (`TP2 / TP3 / TP4 / TP6 / TP8`), plus the peer lockstep replay loop (`tpc.exl3_mode.starts_with("glm53-")`).
 
 use super::shard::Glm53Shard;
 use super::ship::SUPPORTED_WORLDS;
@@ -58,7 +58,7 @@ pub fn boot_head(
 ) -> Result<HeadBoot> {
     ensure!(
         SUPPORTED_WORLDS.contains(&world),
-        "GLM-5.3 TP supports --tp 2, 4, or 8 (got {world})"
+        "GLM-5.3 TP supports --tp 2, 3, 4, 6, or 8 (got {world})"
     );
     let dir_abs: PathBuf =
         std::fs::canonicalize(model_dir).with_context(|| format!("--model-dir {}", model_dir.display()))?;
@@ -341,6 +341,14 @@ fn node_loop(
     crate::net::pin_thread(5);
 
     let mut snaps: HashMap<u64, (KvSnapshot, Option<DrafterKvSnapshot>)> = HashMap::new();
+    let mut host_snaps: HashMap<
+        u64,
+        (
+            crate::glm53::serve::tier_pool::HostGlm53Meta,
+            std::sync::Arc<crate::moe_tier::slab::PinnedHostBuf>,
+        ),
+    > = HashMap::new();
+    let mut tier_stager: Option<crate::glm53::serve::tier_pool::Glm53StagerCtx> = None;
 
     loop {
         let op: TpOp = match crate::cluster::recv_json(stream) {
@@ -379,6 +387,7 @@ fn node_loop(
                 vis_pos_map,
                 compute_last_logits,
                 want_taps,
+                prime_mtp,
             } => {
                 let taps = if want_taps {
                     drafter_bundle.as_ref().map(|(d, dw, _)| TapRequest {
@@ -396,7 +405,11 @@ fn node_loop(
                     vis_pos_map.as_deref(),
                     compute_last_logits,
                     taps,
+                    prime_mtp,
                 )?;
+            }
+            TpOp::PrimeMtpBridge { slot_idx, tok_id } => {
+                eng.prime_mtp_bridge_tok(&mut slots[slot_idx], sc, tok_id)?;
             }
             TpOp::DecodeOrVerify {
                 slot_idx,
@@ -535,6 +548,53 @@ fn node_loop(
                 };
                 let _ = eng.gather_log_softmax_stats(sc, lptr, rows, &probe_ids)?;
             }
+            TpOp::BanTokens { is_mtp, rows, tok_ids } => {
+                let lptr = if is_mtp {
+                    dp(&sc.mtp_logits_local)
+                } else {
+                    dp(&sc.logits_local)
+                };
+                eng.ban_tokens_rows(sc, lptr, &rows, &tok_ids)?;
+            }
+            TpOp::LogSoftmaxStatsTemp {
+                is_mtp,
+                row_ids,
+                probe_ids,
+                inv_temps,
+            } => {
+                let lptr = if is_mtp {
+                    dp(&sc.mtp_logits_local)
+                } else {
+                    dp(&sc.logits_local)
+                };
+                let _ = eng.gather_log_softmax_stats_temp(sc, lptr, &row_ids, &probe_ids, &inv_temps)?;
+            }
+            TpOp::NucleusBins {
+                is_mtp,
+                row_ids,
+                gmax,
+                inv_temps,
+            } => {
+                let lptr = if is_mtp {
+                    dp(&sc.mtp_logits_local)
+                } else {
+                    dp(&sc.logits_local)
+                };
+                let _ = eng.compute_nucleus_bins_rows(sc, lptr, &row_ids, &gmax, &inv_temps)?;
+            }
+            TpOp::NucleusCollect {
+                is_mtp,
+                row_ids,
+                thresh,
+            } => {
+                let lptr = if is_mtp {
+                    dp(&sc.mtp_logits_local)
+                } else {
+                    dp(&sc.logits_local)
+                };
+                let local = eng.collect_nucleus_above_thresh_local(sc, lptr, &row_ids, &thresh)?;
+                crate::cluster::send_json(stream, &local)?;
+            }
             TpOp::DrafterInject {
                 slot_idx,
                 pos_start,
@@ -548,10 +608,29 @@ fn node_loop(
                     d.inject_ctx_slice(dw, &mut dslots[slot_idx], &eng.xport, pos_start, tap_row_off, m)?;
                 }
             }
+            TpOp::DrafterInjectBatch { items } => {
+                if let Some((d, dw, dslots)) = drafter_bundle.as_mut() {
+                    inject_drafter_batch_on_node(d, dw, dslots, &eng.xport, sc, &items)?;
+                }
+            }
+            TpOp::CommitAndInjectBatch {
+                rollback_items,
+                inject_items,
+            } => {
+                if !rollback_items.is_empty() {
+                    eng.rollback_batch(slots, sc, &rollback_items)?;
+                }
+                if !inject_items.is_empty() {
+                    if let Some((d, dw, dslots)) = drafter_bundle.as_mut() {
+                        inject_drafter_batch_on_node(d, dw, dslots, &eng.xport, sc, &inject_items)?;
+                    }
+                }
+            }
             TpOp::DrafterPropose {
                 slot_idx,
                 anchor_token,
                 need_top20,
+                oov_tokens,
             } => {
                 if let Some((d, dw, dslots)) = drafter_bundle.as_mut() {
                     let _ = d.propose_ex(
@@ -568,6 +647,7 @@ fn node_loop(
                         0,
                         0,
                         need_top20,
+                        &oov_tokens,
                     )?;
                 }
             }
@@ -614,6 +694,54 @@ fn node_loop(
                 let _ = eng.kernels.sync();
                 snaps.remove(&key);
             }
+            TpOp::HostOffloadPrefix { key } => {
+                if let Some((snap, dsnap)) = snaps.get(&key) {
+                    if tier_stager.is_none() {
+                        tier_stager = Some(crate::glm53::serve::tier_pool::new_glm53_stager(&eng.dev)?);
+                    }
+                    let st = tier_stager.as_mut().unwrap();
+                    let (meta, slab) = crate::glm53::serve::tier_pool::offload_snapshot_to_host(
+                        &eng.dev,
+                        eng.kernels,
+                        st,
+                        snap,
+                        dsnap.as_ref(),
+                    )?;
+                    host_snaps.insert(key, (meta, slab));
+                }
+            }
+            TpOp::HostEvictPrefix { key } => {
+                host_snaps.remove(&key);
+            }
+            TpOp::RestoreHostPrefix { key } => {
+                if !snaps.contains_key(&key) {
+                    if let Some((meta, slab)) = host_snaps.get(&key) {
+                        if tier_stager.is_none() {
+                            tier_stager = Some(crate::glm53::serve::tier_pool::new_glm53_stager(&eng.dev)?);
+                        }
+                        let st = tier_stager.as_mut().unwrap();
+                        let restored = crate::glm53::serve::tier_pool::restore_snapshot_from_host(
+                            &eng.dev,
+                            eng.kernels,
+                            st,
+                            meta,
+                            slab,
+                        )?;
+                        snaps.insert(key, restored);
+                    }
+                }
+            }
+            TpOp::KeepLivePrefix { slot_idx, seq_len } => {
+                eng.flush_kda_journal(&mut slots[slot_idx], sc)?;
+                slots[slot_idx].seq_len = seq_len;
+                slots[slot_idx].mtp_seq_len = slots[slot_idx].mtp_seq_len.min(seq_len);
+                if let Some((_, _, dslots)) = drafter_bundle.as_mut() {
+                    let ds = &mut dslots[slot_idx];
+                    ds.ctx_len = ds.ctx_len.min(seq_len);
+                    ds.hd_committed_pos = ds.hd_committed_pos.min(seq_len);
+                    ds.hd_q_total = 0;
+                }
+            }
             TpOp::VmmBootAgree { digest } => {
                 let local = vmm_pool.map_or(0, |p| p.boot_digest());
                 ensure!(
@@ -632,6 +760,32 @@ fn node_loop(
                         }
                         pool.privatize_past(slot_idx, keep, st)?;
                         pool.ensure(slot_idx, want)?;
+                    }
+                }
+            }
+            TpOp::PrecaptureGraphs {
+                slot_idx,
+                mtp_on,
+                want_taps,
+                want_vmm_pages,
+            } => {
+                if let Some(pool) = vmm_pool {
+                    if pool.is_lazy() && want_vmm_pages > 0 {
+                        pool.ensure(slot_idx, want_vmm_pages)?;
+                    }
+                }
+                let taps = if want_taps {
+                    drafter_bundle.as_ref().map(|(d, dw, _)| TapRequest {
+                        layer_ids: &d.weights.cfg.tap_layer_ids,
+                        dst_ptr: dp(&dw.taps_bf16),
+                    })
+                } else {
+                    None
+                };
+                eng.precapture_decode_graphs(&mut slots[slot_idx], sc, mtp_on, taps)?;
+                if let Some(pool) = vmm_pool {
+                    if pool.is_lazy() && want_vmm_pages > 0 {
+                        let _ = pool.truncate(slot_idx, 0, eng.kernels.stream)?;
                     }
                 }
             }
@@ -670,8 +824,30 @@ fn node_loop(
                     }
                 }
             }
+            TpOp::Park => {
+                eng.kernels.sync()?;
+                crate::l2_pin::set_persisting_l2_phase(&eng.dev, false);
+                crate::uma_mem::trim(&eng.dev);
+                crate::uma_mem::trim_host();
+            }
             TpOp::Shutdown => return Ok(()),
         }
         eng.xport.check("node_loop")?;
     }
+}
+
+fn inject_drafter_batch_on_node(
+    d: &mut crate::glm53::drafter::Glm53Drafter,
+    dw: &mut crate::glm53::drafter::DrafterWorkspace,
+    dslots: &mut [crate::glm53::drafter::DrafterKvSlot],
+    xport: &crate::glm53::tp::xport::Glm53Xport,
+    sc: &mut crate::glm53::model::scratch::Glm53Scratch,
+    items: &[crate::glm53::drafter::DrafterBatchInjectItem],
+) -> Result<()> {
+    for &it in items {
+        if it.m == 1 && it.tap_row_off == 0 && it.pos_start + 1 > dslots[it.slot_idx].hd_committed_pos {
+            d.commit_hidraft_page_scores(dw, &mut dslots[it.slot_idx], sc, &[0], it.pos_start + 1)?;
+        }
+    }
+    d.inject_ctx_batch(dw, dslots, xport, items)
 }

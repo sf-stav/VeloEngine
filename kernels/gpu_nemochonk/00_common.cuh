@@ -591,6 +591,47 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_bf16_add_inplace(
     dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
 }
 
+// Pack `[M, D]` BF16 hidden tap into `[M, 3, D]` slot `tap_slot` (`0, 1, 2`) with unit-weight
+// RMSNorm (`eps`, FP32 accumulation, RN BF16) for 3-tap residual MTP fusion.
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void nemochonk_mtp3t_pack_unit_rmsnorm(
+        const __nv_bfloat16* __restrict__ src,
+        __nv_bfloat16* __restrict__ dst,
+        int M, int D, int tap_slot, float eps) {
+    NC_PDL_ENTRY();
+    const int row = (int)blockIdx.x;
+    if (row >= M) return;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* srow = src + (size_t)row * (size_t)D;
+    __nv_bfloat16* drow = dst + ((size_t)row * 3u + (size_t)tap_slot) * (size_t)D;
+    float sq = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        const float v = __bfloat162float(srow[d]);
+        sq = fmaf(v, v, sq);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    }
+    __shared__ float s_w[8];
+    __shared__ float s_inv;
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        s_inv = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int d = tid; d < D; d += 256) {
+        drow[d] = __float2bfloat16_rn(__bfloat162float(srow[d]) * inv);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void nemochonk_bf16_to_f32(
         const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int N) {
     NC_PDL_ENTRY();

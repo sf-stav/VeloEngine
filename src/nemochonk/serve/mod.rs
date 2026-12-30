@@ -111,8 +111,16 @@ pub struct Setup {
     pub max_batch: usize,
     pub max_seq_len: usize,
     pub kv_dtype: NemoChonkKvDtype,
+    pub speed_profile: crate::nemochonk::config::NemoChonkSpeedProfile,
+    pub gdp_state_fp16: bool,
+    pub prefill_quant: bool,
+    pub moe_k_min: usize,
+    pub relu2_tau: f32,
+    pub dsa_idx_u8: bool,
+    pub global_sam_on: bool,
     pub dense_dtype: NemoChonkDenseDtype,
     pub mtp_prec: NemoChonkMtpPrec,
+    pub mtp_patch: Option<PathBuf>,
     pub moe_layout: NemoChonkMoeLayout,
     pub ep_mirror: bool,
     pub kv_parallel: String,
@@ -176,11 +184,22 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         _ => NemoChonkKvDtype::Fp8,
     };
 
+    let speed_profile = crate::nemochonk::config::NemoChonkSpeedProfile::from_args(args)?;
+    let gdp_state_fp16 = speed_profile.gdp_state_fp16_from_args(args);
+    let prefill_quant = speed_profile.prefill_quant_from_args(args);
+    let moe_k_min = speed_profile.moe_k_min_from_args(args);
+    let relu2_tau = speed_profile.relu2_tau_from_args(args);
+    let dsa_idx_u8 = speed_profile.dsa_idx_u8_from_args(args);
+    let global_sam_on = crate::nemochonk::config::NemoChonkSpeedProfile::global_sam_from_args(args);
     let dense_raw = arg("--dense-dtype")
         .or_else(|| crate::opts::lookup("dense-dtype").and_then(crate::opts::get));
     let dense_dtype = match dense_raw.as_deref() {
         Some(s) if !s.eq_ignore_ascii_case("auto") => NemoChonkDenseDtype::parse(s)?,
-        _ => NemoChonkDenseDtype::Bf12,
+        _ => match speed_profile {
+            crate::nemochonk::config::NemoChonkSpeedProfile::Exact => NemoChonkDenseDtype::Bf12,
+            crate::nemochonk::config::NemoChonkSpeedProfile::Balanced
+            | crate::nemochonk::config::NemoChonkSpeedProfile::Max => NemoChonkDenseDtype::Balanced,
+        },
     };
     let mtp_prec_raw = arg("--mtp-prec")
         .or_else(|| crate::opts::lookup("mtp-prec").and_then(crate::opts::get))
@@ -190,6 +209,11 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         Some(s) if !s.eq_ignore_ascii_case("auto") => NemoChonkMtpPrec::parse(s)?,
         _ => NemoChonkMtpPrec::Auto,
     };
+    let mtp_patch = arg("--mtp-patch")
+        .or_else(|| crate::opts::lookup("mtp-patch").and_then(crate::opts::get))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "unset")
+        .map(PathBuf::from);
     let moe_layout_raw = arg("--moe-layout")
         .or_else(|| crate::opts::lookup("moe-layout").and_then(crate::opts::get));
     let moe_layout = NemoChonkMoeLayout::parse(moe_layout_raw.as_deref());
@@ -271,7 +295,9 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         Some(v) => v.parse::<usize>().ok().map(|n| n.clamp(2, 16)),
     };
     let df2_tree_beam = 3usize;
-    let mtp_on = spec_enabled && draft_dir.is_none() && cfg.mtp.is_some();
+    let mtp_on = spec_enabled
+        && cfg.mtp.is_some()
+        && !matches!(spec_src.as_str(), "dflash2" | "df2");
     let default_depth = cfg.mtp.as_ref().map_or(3, |m| m.depth.max(7).clamp(1, 7));
     let mtp_depth = arg("--mtp-depth")
         .and_then(|s| s.parse::<usize>().ok())
@@ -359,8 +385,16 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
         max_batch,
         max_seq_len,
         kv_dtype,
+        speed_profile,
+        gdp_state_fp16,
+        prefill_quant,
+        moe_k_min,
+        relu2_tau,
+        dsa_idx_u8,
+        global_sam_on,
         dense_dtype,
         mtp_prec,
+        mtp_patch,
         moe_layout,
         ep_mirror,
         kv_parallel,
@@ -402,6 +436,8 @@ pub(super) fn hash_prefix_tokens(ids: &[u32]) -> u64 {
 
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let su = setup(args, model_dir)?;
+    NemoChonkKernels::set_global_runtime_profile(su.gdp_state_fp16, su.prefill_quant);
+    NemoChonkKernels::set_global_max_profile_knobs(su.moe_k_min, su.relu2_tau, su.dsa_idx_u8);
     crate::dispatch_assert::init_from_opts();
     debug_assert!(crate::elastic_pool::supports_family("nemochonk"));
     let (sched_pol, chunk_mode) = crate::kelly_sched::set_from_args(args)?;
@@ -409,12 +445,28 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         "nemochonk",
         su.tp,
         vec![
+            crate::family_defaults::resolved("speed-profile", su.speed_profile.as_str()),
             crate::family_defaults::resolved("kv-cache", su.kv_dtype.as_str()),
             crate::family_defaults::resolved("dense-dtype", su.dense_dtype.as_str()),
+            crate::family_defaults::resolved("gdp-state", if su.gdp_state_fp16 { "fp16" } else { "fp32" }),
+            crate::family_defaults::resolved("prefill-dtype", if su.prefill_quant { "quant" } else { "bf16" }),
+            crate::family_defaults::resolved("moe-k-min", &su.moe_k_min.to_string()),
+            crate::family_defaults::resolved("dsa-idx-u8", if su.dsa_idx_u8 { "on" } else { "off" }),
+            crate::family_defaults::resolved("global-sam", if su.global_sam_on { "on" } else { "off" }),
             crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
             crate::family_defaults::resolved("mtp-depth", &su.mtp_depth.to_string()),
         ],
     );
+    crate::boot_report::notice(&format!(
+        "nemochonk --speed-profile {} (dense={}, gdp-state={}, prefill-dtype={}, moe-k-min={}, dsa-idx-u8={}, global-sam={})",
+        su.speed_profile.as_str(),
+        su.dense_dtype.as_str(),
+        if su.gdp_state_fp16 { "fp16" } else { "fp32" },
+        if su.prefill_quant { "quant" } else { "bf16" },
+        su.moe_k_min,
+        if su.dsa_idx_u8 { "on" } else { "off" },
+        if su.global_sam_on { "on" } else { "off" },
+    ));
     crate::boot_report::notice(&format!(
         "--scheduler {sched_pol:?} --chunked-prefill {chunk_mode:?}: Kelly-Stall admission + Sarathi chunking active"
     ));
@@ -422,7 +474,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let dir = Path::new(model_dir);
     let tok = Arc::new(TekkenTokenizer::from_dir(dir)?);
 
-    let (dev, model, xport, mut tp_coord, df2_loaded) = if su.tp >= 2 {
+    let (dev, mut model, xport, mut tp_coord, df2_loaded) = if su.tp >= 2 {
         let boot = boot_head(
             args,
             dir,
@@ -430,6 +482,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             su.mtp_on,
             su.dense_dtype,
             su.mtp_prec,
+            su.mtp_patch.as_deref(),
             su.moe_layout,
             su.ep_mirror,
             su.draft_dir.as_deref(),
@@ -449,6 +502,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         let mut model = NemoChonkModelDev::load_staged_with_mtp_prec(
             &dev, dir, &cfg, &shard, su.dense_dtype, su.mtp_prec, su.mtp_on,
         )?;
+        model.refresh_draft_head_for_opt(&dev, dir)?;
+        if let Some(pp) = su.mtp_patch.as_deref() {
+            model.apply_mtp_patch(&dev, pp, su.dense_dtype, su.mtp_prec)?;
+        }
         let df2_opt = if let Some(dd) = su.draft_dir.as_deref() {
             model.ensure_draft_head(&dev, dir)?;
             Some(NemoChonkDFlash2::load(
@@ -499,6 +556,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         su.max_seq_len,
         helix_world,
     )?;
+    scratch.ensure_mtp_3tap(&dev, &model)?;
     scratch.init_output_cs(kernels, &model)?;
     let mut df2_bundle: Option<(NemoChonkDFlash2, Df2Work, Vec<Option<Df2Lane>>)> = match df2_loaded {
         Some(df2) => {
@@ -521,6 +579,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         helix_world,
     )?;
     crate::memwatch::phase("nemochonk:kv");
+    model.prepack_cublaslt_weights(kernels)?;
     seq_slots[0].apply_l2_pin(&dev, kernels);
     if let Some(c) = tp_coord.as_mut() {
         let digest = vmm_pool.as_ref().map_or(0, |p| p.boot_digest());
@@ -557,14 +616,23 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let copy_prefill_on = su.copy_prefill_on;
     let copy_prefill_max_rows = su.copy_prefill_max_rows;
     let suffix_on = su.suffix_on;
+    let global_sam_on = su.global_sam_on;
     let history_drafts_on = su.history_drafts_on;
     let prefix_on = su.prefix_on;
     let df2_full_head = su.df2_full_head;
+    let has_mtp_3tap = model.has_mtp_3tap();
     let has_df2_boot = df2_bundle.is_some();
     let df2_block_boot = df2_bundle.as_ref().map_or(su.df2_block.unwrap_or(16), |(d, _, _)| d.block);
     let df2_tree_nodes = if let Some((d, _, _)) = df2_bundle.as_ref() {
         su.df2_tree.unwrap_or_else(|| {
-            if d.cfg.selector_top_k >= 32 && d.use_cand_sel { 8 } else { 0 }
+            // DWarp-v2.5 (v25=true, ub_scales+prot) and shorter-block candidate-selector drafters
+            // win with an 8-node tree (+12% C1 / +26% acc/round verified on silicon); non-v25
+            // block-16 diffusion drafters use adaptive linear chains unless --df2-tree is set.
+            if (d.v25.is_some() || d.block < 16) && d.cfg.selector_top_k >= 32 && d.use_cand_sel {
+                8
+            } else {
+                0
+            }
         })
     } else {
         0
@@ -630,29 +698,33 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 14u64 << 30,
                 12u64 << 30,
             );
-            if crate::memwatch::is_integrated_uma()
-                && crate::opts::lookup("prefix-pool-gb").and_then(crate::opts::get).is_none()
-            {
-                let uma_cap = crate::prefix_pool::auto_cap_uma_bytes(
-                    pfx_cap,
-                    crate::memwatch::mem_available_bytes(),
-                    crate::memwatch::watchdog_floor_bytes(),
-                    crate::prefix_pool::UMA_PRESSURE_MARGIN_BYTES + (2u64 << 30),
-                );
-                if uma_cap < pfx_cap {
+            if prefix_on && pfx_cap > 0 {
+                let gib = 1024.0 * 1024.0 * 1024.0;
+                if crate::memwatch::is_integrated_uma() {
+                    let uma_cap = crate::prefix_pool::auto_cap_uma_bytes_live(pfx_cap, 2u64 << 30);
+                    let floor_b = crate::prefix_pool::uma_effective_floor_bytes_live();
+                    if uma_cap < pfx_cap {
+                        crate::boot_report::notice(&format!(
+                            "nemochonk Tier-1 UMA prefix pool auto-capped to {:.1} GiB for host headroom \
+                             (eviction floor {:.1} GiB MemAvailable; override with --prefix-pool-gb N or --prefix-pool-floor-gb G)",
+                            uma_cap as f64 / gib,
+                            floor_b as f64 / gib,
+                        ));
+                        pfx_cap = uma_cap;
+                    } else {
+                        crate::boot_report::notice(&format!(
+                            "nemochonk Tier-1 UMA prefix pool: {:.1} GiB \
+                             (eviction floor {:.1} GiB MemAvailable via --prefix-pool-floor-gb / --mem-watchdog-gb)",
+                            pfx_cap as f64 / gib,
+                            floor_b as f64 / gib,
+                        ));
+                    }
+                } else if crate::opts::lookup("prefix-pool-gb").and_then(crate::opts::get).is_none() {
                     crate::boot_report::notice(&format!(
-                        "nemochonk Tier-1 UMA prefix pool auto-capped to {:.1} GiB for host headroom",
-                        uma_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "nemochonk Tier-1 GPU prefix pool auto-capped to {:.1} GiB for discrete VRAM headroom",
+                        pfx_cap as f64 / gib,
                     ));
-                    pfx_cap = uma_cap;
                 }
-            } else if !crate::memwatch::is_integrated_uma()
-                && crate::opts::lookup("prefix-pool-gb").and_then(crate::opts::get).is_none()
-            {
-                crate::boot_report::notice(&format!(
-                    "nemochonk Tier-1 GPU prefix pool auto-capped to {:.1} GiB for discrete VRAM headroom",
-                    pfx_cap as f64 / (1024.0 * 1024.0 * 1024.0),
-                ));
             }
             let mut prefix_pool: crate::prefix_pool::Pool<(u64, u64, NemoChonkKvSnapshot)> =
                 crate::prefix_pool::Pool::new(pfx_cap);
@@ -671,6 +743,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             let spec_lanes_mode = self::policy::SpecLanesMode::from_cli();
             let spec_policy = self::policy::SpecPolicy::new(40.0, 2.2, 1.5);
             let int_tbl = self::int_draft::NcAsciiIntTable::build(&tok_worker);
+
+            let mut global_sam = global_sam_on.then(|| crate::suffix_draft::SuffixAutomaton::new(131_072));
 
             let mut ctx = WorkerCtx {
                 dev: &dev,
@@ -692,6 +766,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 prefix_pool: &mut prefix_pool,
                 tier: &mut tier,
                 copy_rec: &mut copy_rec,
+                global_sam: &mut global_sam,
                 reprobe_cfg: &reprobe_cfg,
                 reprobe_on,
                 engine_ema_plain: 0.0,
@@ -734,7 +809,20 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let spec_label = if has_df2_boot {
+    let mtp_tag = if has_mtp_3tap { "mtp3t" } else { "mtp" };
+    let spec_label = if has_df2_boot && su.mtp_on {
+        let df_part = if df2_tree_nodes >= 2 {
+            format!("dflash2(b={df2_block_boot},tree={df2_tree_nodes}x{df2_tree_beam})")
+        } else {
+            format!("dflash2(b={df2_block_boot})")
+        };
+        let mtp_part = if su.mtp_depth_dynamic {
+            format!("{mtp_tag}1-{}(dyn)", su.mtp_depth)
+        } else {
+            format!("{mtp_tag}{}", su.mtp_depth)
+        };
+        format!("hybrid({df_part}+{mtp_part})+block-verify+copy+suffix")
+    } else if has_df2_boot {
         if df2_tree_nodes >= 2 {
             format!("dflash2(b={df2_block_boot},tree={df2_tree_nodes}x{df2_tree_beam})+block-verify+copy+suffix")
         } else {
@@ -742,9 +830,9 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         }
     } else if su.mtp_on {
         if su.mtp_depth_dynamic {
-            format!("mtp1-{}(dyn)+block-verify+copy+suffix", su.mtp_depth)
+            format!("{mtp_tag}1-{}(dyn)+block-verify+copy+suffix", su.mtp_depth)
         } else {
-            format!("mtp{}+block-verify+copy+suffix", su.mtp_depth)
+            format!("{mtp_tag}{}+block-verify+copy+suffix", su.mtp_depth)
         }
     } else if su.copy_on {
         "copy+suffix".to_string()

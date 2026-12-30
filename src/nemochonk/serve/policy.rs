@@ -253,6 +253,18 @@ impl SpecPolicy {
         }
     }
 
+    #[inline]
+    fn arm_bucket(busy_lanes: usize) -> usize {
+        let bl = busy_lanes.clamp(1, 32);
+        if bl <= 8 {
+            bl
+        } else if bl <= 12 {
+            10
+        } else {
+            14
+        }
+    }
+
     pub fn observe_arm(
         &mut self,
         arm: usize,
@@ -264,7 +276,7 @@ impl SpecPolicy {
         if wall_ms <= 0.05 {
             return;
         }
-        let bl = busy_lanes.clamp(1, 32);
+        let bl = Self::arm_bucket(busy_lanes);
         let gi = usize::from(is_greedy);
         let tok_ms = (delivered_tokens as f64) / wall_ms;
         let prev = self.arm_rate[bl][gi][arm];
@@ -280,36 +292,40 @@ impl SpecPolicy {
     }
 
     /// Decide whether concurrent step at `busy_lanes` uses speculation (`true`) or plain batched
-    /// `1`-tok/lane (`false`), keeping `<= 8` lanes always speculative and probing/switching at
-    /// high concurrency (`>= 9`) with hysteresis (`S-C4XOVER`).
+    /// `1`-tok/lane (`false`), keeping `<= 8` lanes always speculative, `>= 16` always plain
+    /// single-read batched (`M <= 32`), and probing `9..=15` in 2 coarse buckets (`S-C4XOVER`).
     pub fn should_speculate_batched(
         &mut self,
         busy_lanes: usize,
         is_greedy: bool,
         mode: SpecLanesMode,
     ) -> bool {
-        let bl = busy_lanes.clamp(1, 32);
+        let bl_raw = busy_lanes.clamp(1, 32);
         match mode {
-            SpecLanesMode::Cap(cap) => bl <= cap,
+            SpecLanesMode::Cap(cap) => bl_raw <= cap,
             SpecLanesMode::Auto => {
-                if bl <= 8 {
+                if bl_raw <= 8 {
                     return true;
                 }
+                if bl_raw >= 16 {
+                    return false;
+                }
+                let bl = Self::arm_bucket(bl_raw);
                 let gi = usize::from(is_greedy);
                 self.steps_in_arm[gi] += 1;
                 let s_spec = self.arm_steps[bl][gi][1];
                 let s_plain = self.arm_steps[bl][gi][0];
-                if s_spec < 8 {
-                    self.cur_arm[gi] = 1;
-                    return true;
-                }
-                if s_plain < 8 {
+                if s_plain < 4 {
                     self.cur_arm[gi] = 0;
                     return false;
                 }
+                if s_spec < 4 {
+                    self.cur_arm[gi] = 1;
+                    return true;
+                }
                 let r_spec = self.arm_rate[bl][gi][1] * 1e3;
                 let r_plain = self.arm_rate[bl][gi][0] * 1e3;
-                crate::metrics::spec_lanes_decision(r_spec, r_plain, 1.0, bl);
+                crate::metrics::spec_lanes_decision(r_spec, r_plain, 1.0, bl_raw);
                 if self.steps_in_arm[gi] >= 384 {
                     self.steps_in_arm[gi] = 0;
                     let alt = 1 - self.cur_arm[gi];

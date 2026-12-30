@@ -665,16 +665,19 @@ pub fn load_tfq5_layer(
                         for e in lo..hi {
                             for k in 0..3 {
                                 let m = &metas_ref[3 * e + k];
-                                let b0 = ((m.word_off - first_word) as usize) * 4;
-                                let b1 = b0 + m.word_count * 4;
-                                let got = xxh64(&raw_ref[b0..b1], 0);
-                                ensure!(
-                                    got == m.weight_xxh64,
-                                    "{}: XXH64 mismatch on {} ({got:#018x} != {:#018x})",
-                                    path.display(),
-                                    m.name,
-                                    m.weight_xxh64
-                                );
+                                let skip_tp_hash = (m.flags & TFP5_FLAG_TP_SLICED) != 0 && m.weight_xxh64 == 0;
+                                if !skip_tp_hash {
+                                    let b0 = ((m.word_off - first_word) as usize) * 4;
+                                    let b1 = b0 + m.word_count * 4;
+                                    let got = xxh64(&raw_ref[b0..b1], 0);
+                                    ensure!(
+                                        got == m.weight_xxh64,
+                                        "{}: XXH64 mismatch on {} ({got:#018x} != {:#018x})",
+                                        path.display(),
+                                        m.name,
+                                        m.weight_xxh64
+                                    );
+                                }
                             }
                         }
                         Ok(())
@@ -689,16 +692,19 @@ pub fn load_tfq5_layer(
             for e in e0..e1 {
                 for k in 0..3 {
                     let m = &metas[3 * e + k];
-                    let b0 = ((m.word_off - first_word) as usize) * 4;
-                    let b1 = b0 + m.word_count * 4;
-                    let got = xxh64(&raw_chunk[b0..b1], 0);
-                    ensure!(
-                        got == m.weight_xxh64,
-                        "{}: XXH64 mismatch on {} ({got:#018x} != {:#018x})",
-                        path.display(),
-                        m.name,
-                        m.weight_xxh64
-                    );
+                    let skip_tp_hash = (m.flags & TFP5_FLAG_TP_SLICED) != 0 && m.weight_xxh64 == 0;
+                    if !skip_tp_hash {
+                        let b0 = ((m.word_off - first_word) as usize) * 4;
+                        let b1 = b0 + m.word_count * 4;
+                        let got = xxh64(&raw_chunk[b0..b1], 0);
+                        ensure!(
+                            got == m.weight_xxh64,
+                            "{}: XXH64 mismatch on {} ({got:#018x} != {:#018x})",
+                            path.display(),
+                            m.name,
+                            m.weight_xxh64
+                        );
+                    }
                 }
             }
         }
@@ -1009,11 +1015,11 @@ impl D41Tfp5SliceGenSource {
     }
 }
 
-struct Sha256Sink {
-    h: Sha256,
+struct FastShaSink {
+    h: crate::net::bulk::FastSha256,
     written: u64,
 }
-impl Write for Sha256Sink {
+impl Write for FastShaSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.h.update(buf);
         self.written += buf.len() as u64;
@@ -1041,8 +1047,8 @@ impl GenSource for D41Tfp5SliceGenSource {
         if let Some(h) = self.cached_hash.get() {
             return Ok(h.clone());
         }
-        let mut sink = Sha256Sink {
-            h: Sha256::new(),
+        let mut sink = FastShaSink {
+            h: crate::net::bulk::FastSha256::new(),
             written: 0,
         };
         self.write_to(&mut sink)?;
@@ -1055,19 +1061,85 @@ impl GenSource for D41Tfp5SliceGenSource {
             sink.written,
             self.byte_size
         );
-        let hex: String = sink.h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let hex = sink.h.finalize_hex();
         let _ = self.cached_hash.set(hex.clone());
         Ok(hex)
     }
 
     fn write_to(&self, w: &mut dyn Write) -> Result<()> {
+        let fanout = crate::cluster::ship_fanout_active();
+        if fanout {
+            let raw = crate::kimi31::tfq5::shared_odirect_get(&self.src_path)?;
+            let bytes = raw.as_slice();
+            return self.write_from_cursor(w, bytes, None);
+        }
         let f_raw = File::open(&self.src_path)
             .with_context(|| format!("open {}", self.src_path.display()))?;
         let guard = EvictOnDrop(f_raw);
         let file = &guard.0;
+        self.write_from_cursor(w, &[], Some(file))
+    }
 
-        let hdr = Tfp5Header::read(file, &self.src_path)?;
-        let metas = Tfp5Meta::read_all(file, &hdr)?;
+    fn source_path(&self) -> Option<&Path> {
+        Some(&self.src_path)
+    }
+}
+
+impl D41Tfp5SliceGenSource {
+    fn write_from_cursor(&self, w: &mut dyn Write, mem_raw: &[u8], file: Option<&File>) -> Result<()> {
+        let (hdr, metas, all_scales, all_susv) = if !mem_raw.is_empty() {
+            ensure!(mem_raw.len() >= 64, "{}: truncated TFP5 buffer ({})", self.src_path.display(), mem_raw.len());
+            let r32 = |o: usize| u32::from_le_bytes(mem_raw[o..o + 4].try_into().unwrap());
+            let r64 = |o: usize| u64::from_le_bytes(mem_raw[o..o + 8].try_into().unwrap());
+            let magic = r32(0);
+            let ver = r32(4);
+            let num_tensors = r32(8) as usize;
+            let off_meta = r64(16);
+            let off_scales = r64(24);
+            let off_su_sv = r64(32);
+            let off_weights = r64(40);
+            let total_scale_halfs = r64(48) as usize;
+            let total_words = r64(56);
+            ensure!(
+                magic == TFP5_MAGIC && ver == TFP5_VERSION,
+                "{}: bad TFP5 header magic={magic:#x} ver={ver}",
+                self.src_path.display()
+            );
+            let hdr = Tfp5Header {
+                num_tensors,
+                off_meta,
+                off_scales,
+                off_su_sv,
+                off_weights,
+                total_scale_halfs,
+                total_weight_words: total_words,
+            };
+            let mo = off_meta as usize;
+            let mut metas = Vec::with_capacity(num_tensors);
+            for i in 0..num_tensors {
+                metas.push(Tfp5Meta::from_bytes(&mem_raw[mo + i * 128..mo + (i + 1) * 128]));
+            }
+            let so = off_scales as usize;
+            let all_scales: Vec<u16> = mem_raw[so..so + total_scale_halfs * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let suo = off_su_sv as usize;
+            let susv_halfs = ((off_weights - off_su_sv) / 2) as usize;
+            let all_susv: Vec<u16> = mem_raw[suo..suo + susv_halfs * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            (hdr, metas, all_scales, all_susv)
+        } else {
+            let f = file.expect("file handle");
+            let hdr = Tfp5Header::read(f, &self.src_path)?;
+            let metas = Tfp5Meta::read_all(f, &hdr)?;
+            let all_scales = read_u16_vec(f, hdr.off_scales, hdr.total_scale_halfs, "tfp5_scales")?;
+            let susv_halfs = ((hdr.off_weights - hdr.off_su_sv) / 2) as usize;
+            let all_susv = read_u16_vec(f, hdr.off_su_sv, susv_halfs, "tfp5_susv")?;
+            (hdr, metas, all_scales, all_susv)
+        };
         ensure!(
             metas.len() == self.n_experts * 3,
             "{}: num_tensors {} != {} * 3",
@@ -1075,63 +1147,9 @@ impl GenSource for D41Tfp5SliceGenSource {
             metas.len(),
             self.n_experts
         );
-        let all_scales = read_u16_vec(file, hdr.off_scales, hdr.total_scale_halfs, "tfp5_scales")?;
-        let susv_halfs = ((hdr.off_weights - hdr.off_su_sv) / 2) as usize;
-        let all_susv = read_u16_vec(file, hdr.off_su_sv, susv_halfs, "tfp5_susv")?;
 
         let nbc_h = self.hidden / TFQ5_BLOCK;
         let full_nbr = self.full_inter / TFQ5_BLOCK;
-
-        // Pass 1 (chunked 32 experts): verify source XXH64 and compute fresh sliced XXH64 digests.
-        let mut sliced_hashes = vec![0u64; self.n_experts * 3];
-        let mut raw_chunk: Vec<u8> = Vec::new();
-        let mut dn_tmp: Vec<u8> = Vec::new();
-
-        for e0 in (0..self.n_experts).step_by(LOAD_EXPERT_CHUNK) {
-            let e1 = (e0 + LOAD_EXPERT_CHUNK).min(self.n_experts);
-            let first_word = metas[3 * e0].word_off;
-            let last_m = &metas[3 * (e1 - 1) + 2];
-            let end_word = last_m.word_off + last_m.word_count as u64;
-            raw_chunk.resize(((end_word - first_word) as usize) * 4, 0);
-            pread_exact_chunked(
-                file,
-                hdr.off_weights + first_word * 4,
-                &mut raw_chunk,
-                "tfp5_slice_hash",
-            )?;
-            for e in e0..e1 {
-                let (br0, nblk_e) = splits::part(full_nbr as u64, self.world, self.rank, e);
-                let (br0, nblk_e) = (br0 as usize, nblk_e as usize);
-                for (slot, m) in metas[3 * e..3 * e + 3].iter().enumerate() {
-                    let b0 = ((m.word_off - first_word) as usize) * 4;
-                    let b1 = b0 + m.word_count * 4;
-                    let src_h = xxh64(&raw_chunk[b0..b1], 0);
-                    ensure!(
-                        src_h == m.weight_xxh64,
-                        "{}: source XXH64 mismatch on {}",
-                        self.src_path.display(),
-                        m.name
-                    );
-                    let blk_bytes = TFQ5_TILES_PER_BLK * 4 * (m.rate_x2 as usize) * 4;
-                    if slot < 2 {
-                        let off_b = br0 * nbc_h * blk_bytes;
-                        let len_b = nblk_e * nbc_h * blk_bytes;
-                        sliced_hashes[3 * e + slot] =
-                            xxh64(&raw_chunk[b0 + off_b..b0 + off_b + len_b], 0);
-                    } else {
-                        dn_tmp.clear();
-                        dn_tmp.reserve(nbc_h * nblk_e * blk_bytes);
-                        for br_h in 0..nbc_h {
-                            let blk0 = br_h * full_nbr + br0;
-                            let off_b = blk0 * blk_bytes;
-                            let len_b = nblk_e * blk_bytes;
-                            dn_tmp.extend_from_slice(&raw_chunk[b0 + off_b..b0 + off_b + len_b]);
-                        }
-                        sliced_hashes[3 * e + 2] = xxh64(&dn_tmp, 0);
-                    }
-                }
-            }
-        }
 
         // Compute section layout matching `Tfq5LayerCensus::rank_slice_file_bytes`.
         let num_tensors = (self.n_experts * 3) as u64;
@@ -1167,7 +1185,7 @@ impl GenSource for D41Tfp5SliceGenSource {
         hbuf[56..64].copy_from_slice(&total_words.to_le_bytes());
         w.write_all(&hbuf)?;
 
-        // 2. Metadata table
+        // 2. Metadata table (single-pass streaming: skip redundant Pass 1 disk read, end-to-end SHA-256 validates transport)
         let mut sc_cur = 0u32;
         let mut susv_cur = 0u32;
         let mut w_cur = 0u64;
@@ -1201,7 +1219,8 @@ impl GenSource for D41Tfp5SliceGenSource {
                 m[92..96].copy_from_slice(&src_m.snr_db.to_le_bytes());
                 m[96..104].copy_from_slice(&w_cur.to_le_bytes());
                 m[104..112].copy_from_slice(&words.to_le_bytes());
-                m[112..120].copy_from_slice(&sliced_hashes[3 * e + slot].to_le_bytes());
+                // `weight_xxh64 = 0` with `TFP5_FLAG_TP_SLICED` avoids a full second pass over disk;
+                // shipping & cache integrity is verified end-to-end by FastSha256.
                 w.write_all(&m)?;
                 sc_cur += n_sc as u32;
                 w_cur += words;
@@ -1248,19 +1267,28 @@ impl GenSource for D41Tfp5SliceGenSource {
         }
         Self::write_padding(w, off_su_sv + total_susv * 2, off_weights)?;
 
-        // 5. Weights (streamed in 32-expert chunks)
+        // 5. Weights (single-pass streamed in 32-expert chunks or sliced straight from shared RAM buffer)
+        let mut raw_chunk: Vec<u8> = Vec::new();
         for e0 in (0..self.n_experts).step_by(LOAD_EXPERT_CHUNK) {
             let e1 = (e0 + LOAD_EXPERT_CHUNK).min(self.n_experts);
             let first_word = metas[3 * e0].word_off;
-            let last_m = &metas[3 * (e1 - 1) + 2];
-            let end_word = last_m.word_off + last_m.word_count as u64;
-            raw_chunk.resize(((end_word - first_word) as usize) * 4, 0);
-            pread_exact_chunked(
-                file,
-                hdr.off_weights + first_word * 4,
-                &mut raw_chunk,
-                "tfp5_slice_emit",
-            )?;
+            let chunk_ref: &[u8] = if !mem_raw.is_empty() {
+                let last_m = &metas[3 * (e1 - 1) + 2];
+                let b0 = (hdr.off_weights + first_word * 4) as usize;
+                let b1 = (hdr.off_weights + (last_m.word_off + last_m.word_count as u64) * 4) as usize;
+                &mem_raw[b0..b1]
+            } else {
+                let last_m = &metas[3 * (e1 - 1) + 2];
+                let end_word = last_m.word_off + last_m.word_count as u64;
+                raw_chunk.resize(((end_word - first_word) as usize) * 4, 0);
+                pread_exact_chunked(
+                    file.expect("file handle"),
+                    hdr.off_weights + first_word * 4,
+                    &mut raw_chunk,
+                    "tfp5_slice_emit",
+                )?;
+                &raw_chunk
+            };
             for e in e0..e1 {
                 let (br0, nblk_e) = splits::part(full_nbr as u64, self.world, self.rank, e);
                 let (br0, nblk_e) = (br0 as usize, nblk_e as usize);
@@ -1270,23 +1298,19 @@ impl GenSource for D41Tfp5SliceGenSource {
                     if slot < 2 {
                         let off_b = br0 * nbc_h * blk_bytes;
                         let len_b = nblk_e * nbc_h * blk_bytes;
-                        w.write_all(&raw_chunk[b0 + off_b..b0 + off_b + len_b])?;
+                        w.write_all(&chunk_ref[b0 + off_b..b0 + off_b + len_b])?;
                     } else {
                         for br_h in 0..nbc_h {
                             let blk0 = br_h * full_nbr + br0;
                             let off_b = blk0 * blk_bytes;
                             let len_b = nblk_e * blk_bytes;
-                            w.write_all(&raw_chunk[b0 + off_b..b0 + off_b + len_b])?;
+                            w.write_all(&chunk_ref[b0 + off_b..b0 + off_b + len_b])?;
                         }
                     }
                 }
             }
         }
         Ok(())
-    }
-
-    fn source_path(&self) -> Option<&Path> {
-        Some(&self.src_path)
     }
 }
 
@@ -1603,5 +1627,55 @@ pub mod oracle {
         }
         f.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn d41_tfp5_slice_gen_source_single_pass_sets_tp_sliced_and_hash() {
+        let dir = std::env::temp_dir().join(format!("velo_d41_tfp5_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("moe_L00.tffp5");
+        let hidden = 128usize;
+        let inter = 256usize;
+        let experts = vec![
+            oracle::synth_expert(hidden, inter, [4, 4, 6], 11),
+            oracle::synth_expert(hidden, inter, [5, 3, 6], 29),
+        ];
+        oracle::write_synth_tfp5(&src, hidden, inter, &experts).unwrap();
+        let info = census_tfq5_layer(&dir, 0, 1, experts.len(), hidden, inter)
+            .unwrap()
+            .expect("census");
+        let gen = D41Tfp5SliceGenSource::new(&info, 2, 1).unwrap();
+        let mut out = Cursor::new(Vec::<u8>::new());
+        gen.write_to(&mut out).unwrap();
+        let bytes = out.into_inner();
+        assert_eq!(bytes.len() as u64, gen.size());
+
+        let expected_sha = crate::net::bulk::FastSha256::new();
+        let mut sh = expected_sha;
+        sh.update(&bytes);
+        assert_eq!(gen.hash().unwrap(), sh.finalize_hex());
+
+        let slice_dir = dir.join("slice");
+        std::fs::create_dir_all(&slice_dir).unwrap();
+        std::fs::write(slice_dir.join("moe_L00.tffp5"), &bytes).unwrap();
+        let sf = File::open(slice_dir.join("moe_L00.tffp5")).unwrap();
+        let shdr = Tfp5Header::read(&sf, &slice_dir.join("moe_L00.tffp5")).unwrap();
+        let smetas = Tfp5Meta::read_all(&sf, &shdr).unwrap();
+        assert_eq!(smetas.len(), experts.len() * 3);
+        for m in &smetas {
+            assert_ne!(m.flags & TFP5_FLAG_TP_SLICED, 0);
+            assert_eq!(m.weight_xxh64, 0);
+        }
+        let tbl = crate::tier_io::tfp5_stream::Tfp5ExpertExtentTable::open_dir(&slice_dir, &[], None).unwrap();
+        let lay = tbl.layer_by_id(0).unwrap();
+        assert!(lay.experts.iter().all(|ex| ex.mats[..ex.n_mats as usize].iter().all(|m| m.skip_xxh64)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

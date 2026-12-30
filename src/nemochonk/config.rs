@@ -39,6 +39,156 @@ impl NemoChonkPackKind {
     }
 }
 
+/// NemoChonk 3-tier speed profile (`--speed-profile exact|balanced|max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NemoChonkSpeedProfile {
+    /// Default `0-ULP` lossless mode (`bf12` dense, `fp32` GDP state, `bf16` prefill, `W4Cert`).
+    Exact,
+    /// Opt-in `~0.002-0.005 KL` high-throughput mode (surgical `WHT16-NVFP4` + `MXFP8`,
+    /// native Blackwell `cuBLASLt` `W4A4`/`W8A8` prefill, `FP16` RNE GDP state, `W4Cert`).
+    Balanced,
+    /// Opt-in `~0.010-0.015 KL` maximum-throughput mode (`Balanced` + conformal W1 +
+    /// edge-protected adaptive routing + ReLU^2 thresholding + u8 prefill indexer).
+    Max,
+}
+
+impl NemoChonkSpeedProfile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "exact" | "lossless" => Ok(Self::Exact),
+            "balanced" | "fast" => Ok(Self::Balanced),
+            "max" | "turbo" => Ok(Self::Max),
+            other => bail!("--speed-profile {other}: expected exact (default), balanced, or max"),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+    /// Resolve active `--speed-profile` from explicit `args` (head or TP worker argv) or CLI opts.
+    /// Default is `Exact`, and `--numerics bitwise` always forces `Exact`.
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        if crate::numerics::numerics_bitwise() {
+            return Ok(Self::Exact);
+        }
+        let raw = crate::arg_value(args, "--speed-profile")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("speed-profile").and_then(crate::opts::get));
+        match raw.as_deref() {
+            Some(s) => Self::parse(s),
+            None => Ok(Self::Exact),
+        }
+    }
+    /// Resolve active `--speed-profile` from CLI options (default `Exact`, forced `Exact` under `--numerics bitwise`).
+    pub fn from_opts() -> Self {
+        if crate::numerics::numerics_bitwise() {
+            return Self::Exact;
+        }
+        crate::opts::lookup("speed-profile")
+            .and_then(crate::opts::get)
+            .and_then(|s| Self::parse(&s).ok())
+            .unwrap_or(Self::Exact)
+    }
+    /// Whether GDP recurrent state uses compact `FP16` RNE storage (register recurrence stays FP32).
+    pub fn gdp_state_fp16_from_args(self, args: &[String]) -> bool {
+        if crate::numerics::numerics_bitwise() {
+            return false;
+        }
+        let raw = crate::arg_value(args, "--gdp-state")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("gdp-state").and_then(crate::opts::get));
+        match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("fp16" | "f16" | "16") => true,
+            Some("fp32" | "f32" | "32") => false,
+            _ => !matches!(self, Self::Exact),
+        }
+    }
+    pub fn gdp_state_fp16(self) -> bool {
+        self.gdp_state_fp16_from_args(&[])
+    }
+    /// Whether dense prefill (`M >= 64`) uses native Blackwell `cuBLASLt` `W8A8`/`W4A4` Tensor-Core GEMMs.
+    pub fn prefill_quant_from_args(self, args: &[String]) -> bool {
+        if crate::numerics::numerics_bitwise() {
+            return false;
+        }
+        let raw = crate::arg_value(args, "--prefill-dtype")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("prefill-dtype").and_then(crate::opts::get));
+        match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("quant" | "fp8" | "fp4" | "mxfp8" | "nvfp4") => true,
+            Some("bf16" | "f16" | "off") => false,
+            _ => !matches!(self, Self::Exact),
+        }
+    }
+    pub fn prefill_quant(self) -> bool {
+        self.prefill_quant_from_args(&[])
+    }
+    /// Edge-protected adaptive MoE minimum active experts (`0` = off / full top-K; `6` in `max`).
+    pub fn moe_k_min_from_args(self, args: &[String]) -> usize {
+        if crate::numerics::numerics_bitwise() {
+            return 0;
+        }
+        let raw = crate::arg_value(args, "--moe-k-min")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("moe-k-min").and_then(crate::opts::get));
+        if let Some(s) = raw {
+            if let Ok(v) = s.trim().parse::<usize>() {
+                return v;
+            }
+        }
+        match self {
+            Self::Max => 6,
+            Self::Exact | Self::Balanced => 0,
+        }
+    }
+    /// Opt-in ReLU^2 activation deadzone threshold (`0.0` = off; explicit `--relu2-tau`).
+    pub fn relu2_tau_from_args(self, args: &[String]) -> f32 {
+        if crate::numerics::numerics_bitwise() {
+            return 0.0;
+        }
+        let raw = crate::arg_value(args, "--relu2-tau")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("relu2-tau").and_then(crate::opts::get));
+        if let Some(s) = raw {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                return v.max(0.0);
+            }
+        }
+        0.0
+    }
+    /// Opt-in prefill-only 16-bit rank DSA Top-K selection (`--dsa-idx-u8`; `true` in `max`).
+    /// Decode/verify ALWAYS stays exact FP32!
+    pub fn dsa_idx_u8_from_args(self, args: &[String]) -> bool {
+        if crate::numerics::numerics_bitwise() {
+            return false;
+        }
+        let raw = crate::arg_value(args, "--dsa-idx-u8")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("dsa-idx-u8").and_then(crate::opts::get));
+        match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on" | "1" | "true") => true,
+            Some("off" | "0" | "false") => false,
+            _ => matches!(self, Self::Max),
+        }
+    }
+    /// Opt-in cross-request global suffix automaton (`--global-sam`; strictly OFF by default!).
+    pub fn global_sam_from_args(args: &[String]) -> bool {
+        if crate::numerics::numerics_bitwise() {
+            return false;
+        }
+        let raw = crate::arg_value(args, "--global-sam")
+            .map(str::to_string)
+            .or_else(|| crate::opts::lookup("global-sam").and_then(crate::opts::get));
+        matches!(
+            raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("on" | "1" | "true")
+        )
+    }
+}
+
 /// Dense projection storage/compute dtype in GPU RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NemoChonkDenseDtype {
@@ -50,6 +200,9 @@ pub enum NemoChonkDenseDtype {
     Mxfp8,
     /// Opt-in 4/6-MSE NVFP4 B32 on safe FFN/GDP/MTP dense projections (keeps DSA/router/latent/output lossless bf12!).
     Nvfp4Safe,
+    /// Opt-in surgical `WHT16-NVFP4` (32x GDP wqkv_gate, 24/28 shared_w1, early dense_w1) + `MXFP8`
+    /// (crest shared_w1, wo, DSA, latent down/up, shared/dense w2, output.weight) + `Bf12` router/indexer.
+    Balanced,
 }
 
 impl NemoChonkDenseDtype {
@@ -59,7 +212,10 @@ impl NemoChonkDenseDtype {
             "bf16" => Ok(Self::Bf16),
             "mxfp8" | "fp8" | "fp8-all" => Ok(Self::Mxfp8),
             "nvfp4-safe" | "nvfp4" | "fp4" => Ok(Self::Nvfp4Safe),
-            other => bail!("--dense-dtype {other}: expected bf12 (default), bf16, mxfp8, or nvfp4-safe"),
+            "balanced" | "wht16-nvfp4" => Ok(Self::Balanced),
+            other => bail!(
+                "--dense-dtype {other}: expected bf12 (default), bf16, mxfp8, balanced, or nvfp4-safe"
+            ),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -68,6 +224,7 @@ impl NemoChonkDenseDtype {
             Self::Bf16 => "bf16",
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4Safe => "nvfp4-safe",
+            Self::Balanced => "balanced",
         }
     }
 }
@@ -668,6 +825,18 @@ impl NemoChonkConfig {
         self.dim == 5632 && self.n_layers_pattern == 92
     }
 
+    /// Canonical pre-mixer trunk block indices `(tap0, tap1)` captured for 3-tap residual MTP
+    /// fusion (`block 3` = first DSA block after warm-up GDP; mid-depth `~52%` block `21` on
+    /// 40-block Nano-95B / `27` on 52-block Flash-422B).
+    #[inline]
+    pub fn mtp3t_tap_blocks(&self) -> (usize, usize) {
+        if self.is_flash() {
+            (3, 27)
+        } else {
+            (3, 21)
+        }
+    }
+
     pub fn variant_label(&self) -> &'static str {
         if self.is_nano() {
             "NemoChonk-Nano-95B"
@@ -716,10 +885,23 @@ pub struct NemoChonkIndex {
 }
 
 impl NemoChonkIndex {
-    pub fn open(dir: &Path) -> Result<Self> {
-        let dir_str = dir.to_string_lossy().to_string();
-        let reader = ShardReader::with_window(&dir_str, PREFETCH_WINDOW_UMA);
+    /// Open either a directory of safetensors shards or a single `.safetensors` file.
+    pub fn open_path(path: &Path) -> Result<Self> {
+        if path.is_file() {
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow!("safetensors file has no parent dir: {}", path.display()))?;
+            let fname = path
+                .file_name()
+                .ok_or_else(|| anyhow!("invalid safetensors filename: {}", path.display()))?
+                .to_string_lossy()
+                .to_string();
+            return Self::open_shards(parent, vec![fname]);
+        }
+        Self::open(path)
+    }
 
+    pub fn open(dir: &Path) -> Result<Self> {
         let idx_path = [
             dir.join("consolidated.safetensors.index.json"),
             dir.join("model.safetensors.index.json"),
@@ -755,6 +937,12 @@ impl NemoChonkIndex {
             ensure!(!found.is_empty(), "no safetensors shards found in {}", dir.display());
             found
         };
+        Self::open_shards(dir, shards)
+    }
+
+    fn open_shards(dir: &Path, shards: Vec<String>) -> Result<Self> {
+        let dir_str = dir.to_string_lossy().to_string();
+        let reader = ShardReader::with_window(&dir_str, PREFETCH_WINDOW_UMA);
 
         let mut entries = BTreeMap::new();
         for shard in &shards {

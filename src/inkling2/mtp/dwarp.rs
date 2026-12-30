@@ -422,6 +422,9 @@ pub struct DwarpDev {
     pg: ProjW,
     pg_b: CudaSlice<f32>,
     fold: FoldHead,
+    /// Shared sequential scratch for `commit_ctx` (avoids duplicating 32× per-lane `CHUNK` buffers).
+    commit_mixb: CudaSlice<u16>,
+    commit_ycx: CudaSlice<f32>,
     pub hidden: usize,
     pub heads: usize,
     pub nkv: usize,
@@ -539,8 +542,6 @@ impl Drop for DwarpMarkovGraphs {
 }
 
 pub struct DwarpWork {
-    mixb: CudaSlice<u16>,
-    ycx: CudaSlice<f32>,
     frnn_base: CudaSlice<u16>,
     ld_out: CudaSlice<f32>,
     h: CudaSlice<f32>,
@@ -1074,6 +1075,12 @@ impl DwarpDev {
         drop(yf);
         drop(ux);
 
+        let nlay = layers.len();
+        let mut commit_mixb = dev.alloc_zeros::<u16>(nlay * CHUNK * d)?;
+        dev.memset_zeros(&mut commit_mixb)?;
+        let mut commit_ycx = dev.alloc_zeros::<f32>(nlay * CHUNK * 2 * nkv_loc * 128)?;
+        dev.memset_zeros(&mut commit_ycx)?;
+
         let m = DwarpDev {
             layers,
             alpha: up(&alpha_host)?,
@@ -1098,6 +1105,8 @@ impl DwarpDev {
             pg,
             pg_b: up(&f("markov_head.pair_gate.bias")?)?,
             fold,
+            commit_mixb,
+            commit_ycx,
             hidden: d,
             heads: nq_loc,
             nkv: nkv_loc,
@@ -1303,7 +1312,7 @@ impl DwarpDev {
         let h = |n: usize| -> Result<CudaSlice<u16>> { let mut x = dev.alloc_zeros::<u16>(n)?; dev.memset_zeros(&mut x)?; Ok(x) };
         let i = |n: usize| -> Result<CudaSlice<i32>> { Ok(dev.htod_sync_copy(&vec![0i32; n])?) };
         let u = |n: usize| -> Result<CudaSlice<u32>> { Ok(dev.htod_sync_copy(&vec![0u32; n])?) };
-        let (d, nh, nkv, inter, nl, n, b) = (self.hidden, self.heads, self.nkv, self.inter, self.layers.len(), self.n, self.block);
+        let (d, nh, nkv, inter, n, b) = (self.hidden, self.heads, self.nkv, self.inter, self.n, self.block);
         let kvw = nkv * 128;
         let y_cols = (2 * inter).max((nh + 2 * nkv) * 128);
         let dk_pad = (2 * self.ng).div_ceil(16) * 16;
@@ -1311,8 +1320,6 @@ impl DwarpDev {
         let gmax = b - 1;
         let step = if self.opts.shortlist == 0 { Some(f(gmax * n)?) } else { None };
         Ok(DwarpWork {
-            mixb: h(nl * CHUNK * d)?,
-            ycx: f(nl * CHUNK * 2 * kvw)?,
             frnn_base: h(d)?,
             ld_out: f(d)?,
             h: f(b * d)?,
@@ -1395,13 +1402,13 @@ impl DwarpDev {
         let mut ma = MixArgs8::default();
         for l in 0..nl { ma.w[l] = dp(&self.layers[l].dflare); ma.al[l] = l as i32; }
         k.launch("ink6_mix_norm_g", (rows as u32, nl as u32, 1), (256, 1, 1), 0,
-                 KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&w.mixb)).v(0u64).v(ldo).v(d as i32).v(ntaps as i32).v(eps))?;
+                 KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&self.commit_mixb)).v(0u64).v(ldo).v(d as i32).v(ntaps as i32).v(eps))?;
         let mut ca = CtxArgs8::default();
         let mut loc_idx = 0usize;
         for l in 0..nl {
             let ly = &self.layers[l];
-            let y = dp(&w.ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
-            let x = dp(&w.mixb) + (l * CHUNK * d * 2) as u64;
+            let y = dp(&self.commit_ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
+            let x = dp(&self.commit_mixb) + (l * CHUNK * d * 2) as u64;
             ly.kvctx.launch(k, x, y, ldy_ctx, rows)?;
             if ly.local {
                 let guard = lane.hidraft.lock().unwrap();

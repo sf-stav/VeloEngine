@@ -41,13 +41,19 @@ pub const FNS: &[&str] = &[
     "glm53_topk64_bf16_packed",
     "glm53_log_softmax_stats_bf16",
     "glm53_compact_rows_inplace_bf16",
+    "glm53_ban_tokens_rows",
+    "glm53_log_softmax_stats_temp_bf16",
+    "glm53_nucleus_bins_bf16",
+    "glm53_collect_above_thresh_bf16",
     // 09_l2_paced
     "glm53_l2_paced",
     // 10_exl3_mcg_mul1
     "glm53_exl3_prep_h128",
     "glm53_exl3_post_h128",
     "glm53_exl3_dense_gemm_k6",
+    "glm53_exl3_dense_gemm_m32",
     "glm53_exl3_dense_gemm",
+    "glm53_exl3_dense_fast",
     "glm53_exl3_dense_k6_fast",
     "glm53_exl3_prep_h128_qkv3",
     "glm53_exl3_dense_k6_fast_qkv3",
@@ -56,6 +62,8 @@ pub const FNS: &[&str] = &[
     "glm53_exl3_moe_w13_proj",
     "glm53_exl3_moe_proj",
     "glm53_exl3_moe_plan",
+    "glm53_exl3_moe_w13_grouped_fast",
+    "glm53_exl3_moe_w2_grouped_fast",
     "glm53_exl3_moe_w13_grouped_k4",
     "glm53_exl3_moe_w2_grouped_k4",
     "glm53_exl3_moe_w13_grouped",
@@ -65,10 +73,12 @@ pub const FNS: &[&str] = &[
     "glm53_bf16_gemm",
     "glm53_bf16_gemm_m8",
     "glm53_bf16_gemm_m16",
+    "glm53_bf16_gemm_m32",
     // 12_nvfp4_dense
     "glm53_nv4_gemm",
     "glm53_nv4_gemm_ks4",
     "glm53_nv4_gemm_ks8",
+    "glm53_nv4_gemm_ks8_m32",
     "glm53_nv4_kda_qkv3",
     "glm53_nv4_pair2",
     "glm53_nv4_pair2_ks4",
@@ -80,17 +90,23 @@ pub const FNS: &[&str] = &[
     "glm53_fp8_b32_dec_ks2",
     "glm53_fp8_b32_dec_ks4",
     "glm53_fp8_b32_dec_ks8",
+    "glm53_fp8_b32_dec_ks8_m32",
     "glm53_fp8_b32_kda_qkv3",
     "glm53_fp8_b32_pair2",
     "glm53_fp8_b32_triple3",
     "glm53_fp8_b32_dequant_rows",
     "glm53_fp8_b32_quant_x",
     "glm53_fp8_b32_gemm_tc_pf",
+    "glm53_fp8_b32_moe_w13_grouped",
+    "glm53_fp8_b32_moe_swiglu",
+    "glm53_fp8_b32_moe_w2_grouped",
+    "glm53_fp8_b32_moe_post_reduce_bf16",
     // 14_bf12_gemm
     "glm53_bf12_gemm_ks1",
     "glm53_bf12_gemm_ks4",
     "glm53_bf12_gemm_ks8",
     "glm53_bf12_gemm_ks8_m8",
+    "glm53_bf12_gemm_ks8_m32",
     "glm53_bf12_kda_qkv3",
     "glm53_bf12_pair2",
     "glm53_bf12_pair2_m8",
@@ -146,6 +162,8 @@ pub const FNS: &[&str] = &[
     "glm53_kda_conv_restore_all",
     "glm53_kda_commit_journal_all",
     "glm53_kda_o_norm_sigmoid",
+    "glm53_kda_conv_rec_fused",
+    "glm53_kda_batch_fused",
     "glm53_kda_wy_prep",
     "glm53_kda_wy_update_conv_hist",
     "glm53_kda_wy_intra",
@@ -169,6 +187,8 @@ pub const FNS: &[&str] = &[
     "glm53_dsa_select_topk_kpool",
     "glm53_dsa_select_topk_kpool_tree",
     "glm53_dsa_select_topk_tokens_tree",
+    "glm53_dsa_select_mcta_stage1",
+    "glm53_dsa_select_mcta_merge",
     "glm53_dsa_compact_tree_rows",
     "glm53_dsa_idx_build_kpool_all",
     "glm53_mla_absorb_q",
@@ -202,6 +222,7 @@ pub const FNS: &[&str] = &[
     // 70_dspark_dflash2
     "glm53_drafter_tap_copy_bf16",
     "glm53_drafter_slice_cols_bf16",
+    "glm53_drafter_tap_gather_rows_bf16",
     "glm53_drafter_rmsnorm_bf16",
     "glm53_dflash2_grouped_conv_bf16",
     "glm53_drafter_qknorm_rope_ptr_bf16",
@@ -217,6 +238,7 @@ pub const FNS: &[&str] = &[
     "glm53_drafter_swa_attn_reduce_bf16",
     "glm53_drafter_lm_head_2bit_screen",
     "glm53_drafter_shortlist_512",
+    "glm53_drafter_shortlist_512_oov",
     "glm53_drafter_rescore_nv4",
     "glm53_drafter_rescore_bf12",
     "glm53_drafter_rescore_fp8",
@@ -400,6 +422,32 @@ impl<T: Copy> Drop for MappedBuf<T> {
     }
 }
 
+/// Slot descriptor for `glm53_kda_batch_fused` matching `30_kda.cuh::Glm53KdaBatchSlot`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Glm53KdaBatchSlot {
+    pub xq: u64,
+    pub xk: u64,
+    pub xv: u64,
+    pub fb: u64,
+    pub gb: u64,
+    pub beta: u64,
+    pub sq_st: u64,
+    pub sk_st: u64,
+    pub sv_st: u64,
+    pub rec_s: u64,
+    pub out: u64,
+    pub snap_q: u64,
+    pub snap_k: u64,
+    pub snap_v: u64,
+    pub j_sk: u64,
+    pub j_sg: u64,
+    pub j_delta: u64,
+    pub m_rows: i32,
+    pub use_journal: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm53KdaBatchSlot>() == 144);
+
 /// `__grid_constant__` argument block matching `kernels/gpu_glm53/09_l2_paced.cuh::Glm53L2PacedArgs`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -522,6 +570,9 @@ pub struct Glm53Kernels {
     _blas_ws_aux: CudaSlice<u8>,
     strip_main: CudaSlice<u16>,
     strip_aux: CudaSlice<u16>,
+    pub sm_count: usize,
+    pub pdl_enabled: bool,
+    stream_dirty: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Glm53Kernels {}
 unsafe impl Sync for Glm53Kernels {}
@@ -559,6 +610,8 @@ impl Glm53Kernels {
             ("glm53_tfq5_moe_gu_swiglu_wide128_fp8", 90_112i32),
             ("glm53_tfq5_moe_down_wide128_fp8_bf16", 57_344i32),
             ("glm53_kda_tree_dfs_decode", 32_768i32),
+            ("glm53_kda_conv_rec_fused", 65_536i32),
+            ("glm53_kda_batch_fused", 65_536i32),
         ] {
             if let Some(&f) = funcs.get(name) {
                 let r = unsafe {
@@ -617,6 +670,23 @@ impl Glm53Kernels {
         let (blas_aux, _blas_ws_aux) = make_blas(aux_st)?;
         let strip_main = dev.alloc_zeros::<u16>(STRIP_BF16_ELEMS)?;
         let strip_aux = dev.alloc_zeros::<u16>(STRIP_BF16_ELEMS)?;
+        let mut raw_sm: i32 = 0;
+        let sm_rc = unsafe {
+            sys::cuDeviceGetAttribute(
+                &mut raw_sm,
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                *dev.cu_device(),
+            )
+        };
+        let sm_count = if sm_rc == sys::CUresult::CUDA_SUCCESS && raw_sm > 0 {
+            raw_sm as usize
+        } else {
+            1
+        };
+        let pdl_enabled = !crate::opts::lookup("no-pdl")
+            .and_then(crate::opts::get)
+            .map(|s| crate::opts::is_on_value(&s))
+            .unwrap_or(false);
 
         let me = Self {
             dev: dev.clone(),
@@ -632,6 +702,9 @@ impl Glm53Kernels {
             _blas_ws_aux,
             strip_main,
             strip_aux,
+            sm_count,
+            pdl_enabled,
+            stream_dirty: std::sync::atomic::AtomicBool::new(false),
         };
         let out = dev.htod_sync_copy(&[0u64])?;
         me.launch("glm53_kernel_build_id", (1, 1, 1), (32, 1, 1), 0, KArgs::new().v(dp(&out)))?;
@@ -653,24 +726,61 @@ impl Glm53Kernels {
         self.launch_on(self.stream, name, grid, block, smem, args)
     }
 
-    pub fn launch_on(
+    #[inline]
+    pub fn mark_dirty(&self) {
+        self.stream_dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub fn sync_if_dirty(&self) -> Result<()> {
+        if self.stream_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn launch_cu_kernel(
         &self,
-        stream: sys::CUstream,
-        name: &'static str,
+        func: sys::CUfunction,
+        name: &str,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         smem: u32,
-        args: &mut KArgs,
+        stream: sys::CUstream,
+        ptrs: &mut [*mut c_void],
     ) -> Result<()> {
-        let f = *self
-            .funcs
-            .get(name)
-            .ok_or_else(|| anyhow!("gpu_glm53: unknown kernel {name}"))?;
-        unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
-        let (mut ptrs, _) = args.ptrs();
+        if stream == self.stream {
+            self.mark_dirty();
+        }
+        if self.pdl_enabled {
+            let mut attr = sys::CUlaunchAttribute {
+                id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: [0; 4],
+                value: sys::CUlaunchAttributeValue {
+                    programmaticStreamSerializationAllowed: 1,
+                },
+            };
+            let mut cfg = sys::CUlaunchConfig {
+                gridDimX: grid.0,
+                gridDimY: grid.1,
+                gridDimZ: grid.2,
+                blockDimX: block.0,
+                blockDimY: block.1,
+                blockDimZ: block.2,
+                sharedMemBytes: smem,
+                hStream: stream,
+                attrs: &mut attr,
+                numAttrs: 1,
+            };
+            let r = unsafe {
+                sys::cuLaunchKernelEx(&mut cfg, func, ptrs.as_mut_ptr(), std::ptr::null_mut())
+            };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuLaunchKernelEx({name}): {r:?}");
+            return Ok(());
+        }
         let r = unsafe {
             sys::cuLaunchKernel(
-                f,
+                func,
                 grid.0,
                 grid.1,
                 grid.2,
@@ -687,6 +797,24 @@ impl Glm53Kernels {
         Ok(())
     }
 
+    pub fn launch_on(
+        &self,
+        stream: sys::CUstream,
+        name: &'static str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        smem: u32,
+        args: &mut KArgs,
+    ) -> Result<()> {
+        let f = *self
+            .funcs
+            .get(name)
+            .ok_or_else(|| anyhow!("gpu_glm53: unknown kernel {name}"))?;
+        unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
+        let (mut ptrs, _) = args.ptrs();
+        self.launch_cu_kernel(f, name, grid, block, smem, stream, &mut ptrs)
+    }
+
     pub fn fork_aux(&self) -> Result<()> {
         let r0 = unsafe { sys::cuEventRecord(self.ev_fork, self.stream) };
         ensure!(r0 == sys::CUresult::CUDA_SUCCESS, "cuEventRecord(ev_fork): {r0:?}");
@@ -700,17 +828,21 @@ impl Glm53Kernels {
         ensure!(r0 == sys::CUresult::CUDA_SUCCESS, "cuEventRecord(ev_join): {r0:?}");
         let r1 = unsafe { sys::cuStreamWaitEvent(self.stream, self.ev_join, 0) };
         ensure!(r1 == sys::CUresult::CUDA_SUCCESS, "cuStreamWaitEvent(main, ev_join): {r1:?}");
+        self.mark_dirty();
         Ok(())
     }
 
     pub fn sync(&self) -> Result<()> {
-        crate::host_wait::stream_wait(self.stream).map_err(|e| anyhow!("gpu_glm53 stream_wait: {e:?}"))
+        crate::host_wait::stream_wait(self.stream).map_err(|e| anyhow!("gpu_glm53 stream_wait: {e:?}"))?;
+        self.stream_dirty.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub fn memset_zero(&self, ptr: u64, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
+        self.mark_dirty();
         let r = unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, self.stream) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemsetD8Async: {r:?}");
         Ok(())
@@ -721,6 +853,7 @@ impl Glm53Kernels {
             return Ok(());
         }
         unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
+        self.mark_dirty();
         let r = unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.stream) };
         ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoDAsync_v2: {r:?}");
         Ok(())
@@ -739,23 +872,7 @@ impl Glm53Kernels {
         unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
         let mut a_copy = *args;
         let mut params: [*mut c_void; 1] = [&mut a_copy as *mut Glm53L2PacedArgs as *mut c_void];
-        let r = unsafe {
-            sys::cuLaunchKernel(
-                func,
-                1,
-                1,
-                1,
-                128,
-                1,
-                1,
-                0,
-                stream,
-                params.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuLaunchKernel(glm53_l2_paced): {r:?}");
-        Ok(())
+        self.launch_cu_kernel(func, "glm53_l2_paced", (1, 1, 1), (128, 1, 1), 0, stream, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,6 +891,9 @@ impl Glm53Kernels {
             cublasComputeType_t, cublasGemmAlgo_t, cublasOperation_t, cublasStatus_t, cudaDataType_t,
         };
         unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
+        if stream == self.stream {
+            self.mark_dirty();
+        }
         if crate::numerics::numerics_bitwise() {
             use cudarc::cublaslt::sys as ltsys;
             return crate::numerics::cublaslt_gemm_canonical(
@@ -856,6 +976,9 @@ impl Glm53Kernels {
             cudaDataType_t,
         };
         unsafe { result::ctx::set_current(self.ctx) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
+        if stream == self.stream {
+            self.mark_dirty();
+        }
         if crate::numerics::numerics_bitwise() {
             use cudarc::cublaslt::sys as ltsys;
             return crate::numerics::cublaslt_gemm_canonical(
@@ -1480,22 +1603,41 @@ impl Glm53Kernels {
                     }
                     Ok(())
                 } else if (k & 127) == 0 && k >= 1024 && n <= 1024 {
-                    self.launch_on(
-                        stream,
-                        "glm53_nv4_gemm_ks8",
-                        (((n + 15) / 16) as u32, ((m + 15) / 16) as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(w_fp4))
-                            .v(dp(s_fp4))
-                            .v(*gs)
-                            .v(x_ptr)
-                            .v(y_ptr)
-                            .v(m as i32)
-                            .v(k as i32)
-                            .v(n as i32),
-                    )
+                    if m > 16 {
+                        self.launch_on(
+                            stream,
+                            "glm53_nv4_gemm_ks8_m32",
+                            (((n + 15) / 16) as u32, ((m + 31) / 32) as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(w_fp4))
+                                .v(dp(s_fp4))
+                                .v(*gs)
+                                .v(x_ptr)
+                                .v(y_ptr)
+                                .v(m as i32)
+                                .v(k as i32)
+                                .v(n as i32),
+                        )
+                    } else {
+                        self.launch_on(
+                            stream,
+                            "glm53_nv4_gemm_ks8",
+                            (((n + 15) / 16) as u32, ((m + 15) / 16) as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(w_fp4))
+                                .v(dp(s_fp4))
+                                .v(*gs)
+                                .v(x_ptr)
+                                .v(y_ptr)
+                                .v(m as i32)
+                                .v(k as i32)
+                                .v(n as i32),
+                        )
+                    }
                 } else if (k & 127) == 0 && k >= 512 && n <= 1536 {
                     let ntiles = (n + 15) / 16;
                     self.launch_on(
@@ -1594,6 +1736,23 @@ impl Glm53Kernels {
                         tile0 += nt_sub;
                     }
                     Ok(())
+                } else if k >= 256 && m > 16 {
+                    self.launch_on(
+                        stream,
+                        "glm53_fp8_b32_dec_ks8_m32",
+                        (nt as u32, ((m + 31) / 32) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(w8))
+                            .v(dp(sc))
+                            .v(x_ptr)
+                            .v(y_ptr)
+                            .v(m as i32)
+                            .v(k as i32)
+                            .v(nt as i32)
+                            .v(n as i32),
+                    )
                 } else {
                     let (kname, gx) = if k >= 256 {
                         ("glm53_fp8_b32_dec_ks8", nt as u32)
@@ -1684,29 +1843,50 @@ impl Glm53Kernels {
                     }
                     Ok(())
                 } else if k >= 256 {
-                    let kname = if m <= 8 {
-                        "glm53_bf12_gemm_ks8_m8"
+                    if m > 16 {
+                        self.launch_on(
+                            stream,
+                            "glm53_bf12_gemm_ks8_m32",
+                            (ntiles as u32, ((m + 31) / 32) as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(w12))
+                                .v(dp(esc_off))
+                                .v(dp(esc_kv))
+                                .v(*eb)
+                                .v(x_ptr)
+                                .v(y_ptr)
+                                .v(m as i32)
+                                .v(k as i32)
+                                .v(n as i32)
+                                .v(k as i32),
+                        )
                     } else {
-                        "glm53_bf12_gemm_ks8"
-                    };
-                    self.launch_on(
-                        stream,
-                        kname,
-                        (ntiles as u32, ((m + 15) / 16) as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(w12))
-                            .v(dp(esc_off))
-                            .v(dp(esc_kv))
-                            .v(*eb)
-                            .v(x_ptr)
-                            .v(y_ptr)
-                            .v(m as i32)
-                            .v(k as i32)
-                            .v(n as i32)
-                            .v(k as i32),
-                    )
+                        let kname = if m <= 8 {
+                            "glm53_bf12_gemm_ks8_m8"
+                        } else {
+                            "glm53_bf12_gemm_ks8"
+                        };
+                        self.launch_on(
+                            stream,
+                            kname,
+                            (ntiles as u32, ((m + 15) / 16) as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(w12))
+                                .v(dp(esc_off))
+                                .v(dp(esc_kv))
+                                .v(*eb)
+                                .v(x_ptr)
+                                .v(y_ptr)
+                                .v(m as i32)
+                                .v(k as i32)
+                                .v(n as i32)
+                                .v(k as i32),
+                        )
+                    }
                 } else {
                     self.launch_on(
                         stream,
@@ -1737,7 +1917,7 @@ impl Glm53Kernels {
                     dispatch_assert::ARM_BF16_SLICE
                 };
                 dispatch_assert::record(dispatch_assert::FMT_BF16, m, arm, MAX_VERIFY_GLM53, site);
-                if m > MAX_VERIFY_GLM53 {
+                if m > MAX_VERIFY_GLM53 && (n & 1) == 0 {
                     self.cublas_bf16_gemm_on(stream, x_ptr, dp(w_bf), y_ptr, m, n, k, n)
                 } else if m == 1 || (k & 7) != 0 {
                     self.launch_on(
@@ -1757,11 +1937,20 @@ impl Glm53Kernels {
                         0,
                         KArgs::new().v(x_ptr).v(dp(w_bf)).v(y_ptr).v(m as i32).v(n as i32).v(k as i32),
                     )
-                } else {
+                } else if m <= 16 {
                     self.launch_on(
                         stream,
                         "glm53_bf16_gemm_m16",
                         (((n + 3) / 4) as u32, ((m + 15) / 16) as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        KArgs::new().v(x_ptr).v(dp(w_bf)).v(y_ptr).v(m as i32).v(n as i32).v(k as i32),
+                    )
+                } else {
+                    self.launch_on(
+                        stream,
+                        "glm53_bf16_gemm_m32",
+                        (((n + 3) / 4) as u32, ((m + 31) / 32) as u32, 1),
                         (128, 1, 1),
                         0,
                         KArgs::new().v(x_ptr).v(dp(w_bf)).v(y_ptr).v(m as i32).v(n as i32).v(k as i32),
@@ -1815,11 +2004,11 @@ impl Glm53Kernels {
                         MAX_VERIFY_GLM53,
                         site,
                     );
-                    if m <= 16 && *bits == 6 && n % 128 == 0 {
+                    if m <= 16 && matches!(*bits, 2 | 3 | 4 | 6) && n % 128 == 0 {
                         let g_splits = if n / 128 >= 20 { 1 } else if n / 128 >= 8 { 2 } else { 4 };
                         self.launch_on(
                             stream,
-                            "glm53_exl3_dense_k6_fast",
+                            "glm53_exl3_dense_fast",
                             ((n / 128) as u32, 1, g_splits as u32),
                             (256, 1, 1),
                             0,
@@ -1832,6 +2021,7 @@ impl Glm53Kernels {
                                 .v(m as i32)
                                 .v(n as i32)
                                 .v(k as i32)
+                                .v(*bits as i32)
                                 .v(cb)
                                 .v(g_splits as i32),
                         )?;
@@ -1854,23 +2044,43 @@ impl Glm53Kernels {
                         return Ok(());
                     }
                     let g_splits = if (n / 16) >= 64 { 1 } else { 2 };
-                    self.launch_on(
-                        stream,
-                        "glm53_exl3_dense_gemm",
-                        ((n / 16) as u32, ((m + 15) / 16) as u32, g_splits as u32),
-                        (128, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(trellis))
-                            .v(a_h128_ptr)
-                            .v(c_raw_ptr)
-                            .v(m as i32)
-                            .v(n as i32)
-                            .v(k as i32)
-                            .v(*bits as i32)
-                            .v(cb)
-                            .v(g_splits as i32),
-                    )?;
+                    if m > 16 {
+                        self.launch_on(
+                            stream,
+                            "glm53_exl3_dense_gemm_m32",
+                            ((n / 16) as u32, ((m + 31) / 32) as u32, g_splits as u32),
+                            (128, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(trellis))
+                                .v(a_h128_ptr)
+                                .v(c_raw_ptr)
+                                .v(m as i32)
+                                .v(n as i32)
+                                .v(k as i32)
+                                .v(*bits as i32)
+                                .v(cb)
+                                .v(g_splits as i32),
+                        )?;
+                    } else {
+                        self.launch_on(
+                            stream,
+                            "glm53_exl3_dense_gemm",
+                            ((n / 16) as u32, ((m + 15) / 16) as u32, g_splits as u32),
+                            (128, 1, 1),
+                            0,
+                            KArgs::new()
+                                .v(dp(trellis))
+                                .v(a_h128_ptr)
+                                .v(c_raw_ptr)
+                                .v(m as i32)
+                                .v(n as i32)
+                                .v(k as i32)
+                                .v(*bits as i32)
+                                .v(cb)
+                                .v(g_splits as i32),
+                        )?;
+                    }
                     self.launch_on(
                         stream,
                         "glm53_exl3_post_h128",
@@ -1893,7 +2103,7 @@ impl Glm53Kernels {
                         MAX_VERIFY_GLM53,
                         site,
                     );
-                    if m >= 32 && matches!(*bits, 2..=6) {
+                    if m >= 32 && matches!(*bits, 2..=6 | 8) {
                         self.launch_on(
                             stream,
                             "glm53_exl3_dense_gemm_m64",
@@ -4790,7 +5000,7 @@ mod tests {
             let comm_pos: Vec<i32> = (0..base_pos as i32).collect();
             let d_cpos_comm = dev.htod_sync_copy(&comm_pos)?;
             k.launch("glm53_dsa_idx_build_kpool", (((base_pos + 7) / 4 + 1) as u32, 1, 1), (128, 1, 1), 0,
-                KArgs::new().v(dp(&d_k)).v(dp(&d_g)).v(dp(&d_ape)).v(dp(&d_pool)).v(dp(&d_cpos_comm)).v(base_pos as i32))?;
+                KArgs::new().v(dp(&d_k)).v(dp(&d_g)).v(dp(&d_ape)).v(dp(&d_pool)).v(dp(&d_cpos_comm)).v(base_pos as i32).v(i32::MAX))?;
 
             let d_scores = dev.alloc_zeros::<f32>(m * score_stride)?;
             let d_kvl_tree = dev.htod_sync_copy(&vec![base_pos as i32; m])?;
@@ -4806,7 +5016,7 @@ mod tests {
             k.launch("glm53_dsa_select_topk_kpool_tree", (m as u32, 1, 1), (256, 1, 1), 0,
                 KArgs::new().v(dp(&d_scores)).v(dp(&d_qidx)).v(dp(&d_hw)).v(dp(&d_k)).v(dp(&d_g)).v(dp(&d_ape))
                     .v(dp(&d_par)).v(dp(&d_dep)).v(dp(&d_bpos)).v(dp(&d_sel_tree)).v(dp(&d_cnt_tree))
-                    .v(m as i32).v(score_stride as i32).v(sel_stride as i32).v(topk as i32))?;
+                    .v(m as i32).v(score_stride as i32).v(sel_stride as i32).v(topk as i32).v(i32::MAX))?;
             k.sync()?;
 
             let sel_tree = dtoh_subslice(&dev, &d_sel_tree, m * sel_stride)?;
@@ -4825,12 +5035,12 @@ mod tests {
             let pool_ptrs = dev.htod_sync_copy(&[dp(&d_pool)])?;
             let d_path = dev.htod_sync_copy(&[0i32, 2, 4, 6])?;
             k.launch("glm53_dsa_compact_tree_rows", (1u32, 1, 1), (256, 1, 1), 0,
-                KArgs::new().v(dp(&k_ptrs)).v(dp(&d_path)).v(4i32).v(base_pos as i32).v((128 * 2) as i32).v(1i32))?;
+                KArgs::new().v(dp(&k_ptrs)).v(dp(&d_path)).v(4i32).v(base_pos as i32).v((128 * 2) as i32).v(1i32).v(i32::MAX))?;
             k.launch("glm53_dsa_compact_tree_rows", (1u32, 1, 1), (256, 1, 1), 0,
-                KArgs::new().v(dp(&g_ptrs)).v(dp(&d_path)).v(4i32).v(base_pos as i32).v((128 * 2) as i32).v(1i32))?;
+                KArgs::new().v(dp(&g_ptrs)).v(dp(&d_path)).v(4i32).v(base_pos as i32).v((128 * 2) as i32).v(1i32).v(i32::MAX))?;
             k.launch("glm53_dsa_idx_build_kpool_all", (1u32, 2u32, 1), (128, 1, 1), 0,
                 KArgs::new().v(dp(&k_ptrs)).v(dp(&g_ptrs)).v(dp(&ape_ptrs)).v(dp(&pool_ptrs))
-                    .v(base_pos as i32).v(4i32).v(1i32))?;
+                    .v(base_pos as i32).v(4i32).v(1i32).v(i32::MAX))?;
             k.sync()?;
 
             // Reference linear selection on compacted Branch C for node 6 (now at logical pos `base_pos + 3`)
@@ -5475,6 +5685,588 @@ mod tests {
         println!(
             "GLM53_HIDRAFT_32K_PARITY_SPEED ctx={ctx_len} cos_k={cos_k:.6} cos_v={cos_v:.6} select_pack_1L={us:.1}us PASS"
         );
+        Ok(())
+    }
+
+    fn cos_and_max_diff_bf16(a: &[u16], b_f32: &[f32]) -> (f64, f32) {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_d = 0.0f32;
+        for (&ua, &fb) in a.iter().zip(b_f32.iter()) {
+            let fa = bf16::from_bits(ua).to_f32();
+            let d = (fa - fb).abs();
+            if d > max_d {
+                max_d = d;
+            }
+            dot += (fa as f64) * (fb as f64);
+            na += (fa as f64) * (fa as f64);
+            nb += (fb as f64) * (fb as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        (cos, max_d)
+    }
+
+    fn cpu_swiglu_clamp(gate: f32, up: f32, limit: f32) -> f32 {
+        let g = if limit > 0.0 { gate.min(limit) } else { gate };
+        let u = if limit > 0.0 { up.clamp(-limit, limit) } else { up };
+        let silu = g / (1.0f32 + (-g).exp());
+        bf16::from_f32(silu * u).to_f32()
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_wave_d_exl3_and_fp8_block128_parity() -> Result<()> {
+        use crate::exl3::Codebook;
+        use crate::glm53::config::Glm53Config;
+        use crate::glm53::pack::{Fp8ScaleFmt, Glm53Pack, LinearStorage};
+        use crate::glm53::tp::shard::Glm53Shard;
+        use safetensors::tensor::{Dtype, TensorView};
+        use std::collections::{BTreeMap, HashSet};
+
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+        let vmm = VmmArena::new(&dev).ok();
+        let mut seed = 0x53F1_000D_EAE3_9F81u64;
+
+        let make_tr = |s: &mut u64, k_dim: usize, n_dim: usize, bits: usize| -> Vec<u32> {
+            let n_words = (k_dim / 16) * (n_dim / 16) * 8 * bits;
+            (0..n_words)
+                .map(|_| ((lcg(s) >> 32) as u32))
+                .collect()
+        };
+        let make_signs = |s: &mut u64, len: usize| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    let v = 0.35f32 + 0.5f32 * ((lcg(s) >> 40) as f32 / (1u64 << 24) as f32);
+                    let sgn = if (lcg(s) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    f32_to_f16(v * sgn)
+                })
+                .collect()
+        };
+        let run_exl3_ref = |d_tr: &CudaSlice<u32>,
+                            d_suh: &CudaSlice<u16>,
+                            d_svh: &CudaSlice<u16>,
+                            d_x: &CudaSlice<u16>,
+                            d_a: &CudaSlice<u16>,
+                            d_cr: &CudaSlice<f32>,
+                            d_y: &CudaSlice<u16>,
+                            m: usize,
+                            n: usize,
+                            k_dim: usize,
+                            bits: usize,
+                            cb: Codebook|
+         -> Result<Vec<f32>> {
+            let cb_i = cb.kernel_id();
+            k.launch(
+                "glm53_exl3_prep_h128",
+                ((k_dim / 128) as u32, m as u32, 1),
+                (32, 1, 1),
+                0,
+                KArgs::new().v(dp(d_x)).v(dp(d_suh)).v(dp(d_a)).v(m as i32).v(k_dim as i32),
+            )?;
+            k.launch(
+                "glm53_exl3_dense_gemm",
+                ((n / 16) as u32, ((m + 15) / 16) as u32, 1),
+                (128, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(d_tr))
+                    .v(dp(d_a))
+                    .v(dp(d_cr))
+                    .v(m as i32)
+                    .v(n as i32)
+                    .v(k_dim as i32)
+                    .v(bits as i32)
+                    .v(cb_i)
+                    .v(1i32),
+            )?;
+            k.launch(
+                "glm53_exl3_post_h128",
+                ((n / 128) as u32, m as u32, 1),
+                (32, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(d_cr))
+                    .v(dp(d_svh))
+                    .v(dp(d_y))
+                    .v(m as i32)
+                    .v(n as i32)
+                    .v(1i32),
+            )?;
+            k.sync()?;
+            let got = dtoh_subslice(&dev, d_y, m * n)?;
+            Ok(got.into_iter().map(|u| bf16::from_bits(u).to_f32()).collect())
+        };
+
+        // 1. EXL3 Dense Fast (K=2,3,4,6; M<=16; g_splits=1 direct SVH & g_splits=4 staged), M32, and M64 (K=8)
+        let dense_cases: &[(usize, usize, usize, Codebook, &[usize])] = &[
+            // g_splits = 1 (n/128 = 20): fused SVH direct store
+            (2560, 512, 2, Codebook::Mcg, &[1, 4, 16]),
+            (2560, 512, 3, Codebook::Mul1, &[1, 4, 16]),
+            (2560, 512, 4, Codebook::Mul1, &[1, 16]),
+            (2560, 512, 6, Codebook::Mcg, &[1, 16]),
+            // g_splits = 4 (n/128 = 2): fast + M32 + M64 (K=8)
+            (256, 512, 2, Codebook::Mul1, &[8, 24]),
+            (256, 512, 3, Codebook::Mcg, &[8]),
+            (256, 512, 4, Codebook::Mul1, &[8, 24, 48]),
+            (256, 512, 6, Codebook::Mul1, &[8, 24]),
+            (256, 512, 8, Codebook::Mcg, &[1, 24, 48]),
+            (256, 512, 8, Codebook::Mul1, &[24, 48]),
+        ];
+        for &(n_dim, k_dim, bits, cb, m_list) in dense_cases {
+            let max_m = *m_list.iter().max().unwrap();
+            let tr = make_tr(&mut seed, k_dim, n_dim, bits);
+            let suh = make_signs(&mut seed, k_dim);
+            let svh = make_signs(&mut seed, n_dim);
+            let h_x: Vec<u16> = (0..max_m * k_dim)
+                .map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits())
+                .collect();
+            let d_tr = dev.htod_sync_copy(&tr)?;
+            let d_suh = dev.htod_sync_copy(&suh)?;
+            let d_svh = dev.htod_sync_copy(&svh)?;
+            let d_x = dev.htod_sync_copy(&h_x)?;
+            let d_a = dev.alloc_zeros::<u16>(max_m * k_dim)?;
+            let d_cr = dev.alloc_zeros::<f32>(4 * max_m * n_dim)?;
+            let d_y_fast = dev.alloc_zeros::<u16>(max_m * n_dim)?;
+            let d_y_ref = dev.alloc_zeros::<u16>(max_m * n_dim)?;
+
+            let w = weights::LinearWeight::Exl3 {
+                trellis: dev.htod_sync_copy(&tr)?,
+                suh: dev.htod_sync_copy(&suh)?,
+                svh: dev.htod_sync_copy(&svh)?,
+                k_in: k_dim,
+                n_out: n_dim,
+                bits,
+                codebook: cb,
+            };
+
+            for &m in m_list {
+                k.linear_forward(&w, dp(&d_x), dp(&d_y_fast), dp(&d_a), dp(&d_cr), m, "test_exl3_waved")?;
+                k.sync()?;
+                let got_fast = dtoh_subslice(&dev, &d_y_fast, m * n_dim)?;
+                let y_ref = run_exl3_ref(&d_tr, &d_suh, &d_svh, &d_x, &d_a, &d_cr, &d_y_ref, m, n_dim, k_dim, bits, cb)?;
+                let (cos, max_d) = cos_and_max_diff_bf16(&got_fast, &y_ref);
+                ensure!(
+                    cos >= 0.9995,
+                    "EXL3 dense parity fail bits={bits} cb={cb:?} m={m} n={n_dim} k={k_dim}: cos={cos:.6} max_d={max_d}"
+                );
+            }
+        }
+
+        // 2. EXL3 Grouped MoE Fast (`glm53_exl3_moe_{w13,w2}_grouped_fast` for K=2,3,4,6 vs reference grouped kernels)
+        {
+            let (e_cnt, h, i_loc, m, topk) = (4usize, 256usize, 256usize, 4usize, 2usize);
+            let total_pairs = m * topk;
+            let max_tiles = total_pairs.min(e_cnt) + total_pairs / 16 + e_cnt;
+            let h_x: Vec<u16> = (0..m * h).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits()).collect();
+            let h_topk_ids: Vec<i32> = vec![0, 2, 1, 2, 2, 3, 0, 1];
+            let h_topk_w: Vec<f32> = vec![0.6, 0.4, 0.7, 0.3, 0.5, 0.5, 0.8, 0.2];
+            let d_x = dev.htod_sync_copy(&h_x)?;
+            let d_topk_ids = dev.htod_sync_copy(&h_topk_ids)?;
+            let d_topk_w = dev.htod_sync_copy(&h_topk_w)?;
+            let d_sorted = dev.alloc_zeros::<i32>(total_pairs)?;
+            let d_tloc = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_tstart = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_tlen = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_ntiles = dev.alloc_zeros::<i32>(1)?;
+            let d_a1 = dev.alloc_zeros::<u16>(total_pairs * h)?;
+            let d_a3 = dev.alloc_zeros::<u16>(total_pairs * h)?;
+            let d_g = dev.alloc_zeros::<f32>(total_pairs * i_loc)?;
+            let d_u = dev.alloc_zeros::<f32>(total_pairs * i_loc)?;
+            let d_mid = dev.alloc_zeros::<u16>(total_pairs * i_loc)?;
+            let d_w2r = dev.alloc_zeros::<f32>(total_pairs * h)?;
+            let d_shared_z = dev.alloc_zeros::<u16>(m * h)?;
+            let d_out_fast = dev.alloc_zeros::<u16>(m * h)?;
+            let d_out_ref = dev.alloc_zeros::<u16>(m * h)?;
+
+            for &(bits, cb) in &[(2usize, Codebook::Mcg), (3, Codebook::Mul1), (4, Codebook::Mul1), (6, Codebook::Mcg)] {
+                let mut experts = Vec::with_capacity(e_cnt);
+                for _ in 0..e_cnt {
+                    experts.push(weights::ExpertExl3 {
+                        w1_tr: dev.htod_sync_copy(&make_tr(&mut seed, h, i_loc, bits))?,
+                        w1_suh: dev.htod_sync_copy(&make_signs(&mut seed, h))?,
+                        w1_svh: dev.htod_sync_copy(&make_signs(&mut seed, i_loc))?,
+                        w3_tr: dev.htod_sync_copy(&make_tr(&mut seed, h, i_loc, bits))?,
+                        w3_suh: dev.htod_sync_copy(&make_signs(&mut seed, h))?,
+                        w3_svh: dev.htod_sync_copy(&make_signs(&mut seed, i_loc))?,
+                        w2_tr: dev.htod_sync_copy(&make_tr(&mut seed, i_loc, h, bits))?,
+                        w2_suh: dev.htod_sync_copy(&make_signs(&mut seed, i_loc))?,
+                        w2_svh: dev.htod_sync_copy(&make_signs(&mut seed, h))?,
+                    });
+                }
+                let dummy_lin = || weights::LinearWeight::Bf16 {
+                    w: dev.alloc_zeros::<u16>(1).unwrap(),
+                    n_out: 1,
+                    k_in: 1,
+                };
+                let moe = weights::MoeMlpWeights::build_exl3(
+                    &dev,
+                    dummy_lin(),
+                    dev.alloc_zeros::<f32>(e_cnt)?,
+                    weights::DenseMlpWeights { gate_proj: dummy_lin(), up_proj: dummy_lin(), down_proj: dummy_lin() },
+                    experts,
+                    bits,
+                    cb,
+                    i_loc,
+                    0,
+                    e_cnt,
+                )?;
+                let weights::MoeExperts::Exl3 {
+                    w1_tr_ptrs, w3_tr_ptrs, w2_tr_ptrs,
+                    suh1_ptrs, suh3_ptrs, svh1_ptrs, svh3_ptrs, suh2_ptrs, svh2_ptrs, ..
+                } = &moe.bank else { unreachable!() };
+                let cb_i = cb.kernel_id();
+
+                for (use_fast, d_out) in [(true, &d_out_fast), (false, &d_out_ref)] {
+                    k.launch(
+                        "glm53_exl3_moe_prep_w13",
+                        ((h / 128) as u32, total_pairs as u32, 2),
+                        (32, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&d_x)).v(dp(&d_topk_ids)).v(dp(suh1_ptrs)).v(dp(suh3_ptrs))
+                            .v(dp(&d_a1)).v(dp(&d_a3)).v(m as i32).v(topk as i32).v(h as i32).v(0i32).v(e_cnt as i32),
+                    )?;
+                    k.launch(
+                        "glm53_exl3_moe_plan",
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&d_topk_ids)).v(dp(&d_sorted)).v(dp(&d_tloc)).v(dp(&d_tstart)).v(dp(&d_tlen)).v(dp(&d_ntiles))
+                            .v(total_pairs as i32).v(0i32).v(e_cnt as i32).v(max_tiles as i32),
+                    )?;
+                    let (w13_name, w13_grid, w13_blk) = if use_fast {
+                        ("glm53_exl3_moe_w13_grouped_fast", ((i_loc / 128) as u32, max_tiles as u32, 2), (256, 1, 1))
+                    } else {
+                        ("glm53_exl3_moe_w13_grouped", ((i_loc / 16) as u32, max_tiles as u32, 2), (128, 1, 1))
+                    };
+                    k.launch(
+                        w13_name,
+                        w13_grid,
+                        w13_blk,
+                        0,
+                        KArgs::new()
+                            .v(dp(w1_tr_ptrs)).v(dp(w3_tr_ptrs)).v(dp(&d_sorted)).v(dp(&d_tloc))
+                            .v(dp(&d_tstart)).v(dp(&d_tlen)).v(dp(&d_ntiles)).v(dp(&d_a1)).v(dp(&d_a3))
+                            .v(dp(&d_g)).v(dp(&d_u)).v(i_loc as i32).v(h as i32).v(bits as i32).v(cb_i),
+                    )?;
+                    k.launch(
+                        "glm53_exl3_moe_swiglu_prep_w2",
+                        ((i_loc / 128) as u32, total_pairs as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&d_g)).v(dp(&d_u)).v(dp(&d_topk_ids)).v(dp(svh1_ptrs)).v(dp(svh3_ptrs))
+                            .v(dp(suh2_ptrs)).v(dp(&d_mid)).v(total_pairs as i32).v(i_loc as i32)
+                            .v(0i32).v(e_cnt as i32).v(10.0f32),
+                    )?;
+                    let (w2_name, w2_grid, w2_blk) = if use_fast {
+                        ("glm53_exl3_moe_w2_grouped_fast", ((h / 128) as u32, max_tiles as u32, 1), (256, 1, 1))
+                    } else {
+                        ("glm53_exl3_moe_w2_grouped", ((h / 16) as u32, max_tiles as u32, 1), (128, 1, 1))
+                    };
+                    k.launch(
+                        w2_name,
+                        w2_grid,
+                        w2_blk,
+                        0,
+                        KArgs::new()
+                            .v(dp(w2_tr_ptrs)).v(dp(&d_sorted)).v(dp(&d_tloc)).v(dp(&d_tstart)).v(dp(&d_tlen))
+                            .v(dp(&d_ntiles)).v(dp(&d_mid)).v(dp(&d_w2r)).v(h as i32).v(i_loc as i32).v(bits as i32).v(cb_i),
+                    )?;
+                    k.launch(
+                        "glm53_exl3_moe_post_reduce_bf16",
+                        ((h / 128) as u32, m as u32, 1),
+                        (32, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&d_w2r)).v(dp(&d_topk_ids)).v(dp(&d_topk_w)).v(dp(svh2_ptrs))
+                            .v(dp(&d_shared_z)).v(dp(d_out)).v(m as i32).v(topk as i32).v(h as i32).v(0i32).v(e_cnt as i32),
+                    )?;
+                }
+                k.sync()?;
+                let got_fast = dtoh_subslice(&dev, &d_out_fast, m * h)?;
+                let got_ref: Vec<f32> = dtoh_subslice(&dev, &d_out_ref, m * h)?
+                    .into_iter()
+                    .map(|u| bf16::from_bits(u).to_f32())
+                    .collect();
+                let (cos, max_d) = cos_and_max_diff_bf16(&got_fast, &got_ref);
+                ensure!(
+                    cos >= 0.9995,
+                    "EXL3 MoE grouped fast parity fail bits={bits} cb={cb:?}: cos={cos:.6} max_d={max_d}"
+                );
+            }
+        }
+
+        // 3. Synthetic HF Block-128 FP8 (`F32` `[N/128, K/128]`) + MXFP8 (`U8` `[N, K/32]`) direct loader + Inner-TP slice
+        {
+            struct CleanDir(std::path::PathBuf);
+            impl Drop for CleanDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp = std::env::temp_dir().join(format!("glm53_waved_fp8_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp)?;
+            let _guard = CleanDir(tmp.clone());
+
+            let cfg_json = serde_json::json!({
+                "model_type": "glm5_next",
+                "vocab_size": 256,
+                "hidden_size": 256,
+                "intermediate_size": 2048,
+                "moe_intermediate_size": 1024,
+                "num_hidden_layers": 2,
+                "first_k_dense_replace": 1,
+                "num_attention_heads": 64,
+                "num_key_value_heads": 64,
+                "linear_num_heads": 64,
+                "n_routed_experts": 288,
+                "num_experts_per_tok": 2
+            });
+            std::fs::write(tmp.join("config.json"), serde_json::to_string_pretty(&cfg_json)?)?;
+
+            // Deterministic E4M3 codes avoiding NaN (0x7f, 0xff)
+            let make_fp8_u8 = |s: &mut u64, len: usize| -> Vec<u8> {
+                (0..len)
+                    .map(|_| {
+                        let sign = ((lcg(s) >> 63) as u8) << 7;
+                        let exp = 3u8 + ((lcg(s) >> 56) as u8 % 5); // exp 3..7 (well inside normal FP8)
+                        let man = (lcg(s) >> 48) as u8 & 7;
+                        sign | (exp << 3) | man
+                    })
+                    .collect()
+            };
+            let n_dim = 256usize;
+            let k_dim = 256usize;
+            let qw = make_fp8_u8(&mut seed, n_dim * k_dim);
+            let qsc_f32: Vec<f32> = (0..4).map(|i| 0.25f32 + 0.15 * i as f32).collect();
+            let qsc_bytes: Vec<u8> = qsc_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+            let kw = make_fp8_u8(&mut seed, n_dim * k_dim);
+            let ksc_u8: Vec<u8> = (0..(n_dim * (k_dim / 32)))
+                .map(|_| 124u8 + ((lcg(&mut seed) >> 56) as u8 % 5))
+                .collect();
+
+            let mut views = BTreeMap::new();
+            views.insert("blk.0.attn.q_proj.weight", TensorView::new(Dtype::F8_E4M3, vec![n_dim, k_dim], &qw)?);
+            views.insert("blk.0.attn.q_proj.weight_scale_inv", TensorView::new(Dtype::F32, vec![n_dim / 128, k_dim / 128], &qsc_bytes)?);
+            views.insert("blk.0.attn.k_proj.weight", TensorView::new(Dtype::F8_E4M3, vec![n_dim, k_dim], &kw)?);
+            views.insert("blk.0.attn.k_proj.weight_scale_inv", TensorView::new(Dtype::U8, vec![n_dim, k_dim / 32], &ksc_u8)?);
+            safetensors::serialize_to_file(views, None, &tmp.join("model.safetensors"))?;
+
+            let cfg = Glm53Config::load(&tmp, None)?;
+            ensure!(Glm53Shard::exl3_moe_inner_tp(&cfg, 8) && !Glm53Shard::exl3_moe_inner_tp(&cfg, 1));
+            let sh = Glm53Shard::new(&cfg, 8, 3)?;
+            let (si0, si1, siloc, se0, se1) = sh.moe_slice_params(&cfg);
+            ensure!(si0 == 3 * 128 && si1 == 4 * 128 && siloc == 128 && se0 == 0 && se1 == 288);
+
+            let pack = Glm53Pack::open(&tmp, None)?;
+            ensure!(matches!(
+                pack.linear_storage("blk.0.attn.q_proj")?,
+                LinearStorage::Fp8Block { in_features: 256, out_features: 256, block_n: 128, block_k: 128, scale_fmt: Fp8ScaleFmt::F32Block }
+            ));
+            ensure!(matches!(
+                pack.linear_storage("blk.0.attn.k_proj")?,
+                LinearStorage::Fp8Block { in_features: 256, out_features: 256, block_n: 1, block_k: 32, scale_fmt: Fp8ScaleFmt::Ue8m0Block }
+            ));
+
+            let presliced = HashSet::new();
+            // Partial N-slice [128..256) on Block-128 F32
+            let w_q_sub = weights::load_linear_slice(&dev, vmm.as_ref(), &pack, &presliced, "blk.0.attn.q_proj", 0, 256, 128, 256)?;
+            // Partial K-slice [128..256), N-slice [0..128) on MXFP8 U8
+            let w_k_sub = weights::load_linear_slice(&dev, vmm.as_ref(), &pack, &presliced, "blk.0.attn.k_proj", 128, 256, 0, 128)?;
+
+            let m_fp8 = 4usize;
+            let h_xq: Vec<u16> = (0..m_fp8 * 256).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.25)).to_bits()).collect();
+            let d_xq = dev.htod_sync_copy(&h_xq)?;
+            let d_yq = dev.alloc_zeros::<u16>(m_fp8 * 128)?;
+            k.linear_forward(&w_q_sub, dp(&d_xq), dp(&d_yq), 0, 0, m_fp8, "test_fp8_b128")?;
+            k.sync()?;
+            let got_yq = dtoh_subslice(&dev, &d_yq, m_fp8 * 128)?;
+            let mut ref_yq = vec![0.0f32; m_fp8 * 128];
+            for r in 0..m_fp8 {
+                for n_loc in 0..128 {
+                    let row = 128 + n_loc;
+                    let mut acc = 0.0f32;
+                    for col in 0..256 {
+                        let wv = crate::fp4l::pack::e4m3(qw[row * 256 + col]) * qsc_f32[(row / 128) * 2 + (col / 128)];
+                        acc += bf16::from_bits(h_xq[r * 256 + col]).to_f32() * wv;
+                    }
+                    ref_yq[r * 128 + n_loc] = acc;
+                }
+            }
+            let (cos_q, md_q) = cos_and_max_diff_bf16(&got_yq, &ref_yq);
+            ensure!(cos_q >= 0.999, "Block-128 F32 FP8 loader slice parity fail: cos={cos_q:.6} max_d={md_q}");
+
+            let h_xk: Vec<u16> = (0..m_fp8 * 128).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.25)).to_bits()).collect();
+            let d_xk = dev.htod_sync_copy(&h_xk)?;
+            let d_yk = dev.alloc_zeros::<u16>(m_fp8 * 128)?;
+            k.linear_forward(&w_k_sub, dp(&d_xk), dp(&d_yk), 0, 0, m_fp8, "test_mxfp8")?;
+            k.sync()?;
+            let got_yk = dtoh_subslice(&dev, &d_yk, m_fp8 * 128)?;
+            let mut ref_yk = vec![0.0f32; m_fp8 * 128];
+            for r in 0..m_fp8 {
+                for row in 0..128 {
+                    let mut acc = 0.0f32;
+                    for c_loc in 0..128 {
+                        let col = 128 + c_loc;
+                        let sc = crate::fp4l::pack::ue8m0(ksc_u8[row * 8 + (col / 32)]);
+                        let wv = crate::fp4l::pack::e4m3(kw[row * 256 + col]) * sc;
+                        acc += bf16::from_bits(h_xk[r * 128 + c_loc]).to_f32() * wv;
+                    }
+                    ref_yk[r * 128 + row] = acc;
+                }
+            }
+            let (cos_k, md_k) = cos_and_max_diff_bf16(&got_yk, &ref_yk);
+            ensure!(cos_k >= 0.999, "MXFP8 U8 loader slice parity fail: cos={cos_k:.6} max_d={md_k}");
+            println!("GLM53_WAVE_D_FP8_LOADER PASS Block128_F32_cos={cos_q:.5} MXFP8_U8_cos={cos_k:.5}");
+        }
+
+        // 4. Grouped Fp8B32 MoE pipeline (`w13_grouped` + `swiglu` + `w2_grouped` + `post_reduce_bf16`) vs CPU ref
+        {
+            let (e_cnt, h, i_loc, m, topk, lim) = (4usize, 256usize, 256usize, 4usize, 2usize, 10.0f32);
+            let total_pairs = m * topk;
+            let max_tiles = total_pairs.min(e_cnt) + total_pairs / 16 + e_cnt;
+            let h_x: Vec<u16> = (0..m * h).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits()).collect();
+            let h_topk_ids: Vec<i32> = vec![0, 3, 1, 2, 0, 2, 1, 3];
+            let h_topk_w: Vec<f32> = vec![0.65, 0.35, 0.75, 0.25, 0.45, 0.55, 0.85, 0.15];
+
+            struct CpuExp {
+                w1_w8: Vec<u8>, w1_sc: Vec<f32>,
+                w3_w8: Vec<u8>, w3_sc: Vec<f32>,
+                w2_w8: Vec<u8>, w2_sc: Vec<f32>,
+            }
+            let mut cpu_exp = Vec::with_capacity(e_cnt);
+            let mut gpu_exp = Vec::with_capacity(e_cnt);
+            for _ in 0..e_cnt {
+                let g_raw: Vec<u16> = (0..i_loc * h).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits()).collect();
+                let u_raw: Vec<u16> = (0..i_loc * h).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits()).collect();
+                let d_raw: Vec<u16> = (0..h * i_loc).map(|_| bf16::from_f32(rand_f32(&mut seed, 0.35)).to_bits()).collect();
+                let (w1_w8, w1_sc, _) = crate::minicpm5::pack::quantize_fp8_b32(&g_raw, i_loc, h);
+                let (w3_w8, w3_sc, _) = crate::minicpm5::pack::quantize_fp8_b32(&u_raw, i_loc, h);
+                let (w2_w8, w2_sc, _) = crate::minicpm5::pack::quantize_fp8_b32(&d_raw, h, i_loc);
+                gpu_exp.push(weights::ExpertFp8B32 {
+                    w1_w8: WeightBuf::upload(&dev, vmm.as_ref(), &w1_w8)?,
+                    w1_sc: dev.htod_sync_copy(&w1_sc)?,
+                    w3_w8: WeightBuf::upload(&dev, vmm.as_ref(), &w3_w8)?,
+                    w3_sc: dev.htod_sync_copy(&w3_sc)?,
+                    w2_w8: WeightBuf::upload(&dev, vmm.as_ref(), &w2_w8)?,
+                    w2_sc: dev.htod_sync_copy(&w2_sc)?,
+                });
+                cpu_exp.push(CpuExp { w1_w8, w1_sc, w3_w8, w3_sc, w2_w8, w2_sc });
+            }
+            let dummy_lin = || weights::LinearWeight::Bf16 {
+                w: dev.alloc_zeros::<u16>(1).unwrap(), n_out: 1, k_in: 1,
+            };
+            let moe = weights::MoeMlpWeights::build_fp8_b32(
+                &dev,
+                dummy_lin(),
+                dev.alloc_zeros::<f32>(e_cnt)?,
+                weights::DenseMlpWeights { gate_proj: dummy_lin(), up_proj: dummy_lin(), down_proj: dummy_lin() },
+                gpu_exp,
+                i_loc,
+                0,
+                e_cnt,
+            )?;
+            let weights::MoeExperts::Fp8B32 {
+                w1_ptrs, sc1_ptrs, w3_ptrs, sc3_ptrs, w2_ptrs, sc2_ptrs, ..
+            } = &moe.bank else { unreachable!() };
+
+            let d_x = dev.htod_sync_copy(&h_x)?;
+            let d_topk_ids = dev.htod_sync_copy(&h_topk_ids)?;
+            let d_topk_w = dev.htod_sync_copy(&h_topk_w)?;
+            let d_sorted = dev.alloc_zeros::<i32>(total_pairs)?;
+            let d_tloc = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_tstart = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_tlen = dev.alloc_zeros::<i32>(max_tiles)?;
+            let d_ntiles = dev.alloc_zeros::<i32>(1)?;
+            let d_g = dev.alloc_zeros::<f32>(total_pairs * i_loc)?;
+            let d_u = dev.alloc_zeros::<f32>(total_pairs * i_loc)?;
+            let d_mid = dev.alloc_zeros::<u16>(total_pairs * i_loc)?;
+            let d_w2r = dev.alloc_zeros::<f32>(total_pairs * h)?;
+            let d_shared_z = dev.alloc_zeros::<u16>(m * h)?;
+            let d_out = dev.alloc_zeros::<u16>(m * h)?;
+
+            k.launch(
+                "glm53_exl3_moe_plan",
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_topk_ids)).v(dp(&d_sorted)).v(dp(&d_tloc)).v(dp(&d_tstart)).v(dp(&d_tlen)).v(dp(&d_ntiles))
+                    .v(total_pairs as i32).v(0i32).v(e_cnt as i32).v(max_tiles as i32),
+            )?;
+            let nt_w13 = (i_loc + 15) / 16;
+            k.launch(
+                "glm53_fp8_b32_moe_w13_grouped",
+                (nt_w13 as u32, max_tiles as u32, 2),
+                (128, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(w1_ptrs)).v(dp(sc1_ptrs)).v(dp(w3_ptrs)).v(dp(sc3_ptrs))
+                    .v(dp(&d_sorted)).v(dp(&d_tloc)).v(dp(&d_tstart)).v(dp(&d_tlen)).v(dp(&d_ntiles))
+                    .v(dp(&d_x)).v(dp(&d_g)).v(dp(&d_u))
+                    .v(topk as i32).v(i_loc as i32).v(h as i32).v(nt_w13 as i32),
+            )?;
+            k.launch(
+                "glm53_fp8_b32_moe_swiglu",
+                (((i_loc + 255) / 256) as u32, total_pairs as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_g)).v(dp(&d_u)).v(dp(&d_mid)).v(total_pairs as i32).v(i_loc as i32).v(lim),
+            )?;
+            let nt_w2 = (h + 15) / 16;
+            k.launch(
+                "glm53_fp8_b32_moe_w2_grouped",
+                (nt_w2 as u32, max_tiles as u32, 1),
+                (128, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(w2_ptrs)).v(dp(sc2_ptrs))
+                    .v(dp(&d_sorted)).v(dp(&d_tloc)).v(dp(&d_tstart)).v(dp(&d_tlen)).v(dp(&d_ntiles))
+                    .v(dp(&d_mid)).v(dp(&d_w2r)).v(h as i32).v(i_loc as i32).v(nt_w2 as i32),
+            )?;
+            k.launch(
+                "glm53_fp8_b32_moe_post_reduce_bf16",
+                (((h + 255) / 256) as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_w2r)).v(dp(&d_topk_ids)).v(dp(&d_topk_w)).v(dp(&d_shared_z)).v(dp(&d_out))
+                    .v(m as i32).v(topk as i32).v(h as i32).v(0i32).v(e_cnt as i32),
+            )?;
+            k.sync()?;
+            let got_moe = dtoh_subslice(&dev, &d_out, m * h)?;
+
+            let mut ref_moe = vec![0.0f32; m * h];
+            for row in 0..m {
+                let xr: Vec<f32> = (0..h).map(|c| bf16::from_bits(h_x[row * h + c]).to_f32()).collect();
+                for s in 0..topk {
+                    let p = row * topk + s;
+                    let eid = h_topk_ids[p] as usize;
+                    let wt = h_topk_w[p];
+                    let ex = &cpu_exp[eid];
+                    let g = crate::minicpm5::pack::fp8_b32_gemv_f32(&ex.w1_w8, &ex.w1_sc, &xr, i_loc, h);
+                    let u = crate::minicpm5::pack::fp8_b32_gemv_f32(&ex.w3_w8, &ex.w3_sc, &xr, i_loc, h);
+                    let mid: Vec<f32> = g.iter().zip(u.iter()).map(|(&gv, &uv)| cpu_swiglu_clamp(gv, uv, lim)).collect();
+                    let w2 = crate::minicpm5::pack::fp8_b32_gemv_f32(&ex.w2_w8, &ex.w2_sc, &mid, h, i_loc);
+                    for col in 0..h {
+                        ref_moe[row * h + col] += w2[col] * wt;
+                    }
+                }
+            }
+            let (cos_moe, md_moe) = cos_and_max_diff_bf16(&got_moe, &ref_moe);
+            ensure!(cos_moe >= 0.999, "Fp8B32 grouped MoE parity fail: cos={cos_moe:.6} max_d={md_moe}");
+            println!(
+                "GLM53_WAVE_D_PARITY PASS (EXL3 dense_fast/m32/m64 + grouped_moe_fast + Fp8B32 MoE cos={cos_moe:.5} max_d={md_moe:.5})"
+            );
+        }
+
         Ok(())
     }
 }

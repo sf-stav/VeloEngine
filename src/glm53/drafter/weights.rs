@@ -1,5 +1,5 @@
 //! `glm53::drafter::weights` — Unified `ShardReader`-backed GPU weight loader for BOTH
-//! DSpark (`RedHatAI/*-speculator.dspark`) and DFlash2 (`incoai/*-DFlash2`), supporting TP=1/2/4/8
+//! DSpark (`RedHatAI/*-speculator.dspark`) and DFlash2 (`incoai/*-DFlash2`), supporting TP=1/2/3/4/6/8
 //! sharding, own-or-borrowed `embed_tokens` & `lm_head`, and optional 4/6-MSE NVFP4 calibration.
 
 use super::config::{DrafterConfig, DrafterKind};
@@ -127,17 +127,14 @@ impl DrafterStDir {
             .reader
             .read_bytes_at(&e.shard_name, e.data_offset, e.data_len as usize, k)?;
         match e.dtype.as_str() {
-            "BF16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            "BF16" => Ok(crate::podread::pod_vec::<u16>(&raw)),
+            "F16" => Ok(crate::podread::pod_vec::<u16>(&raw)
+                .into_iter()
+                .map(|u| bf16::from_f32(half::f16::from_bits(u).to_f32()).to_bits())
                 .collect()),
-            "F16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| bf16::from_f32(half::f16::from_le_bytes([c[0], c[1]]).to_f32()).to_bits())
-                .collect()),
-            "F32" => Ok(raw
-                .chunks_exact(4)
-                .map(|c| bf16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_bits())
+            "F32" => Ok(crate::podread::pod_vec::<f32>(&raw)
+                .into_iter()
+                .map(|f| bf16::from_f32(f).to_bits())
                 .collect()),
             other => bail!("drafter tensor {k}: unsupported dtype {other}"),
         }
@@ -165,10 +162,7 @@ impl DrafterStDir {
             let raw = self
                 .reader
                 .read_bytes_at(&e.shard_name, e.data_offset + byte_off, byte_len, k)?;
-            return Ok(raw
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect());
+            return Ok(crate::podread::pod_vec::<u16>(&raw));
         }
         let all = self.read_bf16_u16(base)?;
         let mut out = Vec::with_capacity(rows * cols);
@@ -384,6 +378,85 @@ fn pack_nvfp4_46mse_weight(
     })
 }
 
+/// Balanced per-rank TP slice geometry for `DSpark` and `DFlash2` speculative drafters across
+/// ALL supported topologies (`TP = 1, 2, 3, 4, 6, 8`), preserving 128-block alignment on `fc` & MLP
+/// projections and exact integer GQA ratios (`qh_local / kvh_local == qh / kvh`) on every rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterShardPlan {
+    pub fc_col0: usize,
+    pub fc_col1: usize,
+    pub qh0: usize,
+    pub qh1: usize,
+    pub kvh0: usize,
+    pub kvh1: usize,
+    pub inter_i0: usize,
+    pub inter_i1: usize,
+}
+
+impl DrafterShardPlan {
+    fn aligned_split(total: usize, world: usize, rank: usize, name: &str) -> Result<(usize, usize)> {
+        for align in [128usize, 64, 32, 16, 1] {
+            if total % align == 0 && (total / align) >= world {
+                return Ok(crate::glm53::tp::shard::aligned_balanced_range(total, align, world, rank));
+            }
+        }
+        bail!("drafter {name} ({total}) cannot be partitioned across world {world}")
+    }
+
+    pub fn new(cfg: &DrafterConfig, world: usize, rank: usize) -> Result<Self> {
+        ensure!(world >= 1 && rank < world, "drafter invalid rank {rank} for world {world}");
+        let qh = cfg.num_attention_heads;
+        let kvh = cfg.num_key_value_heads;
+        ensure!(kvh > 0 && qh % kvh == 0, "drafter invalid GQA heads q={qh} kv={kvh}");
+        let g = qh / kvh;
+
+        let (fc_col0, fc_col1) = Self::aligned_split(cfg.tap_concat_dim(), world, rank, "tap_concat_dim")?;
+        let (inter_i0, inter_i1) = Self::aligned_split(cfg.intermediate_size, world, rank, "intermediate_size")?;
+
+        let (qh0, qh1, kvh0, kvh1) = if kvh >= world {
+            let (kv0, kv1) = crate::glm53::tp::shard::balanced_range(kvh, world, rank);
+            (kv0 * g, kv1 * g, kv0, kv1)
+        } else if world % kvh == 0 {
+            let reps = world / kvh;
+            ensure!(g >= reps, "drafter GQA group size {g} < replication factor {reps} (kvh={kvh}, world={world})");
+            let kv = rank / reps;
+            let sub_r = rank % reps;
+            let (q_sub0, q_sub1) = crate::glm53::tp::shard::balanced_range(g, reps, sub_r);
+            (kv * g + q_sub0, kv * g + q_sub1, kv, kv + 1)
+        } else {
+            bail!("drafter kv_heads {kvh} cannot partition cleanly across world {world}");
+        };
+
+        Ok(Self {
+            fc_col0,
+            fc_col1,
+            qh0,
+            qh1,
+            kvh0,
+            kvh1,
+            inter_i0,
+            inter_i1,
+        })
+    }
+
+    #[inline]
+    pub fn fc_cols_local(&self) -> usize {
+        self.fc_col1 - self.fc_col0
+    }
+    #[inline]
+    pub fn qh_local(&self) -> usize {
+        self.qh1 - self.qh0
+    }
+    #[inline]
+    pub fn kvh_local(&self) -> usize {
+        self.kvh1 - self.kvh0
+    }
+    #[inline]
+    pub fn inter_local(&self) -> usize {
+        self.inter_i1 - self.inter_i0
+    }
+}
+
 impl DrafterWeights {
     pub fn load(
         dev: &Arc<CudaDevice>,
@@ -394,26 +467,39 @@ impl DrafterWeights {
     ) -> Result<Self> {
         let target_shard = &target.shard;
         let cfg = DrafterConfig::load(dir)?;
-        let st = DrafterStDir::open(dir)?;
         let world = target_shard.world;
         let rank = target_shard.rank;
-        ensure!(cfg.tap_concat_dim() % world == 0, "drafter tap_concat_dim {} % {world} != 0", cfg.tap_concat_dim());
-        ensure!(cfg.num_attention_heads % world == 0, "drafter q_heads {} % {world} != 0", cfg.num_attention_heads);
-        ensure!(cfg.num_key_value_heads % world == 0, "drafter kv_heads {} % {world} != 0", cfg.num_key_value_heads);
-        ensure!(cfg.intermediate_size % world == 0, "drafter inter {} % {world} != 0", cfg.intermediate_size);
-
-        let h = cfg.hidden_size;
-        let hd = cfg.head_dim;
-        let fc_cols_local = cfg.tap_concat_dim() / world;
-        let fc_col0 = rank * fc_cols_local;
-        let qh_local = cfg.num_attention_heads / world;
-        let kvh_local = cfg.num_key_value_heads / world;
-        let inter_local = cfg.intermediate_size / world;
-
+        let plan = DrafterShardPlan::new(&cfg, world, rank)?;
         let use_bf12 = crate::opts::lookup("glm53-drafter-bf12")
             .and_then(crate::opts::get)
             .map(|v| crate::opts::is_on_value(&v))
             .unwrap_or(true);
+        let use_2bit_head = crate::opts::lookup("glm53-drafter-2bit-head")
+            .and_then(crate::opts::get)
+            .map(|v| crate::opts::is_on_value(&v))
+            .unwrap_or(true);
+        if let Some(cached) = try_load_drafter_stage(
+            dev,
+            dir,
+            &cfg,
+            &plan,
+            target,
+            nvfp4_calibrate,
+            use_bf12,
+            use_2bit_head,
+        )? {
+            return Ok(cached);
+        }
+
+        let st = DrafterStDir::open(dir)?;
+
+        let h = cfg.hidden_size;
+        let hd = cfg.head_dim;
+        let fc_col0 = plan.fc_col0;
+        let fc_cols_local = plan.fc_cols_local();
+        let qh_local = plan.qh_local();
+        let kvh_local = plan.kvh_local();
+        let inter_local = plan.inter_local();
         let load_lin = |name: &str, r0: usize, r1: usize, c0: usize, c1: usize| -> Result<LinearWeight> {
             let u = st.read_bf16_2d_slice(name, r0, r1, c0, c1)?;
             let n_out = r1 - r0;
@@ -456,10 +542,6 @@ impl DrafterWeights {
             None
         };
 
-        let use_2bit_head = crate::opts::lookup("glm53-drafter-2bit-head")
-            .and_then(crate::opts::get)
-            .map(|v| crate::opts::is_on_value(&v))
-            .unwrap_or(true);
         let (own_lm_head, lm_head_2bit) = if st.resolve("lm_head.weight").is_some() {
             let u = st.read_bf16_2d_slice(
                 "lm_head.weight",
@@ -538,12 +620,12 @@ impl DrafterWeights {
             }
         };
 
-        let q0 = rank * qh_local * hd;
-        let q1 = (rank + 1) * qh_local * hd;
-        let kv0 = rank * kvh_local * hd;
-        let kv1 = (rank + 1) * kvh_local * hd;
-        let i0 = rank * inter_local;
-        let i1 = (rank + 1) * inter_local;
+        let q0 = plan.qh0 * hd;
+        let q1 = plan.qh1 * hd;
+        let kv0 = plan.kvh0 * hd;
+        let kv1 = plan.kvh1 * hd;
+        let i0 = plan.inter_i0;
+        let i1 = plan.inter_i1;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
@@ -640,7 +722,7 @@ impl DrafterWeights {
         st.reader.evict_all();
         crate::uma_mem::trim(dev);
 
-        Ok(Self {
+        let out = Self {
             cfg,
             world,
             rank,
@@ -661,6 +743,427 @@ impl DrafterWeights {
             hidden_proj,
             conf_w,
             conf_b,
+        };
+        let _ = try_save_drafter_stage(dev, dir, &out, &plan, target, nvfp4_calibrate, use_bf12, use_2bit_head);
+        Ok(out)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DrafterStageConvMeta {
+    kernel_proj: crate::glm53::gpu::stage::LinMeta,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DrafterStageLayerMeta {
+    q_proj: crate::glm53::gpu::stage::LinMeta,
+    k_proj: crate::glm53::gpu::stage::LinMeta,
+    v_proj: crate::glm53::gpu::stage::LinMeta,
+    o_proj: crate::glm53::gpu::stage::LinMeta,
+    gate_proj: crate::glm53::gpu::stage::LinMeta,
+    up_proj: crate::glm53::gpu::stage::LinMeta,
+    down_proj: crate::glm53::gpu::stage::LinMeta,
+    attn_conv: Option<DrafterStageConvMeta>,
+    mlp_conv: Option<DrafterStageConvMeta>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DrafterStageMeta {
+    fc_col0: usize,
+    fc_cols_local: usize,
+    qh_local: usize,
+    kvh_local: usize,
+    inter_local: usize,
+    fc: crate::glm53::gpu::stage::LinMeta,
+    has_own_embed: bool,
+    own_lm_head: Option<crate::glm53::gpu::stage::LinMeta>,
+    lm_head_2bit: Option<(usize, usize, usize)>,
+    layers: Vec<DrafterStageLayerMeta>,
+    has_w1: bool,
+    has_w2: bool,
+    hidden_proj: Option<crate::glm53::gpu::stage::LinMeta>,
+    has_conf_w: bool,
+    conf_b: f32,
+}
+
+fn drafter_stage_fingerprint(
+    dir: &Path,
+    cfg: &DrafterConfig,
+    plan: &DrafterShardPlan,
+    target: &Glm53Weights,
+    nvfp4_calibrate: bool,
+    use_bf12: bool,
+    use_2bit_head: bool,
+) -> String {
+    let tag = format!(
+        "glm53-dft-v2:kind={:?}:layers={}:nv4={}:bf12={}:h2b={}:tgt={}:fc={}..{}:q={}..{}:kv={}..{}:i={}..{}",
+        cfg.kind,
+        cfg.num_hidden_layers,
+        u8::from(nvfp4_calibrate),
+        u8::from(use_bf12),
+        u8::from(use_2bit_head),
+        target.total_device_bytes,
+        plan.fc_col0,
+        plan.fc_col1,
+        plan.qh0,
+        plan.qh1,
+        plan.kvh0,
+        plan.kvh1,
+        plan.inter_i0,
+        plan.inter_i1,
+    );
+    crate::stage_cache::compute_fingerprint(dir, "glm53_dft", &target.shard.fingerprint_words(), &tag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_load_drafter_stage(
+    dev: &Arc<CudaDevice>,
+    dir: &Path,
+    cfg: &DrafterConfig,
+    plan: &DrafterShardPlan,
+    target: &Glm53Weights,
+    nvfp4_calibrate: bool,
+    use_bf12: bool,
+    use_2bit_head: bool,
+) -> Result<Option<DrafterWeights>> {
+    use crate::glm53::gpu::stage::read_lin;
+    use crate::stage_cache::{self, StageMode, StageReader};
+    let mode = stage_cache::mode();
+    if mode == StageMode::Off || mode == StageMode::On {
+        return Ok(None);
+    }
+    let fp = drafter_stage_fingerprint(dir, cfg, plan, target, nvfp4_calibrate, use_bf12, use_2bit_head);
+    let path = stage_cache::stage_path("glm53_dft", target.shard.world, target.shard.rank, &fp);
+    let Some((meta, mut rd)) = StageReader::open::<DrafterStageMeta>(&path, &fp)? else {
+        return Ok(None);
+    };
+    let t0 = std::time::Instant::now();
+    let res: Result<DrafterWeights> = (|| {
+        let fc = read_lin(&mut rd, dev, None, &meta.fc)?;
+        let hidden_norm = rd.next_slice::<u16>(dev)?;
+        let final_norm = rd.next_slice::<u16>(dev)?;
+        let own_embed = if meta.has_own_embed { Some(rd.next_slice::<u16>(dev)?) } else { None };
+        let own_lm_head = match meta.own_lm_head.as_ref() {
+            Some(lm) => Some(read_lin(&mut rd, dev, None, lm)?),
+            None => None,
+        };
+        let lm_head_2bit = match meta.lm_head_2bit {
+            Some((ntiles, k_in, n_out)) => Some(LmHead2Bit {
+                w2: crate::vmm_arena::WeightBuf::<u32>::from_stage(&mut rd, dev, None)?,
+                s2: rd.next_slice::<f32>(dev)?,
+                ntiles,
+                k_in,
+                n_out,
+            }),
+            None => None,
+        };
+        let mut layers = Vec::with_capacity(meta.layers.len());
+        for lm in &meta.layers {
+            let input_norm = rd.next_slice::<u16>(dev)?;
+            let post_attn_norm = rd.next_slice::<u16>(dev)?;
+            let q_norm = rd.next_slice::<u16>(dev)?;
+            let k_norm = rd.next_slice::<u16>(dev)?;
+            let q_proj = read_lin(&mut rd, dev, None, &lm.q_proj)?;
+            let k_proj = read_lin(&mut rd, dev, None, &lm.k_proj)?;
+            let v_proj = read_lin(&mut rd, dev, None, &lm.v_proj)?;
+            let o_proj = read_lin(&mut rd, dev, None, &lm.o_proj)?;
+            let gate_proj = read_lin(&mut rd, dev, None, &lm.gate_proj)?;
+            let up_proj = read_lin(&mut rd, dev, None, &lm.up_proj)?;
+            let down_proj = read_lin(&mut rd, dev, None, &lm.down_proj)?;
+            let read_conv = |cm: &Option<DrafterStageConvMeta>, rd: &mut StageReader| -> Result<Option<DFlash2ConvWeights>> {
+                match cm {
+                    Some(c) => Ok(Some(DFlash2ConvWeights {
+                        base_kernel: rd.next_slice::<u16>(dev)?,
+                        kernel_proj: read_lin(rd, dev, None, &c.kernel_proj)?,
+                    })),
+                    None => Ok(None),
+                }
+            };
+            let attn_conv = read_conv(&lm.attn_conv, &mut rd)?;
+            let mlp_conv = read_conv(&lm.mlp_conv, &mut rd)?;
+            layers.push(DrafterLayerWeights {
+                input_norm,
+                post_attn_norm,
+                q_norm,
+                k_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                gate_proj,
+                up_proj,
+                down_proj,
+                attn_conv,
+                mlp_conv,
+            });
+        }
+        let w1_table = if meta.has_w1 { Some(rd.next_slice::<u16>(dev)?) } else { None };
+        let w2_table = if meta.has_w2 { Some(rd.next_slice::<u16>(dev)?) } else { None };
+        let hidden_proj = match meta.hidden_proj.as_ref() {
+            Some(hp) => Some(read_lin(&mut rd, dev, None, hp)?),
+            None => None,
+        };
+        let conf_w = if meta.has_conf_w { Some(rd.next_slice::<u16>(dev)?) } else { None };
+        rd.finish()?;
+        Ok(DrafterWeights {
+            cfg: cfg.clone(),
+            world: target.shard.world,
+            rank: target.shard.rank,
+            fc_col0: meta.fc_col0,
+            fc_cols_local: meta.fc_cols_local,
+            qh_local: meta.qh_local,
+            kvh_local: meta.kvh_local,
+            inter_local: meta.inter_local,
+            fc,
+            hidden_norm,
+            final_norm,
+            own_embed,
+            own_lm_head,
+            lm_head_2bit,
+            layers,
+            w1_table,
+            w2_table,
+            hidden_proj,
+            conf_w,
+            conf_b: meta.conf_b,
         })
+    })();
+    match res {
+        Ok(dw) => {
+            crate::boot_report::notice(&format!(
+                "glm53 drafter stage_cache HIT ({}) in {:.2}s",
+                path.display(),
+                t0.elapsed().as_secs_f64()
+            ));
+            Ok(Some(dw))
+        }
+        Err(e) => {
+            crate::boot_report::warn(&format!("glm53 drafter stage_cache fallback ({}): {e:#}", path.display()));
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_save_drafter_stage(
+    dev: &Arc<CudaDevice>,
+    dir: &Path,
+    w: &DrafterWeights,
+    plan: &DrafterShardPlan,
+    target: &Glm53Weights,
+    nvfp4_calibrate: bool,
+    use_bf12: bool,
+    use_2bit_head: bool,
+) -> Result<()> {
+    use crate::glm53::gpu::stage::{plan_lin, write_lin};
+    use crate::stage_cache::{self, StageMode, StageWriter};
+    use cudarc::driver::DeviceSlice;
+    let mode = stage_cache::mode();
+    if mode == StageMode::Off {
+        return Ok(());
+    }
+    let fp = drafter_stage_fingerprint(dir, &w.cfg, plan, target, nvfp4_calibrate, use_bf12, use_2bit_head);
+    let path = stage_cache::stage_path("glm53_dft", w.world, w.rank, &fp);
+    if mode == StageMode::Auto && path.exists() {
+        return Ok(());
+    }
+    let mut lens = Vec::new();
+    let fc = plan_lin(&w.fc, &mut lens);
+    lens.push(w.hidden_norm.len() * 2);
+    lens.push(w.final_norm.len() * 2);
+    let has_own_embed = w.own_embed.as_ref().map_or(false, |s| { lens.push(s.len() * 2); true });
+    let own_lm_head = w.own_lm_head.as_ref().map(|l| plan_lin(l, &mut lens));
+    let lm_head_2bit = w.lm_head_2bit.as_ref().map(|h2| {
+        lens.push(h2.w2.len() * 4);
+        lens.push(h2.s2.len() * 4);
+        (h2.ntiles, h2.k_in, h2.n_out)
+    });
+    let mut layers = Vec::with_capacity(w.layers.len());
+    for l in &w.layers {
+        lens.push(l.input_norm.len() * 2);
+        lens.push(l.post_attn_norm.len() * 2);
+        lens.push(l.q_norm.len() * 2);
+        lens.push(l.k_norm.len() * 2);
+        let q_proj = plan_lin(&l.q_proj, &mut lens);
+        let k_proj = plan_lin(&l.k_proj, &mut lens);
+        let v_proj = plan_lin(&l.v_proj, &mut lens);
+        let o_proj = plan_lin(&l.o_proj, &mut lens);
+        let gate_proj = plan_lin(&l.gate_proj, &mut lens);
+        let up_proj = plan_lin(&l.up_proj, &mut lens);
+        let down_proj = plan_lin(&l.down_proj, &mut lens);
+        let mut plan_conv = |cm: &Option<DFlash2ConvWeights>| cm.as_ref().map(|c| {
+            lens.push(c.base_kernel.len() * 2);
+            DrafterStageConvMeta { kernel_proj: plan_lin(&c.kernel_proj, &mut lens) }
+        });
+        let attn_conv = plan_conv(&l.attn_conv);
+        let mlp_conv = plan_conv(&l.mlp_conv);
+        layers.push(DrafterStageLayerMeta {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            gate_proj,
+            up_proj,
+            down_proj,
+            attn_conv,
+            mlp_conv,
+        });
+    }
+    let has_w1 = w.w1_table.as_ref().map_or(false, |s| { lens.push(s.len() * 2); true });
+    let has_w2 = w.w2_table.as_ref().map_or(false, |s| { lens.push(s.len() * 2); true });
+    let hidden_proj = w.hidden_proj.as_ref().map(|l| plan_lin(l, &mut lens));
+    let has_conf_w = w.conf_w.as_ref().map_or(false, |s| { lens.push(s.len() * 2); true });
+    let meta = DrafterStageMeta {
+        fc_col0: w.fc_col0,
+        fc_cols_local: w.fc_cols_local,
+        qh_local: w.qh_local,
+        kvh_local: w.kvh_local,
+        inter_local: w.inter_local,
+        fc,
+        has_own_embed,
+        own_lm_head,
+        lm_head_2bit,
+        layers,
+        has_w1,
+        has_w2,
+        hidden_proj,
+        has_conf_w,
+        conf_b: w.conf_b,
+    };
+    let Some(mut wr) = StageWriter::create(&path, &fp, &meta, lens, false)? else {
+        return Ok(());
+    };
+    write_lin(&mut wr, dev, &w.fc)?;
+    wr.write_slice(dev, &w.hidden_norm)?;
+    wr.write_slice(dev, &w.final_norm)?;
+    if let Some(ref e) = w.own_embed { wr.write_slice(dev, e)?; }
+    if let Some(ref lm) = w.own_lm_head { write_lin(&mut wr, dev, lm)?; }
+    if let Some(ref h2) = w.lm_head_2bit {
+        h2.w2.write_stage(&mut wr, dev)?;
+        wr.write_slice(dev, &h2.s2)?;
+    }
+    for l in &w.layers {
+        wr.write_slice(dev, &l.input_norm)?;
+        wr.write_slice(dev, &l.post_attn_norm)?;
+        wr.write_slice(dev, &l.q_norm)?;
+        wr.write_slice(dev, &l.k_norm)?;
+        write_lin(&mut wr, dev, &l.q_proj)?;
+        write_lin(&mut wr, dev, &l.k_proj)?;
+        write_lin(&mut wr, dev, &l.v_proj)?;
+        write_lin(&mut wr, dev, &l.o_proj)?;
+        write_lin(&mut wr, dev, &l.gate_proj)?;
+        write_lin(&mut wr, dev, &l.up_proj)?;
+        write_lin(&mut wr, dev, &l.down_proj)?;
+        if let Some(ref c) = l.attn_conv {
+            wr.write_slice(dev, &c.base_kernel)?;
+            write_lin(&mut wr, dev, &c.kernel_proj)?;
+        }
+        if let Some(ref c) = l.mlp_conv {
+            wr.write_slice(dev, &c.base_kernel)?;
+            write_lin(&mut wr, dev, &c.kernel_proj)?;
+        }
+    }
+    if let Some(ref s) = w.w1_table { wr.write_slice(dev, s)?; }
+    if let Some(ref s) = w.w2_table { wr.write_slice(dev, s)?; }
+    if let Some(ref hp) = w.hidden_proj { write_lin(&mut wr, dev, hp)?; }
+    if let Some(ref cw) = w.conf_w { wr.write_slice(dev, cw)?; }
+    let bytes = wr.finish()?;
+    crate::boot_report::notice(&format!(
+        "glm53 drafter stage_cache SAVED {} ({:.1} MiB)",
+        path.display(),
+        bytes as f64 / (1024.0 * 1024.0)
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cfg(qh: usize, kvh: usize, h: usize, inter: usize, n_taps: usize) -> DrafterConfig {
+        DrafterConfig {
+            kind: DrafterKind::DFlash2,
+            hidden_size: h,
+            intermediate_size: inter,
+            num_hidden_layers: 5,
+            num_attention_heads: qh,
+            num_key_value_heads: kvh,
+            head_dim: 128,
+            vocab_size: 154_880,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            sliding_window: 2048,
+            is_causal: false,
+            block_size: 8,
+            mask_token_id: 154_856,
+            tap_layer_ids: (0..n_taps).collect(),
+            rank: 256,
+            top_k_cands: 16,
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            has_confidence_head: false,
+            confidence_with_markov: false,
+            sample_from_anchor: false,
+        }
+    }
+
+    #[test]
+    fn drafter_shard_plan_covers_tp1_to_tp8_including_tp3_and_tp6() {
+        // Real GLM-5.3-Flash-DFlash2: 32Q / 8KV, H=4096, 5 taps (20480), inter=12288
+        let cfg = mk_cfg(32, 8, 4096, 12288, 5);
+        for world in [1usize, 2, 3, 4, 6, 8] {
+            let plans: Vec<DrafterShardPlan> = (0..world)
+                .map(|r| DrafterShardPlan::new(&cfg, world, r).unwrap())
+                .collect();
+            let (mut fc_end, mut q_end, mut kv_end, mut i_end) = (0, 0, 0, 0);
+            for p in &plans {
+                assert_eq!(p.fc_col0, fc_end);
+                assert_eq!(p.fc_cols_local() % 128, 0);
+                fc_end = p.fc_col1;
+
+                assert_eq!(p.qh0, q_end);
+                assert_eq!(p.kvh0, kv_end);
+                assert_eq!(p.qh_local(), p.kvh_local() * 4);
+                q_end = p.qh1;
+                kv_end = p.kvh1;
+
+                assert_eq!(p.inter_i0, i_end);
+                assert_eq!(p.inter_local() % 128, 0);
+                i_end = p.inter_i1;
+            }
+            assert_eq!(fc_end, 20480);
+            assert_eq!(q_end, 32);
+            assert_eq!(kv_end, 8);
+            assert_eq!(i_end, 12288);
+        }
+
+        // Exact TP=3 & TP=6 layout assertions
+        let p3: Vec<_> = (0..3).map(|r| DrafterShardPlan::new(&cfg, 3, r).unwrap()).collect();
+        assert_eq!(p3.iter().map(|p| p.fc_cols_local()).collect::<Vec<_>>(), vec![6912, 6784, 6784]);
+        assert_eq!(p3.iter().map(|p| p.kvh_local()).collect::<Vec<_>>(), vec![3, 3, 2]);
+        assert_eq!(p3.iter().map(|p| p.qh_local()).collect::<Vec<_>>(), vec![12, 12, 8]);
+        assert_eq!(p3.iter().map(|p| p.inter_local()).collect::<Vec<_>>(), vec![4096, 4096, 4096]);
+
+        let p6: Vec<_> = (0..6).map(|r| DrafterShardPlan::new(&cfg, 6, r).unwrap()).collect();
+        assert_eq!(p6.iter().map(|p| p.fc_cols_local()).collect::<Vec<_>>(), vec![3456, 3456, 3456, 3456, 3328, 3328]);
+        assert_eq!(p6.iter().map(|p| p.kvh_local()).collect::<Vec<_>>(), vec![2, 2, 1, 1, 1, 1]);
+        assert_eq!(p6.iter().map(|p| p.qh_local()).collect::<Vec<_>>(), vec![8, 8, 4, 4, 4, 4]);
+        assert_eq!(p6.iter().map(|p| p.inter_local()).collect::<Vec<_>>(), vec![2048; 6]);
+
+        // Replicated-KV fallback when kvh < world and world % kvh == 0 (e.g., 16Q / 2KV on TP=6 & TP=8)
+        let small_kv = mk_cfg(16, 2, 4096, 8192, 5);
+        for world in [6usize, 8] {
+            let plans: Vec<_> = (0..world)
+                .map(|r| DrafterShardPlan::new(&small_kv, world, r).unwrap())
+                .collect();
+            let mut q_end = 0;
+            for p in &plans {
+                assert_eq!(p.qh0, q_end);
+                assert_eq!(p.kvh_local(), 1);
+                assert!(p.qh_local() >= 2);
+                q_end = p.qh1;
+            }
+            assert_eq!(q_end, 16);
+        }
     }
 }

@@ -100,6 +100,9 @@ pub struct MtpDev {
     fold_w8: CudaSlice<u8>,
     fold_s: CudaSlice<f32>,
     fold_b: CudaSlice<f32>,
+    /// Shared sequential scratch for `commit_ctx` (saves ~11 GiB across 32 lanes vs per-lane `MtpWork`).
+    commit_mixb: CudaSlice<u16>,
+    commit_ycx: CudaSlice<f32>,
     pub hidden: usize,
     pub heads: usize,
     pub nkv: usize,
@@ -144,8 +147,6 @@ fn d2d(dst: u64, src: u64, bytes: usize) -> Result<()> {
 }
 
 pub struct MtpWork {
-    mixb: CudaSlice<u16>,
-    ycx: CudaSlice<f32>,
     h: CudaSlice<f32>,
     xb: CudaSlice<u16>,
     y: CudaSlice<f32>,
@@ -357,10 +358,15 @@ impl MtpDev {
         drop(yf);
         drop(ux);
         let nlay = layers.len();
+        let mut commit_mixb = dev.alloc_zeros::<u16>(nlay * CHUNK * d)?;
+        dev.memset_zeros(&mut commit_mixb)?;
+        let mut commit_ycx = dev.alloc_zeros::<f32>(nlay * CHUNK * 2 * nkv_loc * 128)?;
+        dev.memset_zeros(&mut commit_ycx)?;
         let m = MtpDev {
             layers, alpha: up(&alpha_host)?, alpha_host, norm: up(&f("norm.weight")?)?, mask: up(&f("mask_embed")?)?,
             mk_dflare: up(&f("markov_head.dflare_norm.weight")?)?, w1: dev.htod_sync_copy(&w1)?, rnn,
             rnn_b: up(&f("markov_head.rnn_proj.bias")?)?, fold_w8, fold_s, fold_b,
+            commit_mixb, commit_ycx,
             hidden: d, heads: nq_loc, nkv: nkv_loc, gqa, inter: inter_loc, ntaps, tp_sharded,
             n, voff, cap: g.cfg.logit_softcap, target_eps: g.cfg.eps, kv_fp8: g.kv_fp8, pos_shift: 0, cfg,
         };
@@ -446,12 +452,12 @@ impl MtpDev {
         let f = |n: usize| -> Result<CudaSlice<f32>> { let mut x = dev.alloc_zeros::<f32>(n)?; dev.memset_zeros(&mut x)?; Ok(x) };
         let h = |n: usize| -> Result<CudaSlice<u16>> { let mut x = dev.alloc_zeros::<u16>(n)?; dev.memset_zeros(&mut x)?; Ok(x) };
         let i = |n: usize| -> Result<CudaSlice<i32>> { Ok(dev.htod_sync_copy(&vec![0i32; n])?) };
-        let (d, nh, nkv, inter, nl, n) = (self.hidden, self.heads, self.nkv, self.inter, self.layers.len(), self.n);
+        let (d, nh, nkv, inter, n) = (self.hidden, self.heads, self.nkv, self.inter, self.n);
         let kvw = nkv * 128;
         let y_cols = (2 * inter).max((nh + 2 * nkv) * 128);
         let hg = n.div_ceil(128);
         Ok(MtpWork {
-            mixb: h(nl * CHUNK * d)?, ycx: f(nl * CHUNK * 2 * kvw)?, h: f(B * d)?, xb: h(B * d)?, y: f(B * y_cols)?,
+            h: f(B * d)?, xb: h(B * d)?, y: f(B * y_cols)?,
             qf: f(B * nh * 128)?, bk: h(B * kvw)?, bv: h(B * kvw)?, pm: f(SMAX * B * nh)?, pl: f(SMAX * B * nh)?,
             pacc: f(SMAX * B * nh * 128)?, att: h(B * nh * 128)?, ao: f(B * d)?, act: h(B * inter)?, fin: f(B * d)?, finb: h(B * d)?,
             base: f(GMAX * n)?, step: f(GMAX * n)?, state: h(256)?, latent: h(256)?, rin: h(2 * 256 + 2 * d)?, ry: f(16 * self.rnn.n_pad)?,
@@ -463,7 +469,7 @@ impl MtpDev {
 
     /// Commit `rows` positions p0..p0+rows of `lane` into the drafter: context K / V of every layer from the target's
     /// taps (bf16 [rows][ntaps][D] at `taps`), and f_rnn from the last row.
-    pub fn commit_ctx(&self, k: &Ink2Kernels, w: &mut MtpWork, lane: &MtpLane, taps: u64, rows: usize, p0: usize) -> Result<()> {
+    pub fn commit_ctx(&self, k: &Ink2Kernels, _w: &mut MtpWork, lane: &MtpLane, taps: u64, rows: usize, p0: usize) -> Result<()> {
         ensure!(rows >= 1 && rows <= CHUNK, "drafter commit of {rows} rows");
         let eps = self.cfg.eps;
         let (d, nl, ntaps, nkv) = (self.hidden, self.layers.len(), self.ntaps, self.nkv);
@@ -474,12 +480,12 @@ impl MtpDev {
             let mut ma = MixArgs::default();
             for l in 0..3 { ma.w[l] = dp(&self.layers[l].dflare); ma.al[l] = l as i32; }
             k.launch("ink6_mix_norm", (rows as u32, 3, 1), (256, 1, 1), 0,
-                     KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&w.mixb)).v(0u64).v(ldo).v(d as i32).v(eps))?;
+                     KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&self.commit_mixb)).v(0u64).v(ldo).v(d as i32).v(eps))?;
             let mut ca = CtxArgs::default();
             for l in 0..3 {
                 let ly = &self.layers[l];
-                let y = dp(&w.ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
-                let x = dp(&w.mixb) + (l * CHUNK * d * 2) as u64;
+                let y = dp(&self.commit_ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
+                let x = dp(&self.commit_mixb) + (l * CHUNK * d * 2) as u64;
                 k.proj8(&ly.kvctx, x, x, x, 1 << 30, 1 << 30, y, ldy_ctx, rows, 0)?;
                 ca.y[l] = y; ca.kn[l] = dp(&ly.k_norm_ctx); ca.kc[l] = dp(&lane.kc[l]); ca.vc[l] = dp(&lane.vc[l]);
                 ca.cap_mask[l] = (lane.cap[l] - 1) as u32;
@@ -497,12 +503,12 @@ impl MtpDev {
         let mut ma = MixArgs8::default();
         for l in 0..nl { ma.w[l] = dp(&self.layers[l].dflare); ma.al[l] = l as i32; }
         k.launch("ink6_mix_norm_g", (rows as u32, nl as u32, 1), (256, 1, 1), 0,
-                 KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&w.mixb)).v(0u64).v(ldo).v(d as i32).v(ntaps as i32).v(eps))?;
+                 KArgs::new().v(taps).v(dp(&self.alpha)).v(ma).v(dp(&self.commit_mixb)).v(0u64).v(ldo).v(d as i32).v(ntaps as i32).v(eps))?;
         let mut ca = CtxArgs8::default();
         for l in 0..nl {
             let ly = &self.layers[l];
-            let y = dp(&w.ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
-            let x = dp(&w.mixb) + (l * CHUNK * d * 2) as u64;
+            let y = dp(&self.commit_ycx) + (l * CHUNK * ldy_ctx * 4) as u64;
+            let x = dp(&self.commit_mixb) + (l * CHUNK * d * 2) as u64;
             k.proj8(&ly.kvctx, x, x, x, 1 << 30, 1 << 30, y, ldy_ctx, rows, 0)?;
             ca.y[l] = y; ca.kn[l] = dp(&ly.k_norm_ctx); ca.kc[l] = dp(&lane.kc[l]); ca.vc[l] = dp(&lane.vc[l]);
             ca.cap_mask[l] = (lane.cap[l] - 1) as u32;

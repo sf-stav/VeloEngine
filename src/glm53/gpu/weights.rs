@@ -7,7 +7,7 @@ use crate::bf12::b32_pack_bf12;
 use crate::exl3::Codebook;
 use crate::flint::pack::nv4_frag_into;
 use crate::glm53::config::{Glm53Arch, Glm53Config, LayerAttnKind, LayerMlpKind};
-use crate::glm53::pack::{Glm53Pack, LinearStorage};
+use crate::glm53::pack::{Fp8ScaleFmt, Glm53Pack, LinearStorage};
 use crate::glm53::tp::shard::Glm53Shard;
 use crate::kimi31::tfq5::{advise_hugepage_slice, load_tables, tfq5_layer_path, KimiTfp5Reader};
 use crate::minicpm5::pack::quantize_fp8_b32;
@@ -312,8 +312,20 @@ pub struct ExpertExl3 {
     pub w2_svh: CudaSlice<u16>,
 }
 
+pub struct ExpertFp8B32 {
+    pub w1_w8: WeightBuf<u8>,
+    pub w1_sc: CudaSlice<f32>,
+    pub w3_w8: WeightBuf<u8>,
+    pub w3_sc: CudaSlice<f32>,
+    pub w2_w8: WeightBuf<u8>,
+    pub w2_sc: CudaSlice<f32>,
+}
+
 pub enum MoeExperts {
     Exl3 {
+        i_local: usize,
+        e0: usize,
+        e1: usize,
         experts: Vec<ExpertExl3>,
         expert_bits: usize,
         expert_cb: Codebook,
@@ -326,6 +338,20 @@ pub enum MoeExperts {
         svh3_ptrs: CudaSlice<u64>,
         suh2_ptrs: CudaSlice<u64>,
         svh2_ptrs: CudaSlice<u64>,
+    },
+    /// Grouped E4M3 B32 routed experts (direct loader for HF Block-128 FP8 / MXFP8 / BF16 checkpoints),
+    /// TP-sharded cleanly across `[shared_i0..shared_i1)` when Inner-TP aligned or EP otherwise.
+    Fp8B32 {
+        i_local: usize,
+        e0: usize,
+        e1: usize,
+        experts: Vec<ExpertFp8B32>,
+        w1_ptrs: CudaSlice<u64>,
+        sc1_ptrs: CudaSlice<u64>,
+        w3_ptrs: CudaSlice<u64>,
+        sc3_ptrs: CudaSlice<u64>,
+        w2_ptrs: CudaSlice<u64>,
+        sc2_ptrs: CudaSlice<u64>,
     },
     /// Variable-rate Asymmetric TFQ5 (`PWV5-2048` + `TFP5 v5`, `rate_x2 in 3..=8`), TP-sharded along
     /// `moe_intermediate_size` (`i_local = 2048/W`, `e0 = 0, e1 = n_routed_experts`) for strict `1.000x`
@@ -371,6 +397,16 @@ impl MoeExperts {
                             + ex.w2_suh.len()
                             + ex.w2_svh.len())
                             * 2;
+                }
+                b
+            }
+            Self::Fp8B32 { experts, .. } => {
+                let mut b = 0usize;
+                for ex in experts {
+                    b += ex.w1_w8.len()
+                        + ex.w3_w8.len()
+                        + ex.w2_w8.len()
+                        + (ex.w1_sc.len() + ex.w3_sc.len() + ex.w2_sc.len()) * 4;
                 }
                 b
             }
@@ -421,6 +457,7 @@ pub struct MoeMlpWeights {
 }
 
 impl MoeMlpWeights {
+    #[allow(clippy::too_many_arguments)]
     pub fn build_exl3(
         dev: &Arc<CudaDevice>,
         router_gate: LinearWeight,
@@ -429,6 +466,9 @@ impl MoeMlpWeights {
         experts: Vec<ExpertExl3>,
         expert_bits: usize,
         expert_cb: Codebook,
+        i_local: usize,
+        e0: usize,
+        e1: usize,
     ) -> Result<Self> {
         let n = experts.len();
         let mut w1_tr = Vec::with_capacity(n);
@@ -456,6 +496,9 @@ impl MoeMlpWeights {
             router_bias,
             shared,
             bank: MoeExperts::Exl3 {
+                i_local,
+                e0,
+                e1,
                 experts,
                 expert_bits,
                 expert_cb,
@@ -468,6 +511,51 @@ impl MoeMlpWeights {
                 svh3_ptrs: dev.htod_sync_copy(&svh3)?,
                 suh2_ptrs: dev.htod_sync_copy(&suh2)?,
                 svh2_ptrs: dev.htod_sync_copy(&svh2)?,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_fp8_b32(
+        dev: &Arc<CudaDevice>,
+        router_gate: LinearWeight,
+        router_bias: CudaSlice<f32>,
+        shared: DenseMlpWeights,
+        experts: Vec<ExpertFp8B32>,
+        i_local: usize,
+        e0: usize,
+        e1: usize,
+    ) -> Result<Self> {
+        let n = experts.len();
+        let mut w1_p = Vec::with_capacity(n);
+        let mut s1_p = Vec::with_capacity(n);
+        let mut w3_p = Vec::with_capacity(n);
+        let mut s3_p = Vec::with_capacity(n);
+        let mut w2_p = Vec::with_capacity(n);
+        let mut s2_p = Vec::with_capacity(n);
+        for ex in &experts {
+            w1_p.push(ex.w1_w8.device_ptr_u64());
+            s1_p.push(dp(&ex.w1_sc));
+            w3_p.push(ex.w3_w8.device_ptr_u64());
+            s3_p.push(dp(&ex.w3_sc));
+            w2_p.push(ex.w2_w8.device_ptr_u64());
+            s2_p.push(dp(&ex.w2_sc));
+        }
+        Ok(Self {
+            router_gate,
+            router_bias,
+            shared,
+            bank: MoeExperts::Fp8B32 {
+                i_local,
+                e0,
+                e1,
+                experts,
+                w1_ptrs: dev.htod_sync_copy(&w1_p)?,
+                sc1_ptrs: dev.htod_sync_copy(&s1_p)?,
+                w3_ptrs: dev.htod_sync_copy(&w3_p)?,
+                sc3_ptrs: dev.htod_sync_copy(&s3_p)?,
+                w2_ptrs: dev.htod_sync_copy(&w2_p)?,
+                sc2_ptrs: dev.htod_sync_copy(&s2_p)?,
             },
         })
     }
@@ -521,7 +609,7 @@ impl Glm53Weights {
         if self.moe_tier.is_some() {
             self.cfg.moe_intermediate_size
         } else if self.cfg.pack_format.is_tfq5 {
-            (self.cfg.moe_intermediate_size / self.shard.world.max(1)).max(128)
+            self.shard.shared_inter_local()
         } else {
             self.cfg.moe_intermediate_size
         }
@@ -814,18 +902,52 @@ impl Glm53Weights {
                 }
                 moe_tier = Some(mgr);
             } else {
-                // Resident VRAM fits cleanly — load full TFQ5 slabs with 0.00% tiering overhead!
-                for (l, k) in cfg.mlp_kinds.iter().enumerate() {
-                    if *k == LayerMlpKind::Moe {
-                        let tfp5_path = tfq5_layer_path(&pack.dir, l);
-                        let reader = KimiTfp5Reader::open(&tfp5_path)?;
-                        let h_layer = reader.load_tp_slice(
-                            cfg.n_routed_experts,
-                            shard.shared_i0,
-                            shard.shared_i1,
-                            h,
-                            cfg.moe_intermediate_size,
-                        )?;
+                // Resident VRAM fits cleanly — load full TFQ5 slabs in parallel across `--load-workers`
+                // bounded by a `sync_channel` so host peak memory stays small with 0.00% tiering overhead!
+                let moe_layers: Vec<usize> = cfg
+                    .mlp_kinds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(l, &k)| (k == LayerMlpKind::Moe).then_some(l))
+                    .collect();
+                let n_workers = crate::opts::lookup("load-workers")
+                    .and_then(crate::opts::get)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(8)
+                    .clamp(1, 16)
+                    .min(moe_layers.len().max(1));
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(usize, _)>>(n_workers);
+                let dir_ref = &pack.dir;
+                let n_exp = cfg.n_routed_experts;
+                let si0 = shard.shared_i0;
+                let si1 = shard.shared_i1;
+                let moe_inter = cfg.moe_intermediate_size;
+                std::thread::scope(|scope| -> Result<()> {
+                    for _ in 0..n_workers {
+                        let tx_w = tx.clone();
+                        let idx_ref = &next_idx;
+                        let moe_ref = &moe_layers;
+                        scope.spawn(move || loop {
+                            let k = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= moe_ref.len() {
+                                break;
+                            }
+                            let l = moe_ref[k];
+                            let res = (|| {
+                                let tfp5_path = tfq5_layer_path(dir_ref, l);
+                                let reader = KimiTfp5Reader::open(&tfp5_path)?;
+                                let h_layer = reader.load_tp_slice(n_exp, si0, si1, h, moe_inter)?;
+                                Ok((l, h_layer))
+                            })();
+                            if tx_w.send(res).is_err() {
+                                break;
+                            }
+                        });
+                    }
+                    drop(tx);
+                    for item in rx {
+                        let (l, h_layer) = item?;
                         if let LayerMlpWeights::Moe(ref mut mw) = layers[l].mlp {
                             mw.bank = MoeExperts::Tfq5 {
                                 i_local: shard.shared_inter_local(),
@@ -853,7 +975,8 @@ impl Glm53Weights {
                             };
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
 
@@ -1066,7 +1189,9 @@ fn load_mla_layer(
     let kv_a_p = format!("{sa}.kv_a_proj_with_mqa");
     let kv_a_out = match pack.linear_storage(&kv_a_p)? {
         LinearStorage::Exl3 { stored_out_features, .. } => stored_out_features,
-        LinearStorage::Nvfp4 { out_features, .. } | LinearStorage::Bf16 { out_features, .. } => out_features,
+        LinearStorage::Nvfp4 { out_features, .. }
+        | LinearStorage::Fp8Block { out_features, .. }
+        | LinearStorage::Bf16 { out_features, .. } => out_features,
     };
     let kv_a_proj = load_linear_slice(dev, vmm, pack, presliced, &kv_a_p, 0, h, 0, kv_a_out)?;
     let kv_a_norm = dev.htod_sync_copy(&pack.read_bf16_u16(&format!("{sa}.kv_a_layernorm.weight"))?)?;
@@ -1267,7 +1392,9 @@ fn load_moe_mlp(
         });
     }
 
-    let mut experts = Vec::with_capacity(shard.n_experts_local());
+    let (moe_i0, moe_i1, moe_i_local, moe_e0, moe_e1) = shard.moe_slice_params(cfg);
+    let mut ex_exl3 = Vec::new();
+    let mut ex_fp8 = Vec::new();
     let mut expert_bits = 4usize;
     let mut expert_cb = if cfg.arch == Glm53Arch::MoeDsa {
         Codebook::Mcg
@@ -1275,83 +1402,77 @@ fn load_moe_mlp(
         Codebook::Mul1
     };
 
-    for eid in shard.e0..shard.e1 {
+    for eid in moe_e0..moe_e1 {
         let ep = format!("{lp}.mlp.experts.{eid}");
-        let w1 = load_linear_slice(
-            dev,
-            vmm,
-            pack,
-            presliced,
-            &format!("{ep}.gate_proj"),
-            0,
-            h,
-            0,
-            cfg.moe_intermediate_size,
-        )?;
-        let w3 = load_linear_slice(
-            dev,
-            vmm,
-            pack,
-            presliced,
-            &format!("{ep}.up_proj"),
-            0,
-            h,
-            0,
-            cfg.moe_intermediate_size,
-        )?;
-        let w2 = load_linear_slice(
-            dev,
-            vmm,
-            pack,
-            presliced,
-            &format!("{ep}.down_proj"),
-            0,
-            cfg.moe_intermediate_size,
-            0,
-            h,
-        )?;
-        match (w1, w3, w2) {
-            (
-                LinearWeight::Exl3 {
-                    trellis: w1_tr,
-                    suh: w1_suh,
-                    svh: w1_svh,
-                    bits,
-                    codebook,
-                    ..
-                },
-                LinearWeight::Exl3 {
-                    trellis: w3_tr,
-                    suh: w3_suh,
-                    svh: w3_svh,
-                    ..
-                },
-                LinearWeight::Exl3 {
-                    trellis: w2_tr,
-                    suh: w2_suh,
-                    svh: w2_svh,
-                    ..
-                },
-            ) => {
-                expert_bits = bits;
-                expert_cb = codebook;
-                experts.push(ExpertExl3 {
-                    w1_tr,
-                    w1_suh,
-                    w1_svh,
-                    w3_tr,
-                    w3_suh,
-                    w3_svh,
-                    w2_tr,
-                    w2_suh,
-                    w2_svh,
-                });
+        let g_pfx = format!("{ep}.gate_proj");
+        let u_pfx = format!("{ep}.up_proj");
+        let d_pfx = format!("{ep}.down_proj");
+        if matches!(pack.linear_storage(&g_pfx)?, LinearStorage::Exl3 { .. }) {
+            let w1 = load_linear_slice(dev, vmm, pack, presliced, &g_pfx, 0, h, moe_i0, moe_i1)?;
+            let w3 = load_linear_slice(dev, vmm, pack, presliced, &u_pfx, 0, h, moe_i0, moe_i1)?;
+            let w2 = load_linear_slice(dev, vmm, pack, presliced, &d_pfx, moe_i0, moe_i1, 0, h)?;
+            match (w1, w3, w2) {
+                (
+                    LinearWeight::Exl3 { trellis: w1_tr, suh: w1_suh, svh: w1_svh, bits, codebook, .. },
+                    LinearWeight::Exl3 { trellis: w3_tr, suh: w3_suh, svh: w3_svh, .. },
+                    LinearWeight::Exl3 { trellis: w2_tr, suh: w2_suh, svh: w2_svh, .. },
+                ) => {
+                    expert_bits = bits;
+                    expert_cb = codebook;
+                    ex_exl3.push(ExpertExl3 {
+                        w1_tr, w1_suh, w1_svh,
+                        w3_tr, w3_suh, w3_svh,
+                        w2_tr, w2_suh, w2_svh,
+                    });
+                }
+                _ => bail!("GLM-5.3 MoE expert {ep} expected EXL3 trellis storage"),
             }
-            _ => bail!("GLM-5.3 MoE expert {ep} expected EXL3 trellis storage"),
+        } else {
+            let g_bf = load_bf16_or_fp8_host_slice(pack, presliced, &g_pfx, 0, h, moe_i0, moe_i1)?;
+            let u_bf = load_bf16_or_fp8_host_slice(pack, presliced, &u_pfx, 0, h, moe_i0, moe_i1)?;
+            let d_bf = load_bf16_or_fp8_host_slice(pack, presliced, &d_pfx, moe_i0, moe_i1, 0, h)?;
+            let (w1_w8_h, w1_sc_h, _) = quantize_fp8_b32(&g_bf, moe_i_local, h);
+            let (w3_w8_h, w3_sc_h, _) = quantize_fp8_b32(&u_bf, moe_i_local, h);
+            let (w2_w8_h, w2_sc_h, _) = quantize_fp8_b32(&d_bf, h, moe_i_local);
+            advise_hugepage_slice(&w1_w8_h);
+            advise_hugepage_slice(&w3_w8_h);
+            advise_hugepage_slice(&w2_w8_h);
+            ex_fp8.push(ExpertFp8B32 {
+                w1_w8: WeightBuf::upload(dev, vmm, &w1_w8_h)?,
+                w1_sc: dev.htod_sync_copy(&w1_sc_h)?,
+                w3_w8: WeightBuf::upload(dev, vmm, &w3_w8_h)?,
+                w3_sc: dev.htod_sync_copy(&w3_sc_h)?,
+                w2_w8: WeightBuf::upload(dev, vmm, &w2_w8_h)?,
+                w2_sc: dev.htod_sync_copy(&w2_sc_h)?,
+            });
         }
     }
 
-    MoeMlpWeights::build_exl3(dev, router_gate, router_bias, shared, experts, expert_bits, expert_cb)
+    if !ex_exl3.is_empty() {
+        MoeMlpWeights::build_exl3(
+            dev,
+            router_gate,
+            router_bias,
+            shared,
+            ex_exl3,
+            expert_bits,
+            expert_cb,
+            moe_i_local,
+            moe_e0,
+            moe_e1,
+        )
+    } else {
+        MoeMlpWeights::build_fp8_b32(
+            dev,
+            router_gate,
+            router_bias,
+            shared,
+            ex_fp8,
+            moe_i_local,
+            moe_e0,
+            moe_e1,
+        )
+    }
 }
 
 fn pack_bf16_or_bf12(
@@ -1468,19 +1589,13 @@ pub fn load_linear_slice(
                 let len = kb_len * nb_len * tile_bytes;
                 pack.read_raw_range(&tr_name, off, len)?
             } else {
-                // Strided N-band `[n0..n1)` across `[k0/16 .. k1/16)`!
+                // Strided N-band `[n0..n1)` across `[k0/16 .. k1/16)` coalesced into <=64 MiB sequential spans.
                 let full_nb = stored_out_features / 16;
                 let row_stride = (full_nb * tile_bytes) as u64;
                 let col_off = ((n0 / 16) * tile_bytes) as u64;
                 let row_take = nb_len * tile_bytes;
-                let mut out = Vec::with_capacity(kb_len * row_take);
-                let kb0 = k0 / 16;
-                for r in 0..kb_len {
-                    let off = ((kb0 + r) as u64) * row_stride + col_off;
-                    let chunk = pack.read_raw_range(&tr_name, off, row_take)?;
-                    out.extend_from_slice(&chunk);
-                }
-                out
+                let first_off = (k0 as u64 / 16) * row_stride + col_off;
+                read_strided_rows_coalesced(pack, &tr_name, first_off, kb_len, row_take, row_stride)?
             };
 
             ensure!(
@@ -1561,28 +1676,199 @@ pub fn load_linear_slice(
                 n_out: n_len,
             })
         }
+        LinearStorage::Fp8Block { .. } | LinearStorage::Bf16 { .. } => {
+            let host_u16 = load_bf16_or_fp8_host_slice(pack, presliced, prefix, k0, k1, n0, n1)?;
+            pack_bf16_or_bf12(dev, vmm, prefix, &host_u16, n_len, k_len)
+        }
+    }
+}
+
+/// Read `rows` fixed-width row segments (`row_take` bytes apart by `row_stride` bytes) using
+/// `<= 64 MiB` sequential spans instead of one `pread` per row (cuts rank-0 Inner-TP NAS reads
+/// from ~5.5M syscalls down to ~21K).
+fn read_strided_rows_coalesced(
+    pack: &Glm53Pack,
+    name: &str,
+    first_off: u64,
+    rows: usize,
+    row_take: usize,
+    row_stride: u64,
+) -> Result<Vec<u8>> {
+    const MAX_SPAN_BYTES: u64 = 64 << 20;
+    if rows == 0 || row_take == 0 {
+        return Ok(Vec::new());
+    }
+    if rows == 1 || row_stride == row_take as u64 {
+        return pack.read_raw_range(name, first_off, rows * row_take);
+    }
+    let rows_per_batch = if row_stride >= MAX_SPAN_BYTES {
+        1
+    } else {
+        ((MAX_SPAN_BYTES - row_take as u64) / row_stride + 1).max(1) as usize
+    };
+    let mut out = vec![0u8; rows * row_take];
+    let st = row_stride as usize;
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let take_r = (rows - r0).min(rows_per_batch);
+        let span = ((take_r - 1) as u64) * row_stride + (row_take as u64);
+        let buf = pack.read_raw_range(name, first_off + (r0 as u64) * row_stride, span as usize)?;
+        for dr in 0..take_r {
+            let s = dr * st;
+            let dst = (r0 + dr) * row_take;
+            out[dst..dst + row_take].copy_from_slice(&buf[s..s + row_take]);
+        }
+        r0 += take_r;
+    }
+    Ok(out)
+}
+
+fn read_slice_2d_raw(
+    pack: &Glm53Pack,
+    presliced: &HashSet<String>,
+    name: &str,
+    n0: usize,
+    n1: usize,
+    k0: usize,
+    k1: usize,
+    disk_n: usize,
+    disk_k: usize,
+    elem_bytes: usize,
+) -> Result<Vec<u8>> {
+    let n_len = n1 - n0;
+    let k_len = k1 - k0;
+    if presliced.contains(name) || (disk_n == n_len && disk_k == k_len) {
+        return pack.read_raw(name);
+    }
+    if disk_k == k_len && k0 == 0 {
+        let off = (n0 * disk_k * elem_bytes) as u64;
+        return pack.read_raw_range(name, off, n_len * disk_k * elem_bytes);
+    }
+    let row_stride = (disk_k * elem_bytes) as u64;
+    let first_off = (n0 as u64) * row_stride + (k0 * elem_bytes) as u64;
+    let row_take = k_len * elem_bytes;
+    read_strided_rows_coalesced(pack, name, first_off, n_len, row_take, row_stride)
+}
+
+#[inline]
+fn decode_fp8_block_scale(raw: &[u8], idx: usize, fmt: Fp8ScaleFmt) -> f32 {
+    match fmt {
+        Fp8ScaleFmt::F32Block => {
+            let b = idx * 4;
+            f32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]])
+        }
+        Fp8ScaleFmt::Bf16Block => {
+            let b = idx * 2;
+            half::bf16::from_bits(u16::from_le_bytes([raw[b], raw[b + 1]])).to_f32()
+        }
+        Fp8ScaleFmt::F16Block => {
+            let b = idx * 2;
+            half::f16::from_bits(u16::from_le_bytes([raw[b], raw[b + 1]])).to_f32()
+        }
+        Fp8ScaleFmt::Ue8m0Block => crate::fp4l::pack::ue8m0(raw[idx]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequant_fp8_block_slice_to_bf16(
+    pack: &Glm53Pack,
+    presliced: &HashSet<String>,
+    prefix: &str,
+    n0: usize,
+    n1: usize,
+    k0: usize,
+    k1: usize,
+    disk_n: usize,
+    disk_k: usize,
+    bn: usize,
+    bk: usize,
+    scale_fmt: Fp8ScaleFmt,
+) -> Result<Vec<u16>> {
+    let w_name = format!("{prefix}.weight");
+    let wsi_name = format!("{prefix}.weight_scale_inv");
+    let n_len = n1 - n0;
+    let k_len = k1 - k0;
+    let w_bytes = read_slice_2d_raw(pack, presliced, &w_name, n0, n1, k0, k1, disk_n, disk_k, 1)?;
+    let ws_ti = pack.info(&wsi_name)?;
+    let disk_sn = ws_ti.shape[0];
+    let disk_sk = ws_ti.shape[1];
+    let scale_eb = match scale_fmt {
+        Fp8ScaleFmt::F32Block => 4usize,
+        Fp8ScaleFmt::Bf16Block | Fp8ScaleFmt::F16Block => 2usize,
+        Fp8ScaleFmt::Ue8m0Block => 1usize,
+    };
+    let is_wsi_pre = presliced.contains(&wsi_name);
+    let (sn0, sn1, sk0, sk1, eff_n0, eff_k0) = if is_wsi_pre {
+        (0usize, disk_sn, 0usize, disk_sk, 0usize, 0usize)
+    } else {
+        (n0 / bn, n1.div_ceil(bn), k0 / bk, k1.div_ceil(bk), n0, k0)
+    };
+    let ws_raw = read_slice_2d_raw(
+        pack, presliced, &wsi_name, sn0, sn1, sk0, sk1, disk_sn, disk_sk, scale_eb,
+    )?;
+    let loc_sk = sk1 - sk0;
+    let mut out = vec![0u16; n_len * k_len];
+    for r in 0..n_len {
+        let sb_r = (eff_n0 + r) / bn - sn0;
+        let s_row = &ws_raw[sb_r * loc_sk * scale_eb..];
+        let w_row = &w_bytes[r * k_len..(r + 1) * k_len];
+        let dst = &mut out[r * k_len..(r + 1) * k_len];
+        for c_blk in 0..loc_sk {
+            let sc = decode_fp8_block_scale(s_row, c_blk, scale_fmt);
+            let k_abs_lo = (sk0 + c_blk) * bk;
+            let c_lo = k_abs_lo.saturating_sub(eff_k0);
+            let c_hi = (k_abs_lo + bk).saturating_sub(eff_k0).min(k_len);
+            for c in c_lo..c_hi {
+                let v = crate::fp4l::pack::e4m3(w_row[c]) * sc;
+                dst[c] = half::bf16::from_f32(v).to_bits();
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_bf16_or_fp8_host_slice(
+    pack: &Glm53Pack,
+    presliced: &HashSet<String>,
+    prefix: &str,
+    k0: usize,
+    k1: usize,
+    n0: usize,
+    n1: usize,
+) -> Result<Vec<u16>> {
+    let k_len = k1 - k0;
+    let n_len = n1 - n0;
+    match pack.linear_storage(prefix)? {
+        LinearStorage::Fp8Block {
+            in_features: disk_k,
+            out_features: disk_n,
+            block_n,
+            block_k,
+            scale_fmt,
+        } => dequant_fp8_block_slice_to_bf16(
+            pack, presliced, prefix, n0, n1, k0, k1, disk_n, disk_k, block_n, block_k, scale_fmt,
+        ),
         LinearStorage::Bf16 {
             in_features,
             out_features,
         } => {
             let wt_name = format!("{prefix}.weight");
             let is_pre = presliced.contains(&wt_name);
-            let host_u16: Vec<u16> = if is_pre || (in_features == k_len && out_features == n_len) {
-                pack.read_bf16_u16(&wt_name)?
+            if is_pre || (in_features == k_len && out_features == n_len) {
+                pack.read_bf16_u16(&wt_name)
             } else if in_features == k_len && k0 == 0 {
-                load_bf16_rows_host(pack, presliced, &wt_name, n0, n1, k_len)?
+                load_bf16_rows_host(pack, presliced, &wt_name, n0, n1, k_len)
             } else {
-                // Column-sliced BF16 (e.g. `o_proj.weight [H, C_full]` -> `[H, c0..c1)`)
                 let full = pack.read_bf16_u16(&wt_name)?;
                 let mut sliced = Vec::with_capacity(n_len * k_len);
                 for r in n0..n1 {
                     let base = r * in_features;
                     sliced.extend_from_slice(&full[base + k0..base + k1]);
                 }
-                sliced
-            };
-            pack_bf16_or_bf12(dev, vmm, prefix, &host_u16, n_len, k_len)
+                Ok(sliced)
+            }
         }
+        other => bail!("{prefix}: expected BF16 or FP8 block storage, got {other:?}"),
     }
 }
 
@@ -1675,5 +1961,57 @@ mod tests {
         assert_eq!(dt.pack_kind("model.layers.0.self_attn.f_b_proj", 8192, 128, true), DensePackKind::Lossless);
         assert_eq!(dt.pack_kind("model.layers.0.self_attn.g_a_proj", 128, 4096, true), DensePackKind::Lossless);
         assert_eq!(dt.pack_kind("model.layers.0.self_attn.g_b_proj", 8192, 128, true), DensePackKind::Lossless);
+    }
+
+    #[test]
+    fn read_strided_rows_coalesced_matches_naive_slice() {
+        use safetensors::tensor::{Dtype, TensorView};
+        use std::collections::BTreeMap;
+
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("glm53_coalesced_read_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _guard = CleanDir(tmp.clone());
+
+        let cfg_json = serde_json::json!({
+            "model_type": "glm5_next",
+            "vocab_size": 256,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "first_k_dense_replace": 1,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "linear_num_heads": 64,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 2
+        });
+        std::fs::write(tmp.join("config.json"), cfg_json.to_string()).unwrap();
+
+        let (rows, cols) = (256usize, 512usize);
+        let bytes: Vec<u8> = (0..(rows * cols * 2))
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let mut views = BTreeMap::new();
+        views.insert("blk.0.w.weight", TensorView::new(Dtype::BF16, vec![rows, cols], &bytes).unwrap());
+        safetensors::serialize_to_file(views, None, &tmp.join("model.safetensors")).unwrap();
+
+        let pack = Glm53Pack::open(&tmp, None).unwrap();
+        let (n0, n1, k0, k1) = (37usize, 193usize, 64usize, 320usize);
+        let got = read_slice_2d_raw(&pack, &HashSet::new(), "blk.0.w.weight", n0, n1, k0, k1, rows, cols, 2).unwrap();
+        let mut expected = Vec::with_capacity((n1 - n0) * (k1 - k0) * 2);
+        for r in n0..n1 {
+            let s = (r * cols + k0) * 2;
+            let e = (r * cols + k1) * 2;
+            expected.extend_from_slice(&bytes[s..e]);
+        }
+        assert_eq!(got, expected);
     }
 }

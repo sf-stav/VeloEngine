@@ -657,3 +657,198 @@ extern "C" __global__ __launch_bounds__(256) void glm53_compact_rows_inplace_bf1
         __syncthreads();
     }
 }
+
+// Mask specific `(row, local_tok_id)` pairs to `-inf` inside BF16 logits `[*, V_local]`.
+// grid: ((n_bans + 255) / 256, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_ban_tokens_rows(
+        __nv_bfloat16* __restrict__ logits,
+        const int* __restrict__ rows,
+        const int* __restrict__ local_tok_ids,
+        int V_local,
+        int n_bans) {
+    GLM53_PDL_ENTRY();
+    const int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= n_bans) return;
+    const int r = rows[idx];
+    const int t = local_tok_ids[idx];
+    if (r >= 0 && t >= 0 && t < V_local) {
+        logits[(size_t)r * (size_t)V_local + (size_t)t] = __float2bfloat16_rn(-INFINITY);
+    }
+}
+
+// Temperature-aware exact FP64 local log-softmax stats + probe logit over selected rows of BF16 logits `[*, V_local]`.
+// `row_ids` may be nullptr to index contiguous rows `0..M_sel`.
+// `inv_temps` may be nullptr to use `inv_t = 1.0f`.
+// Writes 4 floats per selected row into `out_packed [world, M_sel, 4]`:
+//   [0] = local_max_raw (-1.0e30f if entire local slice is masked/non-finite)
+//   [1] = local_sum_exp_scaled = sum exp(((logit - local_max_raw)) * inv_t)
+//   [2] = probe_logit_raw (0.0f if not owned or masked)
+//   [3] = probe_own (1.0f if owned & finite > -1e29, else 0.0f)
+// grid: (M_sel, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_log_softmax_stats_temp_bf16(
+        const __nv_bfloat16* __restrict__ logits,
+        const int* __restrict__ row_ids,
+        const int* __restrict__ probe_ids,
+        const float* __restrict__ inv_temps,
+        float* __restrict__ out_packed,
+        int M_sel, int V_local, int v_offset, int rank) {
+    GLM53_PDL_ENTRY();
+    const int rslot = (int)blockIdx.x;
+    if (rslot >= M_sel) return;
+    const int row = row_ids ? row_ids[rslot] : rslot;
+    const int tid = (int)threadIdx.x;
+    const __nv_bfloat16* lr = logits + (size_t)row * (size_t)V_local;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[256];
+
+    float tmax = -INFINITY;
+    for (int i = tid; i < V_local; i += 256) {
+        const float v = __bfloat162float(lr[i]);
+        if (isfinite(v) && v > -1.0e29f && v > tmax) tmax = v;
+    }
+    const float wmax = glm53_warp_max(tmax);
+    if ((tid & 31) == 0) s_max[tid >> 5] = wmax;
+    __syncthreads();
+    if (tid == 0) {
+        float g = -INFINITY;
+        for (int w = 0; w < 8; ++w) {
+            if (s_max[w] > g) g = s_max[w];
+        }
+        s_max[0] = g;
+    }
+    __syncthreads();
+    const float lmax = s_max[0];
+    const double inv_t = inv_temps ? (double)inv_temps[rslot] : 1.0;
+
+    double tsum = 0.0;
+    if (isfinite(lmax) && lmax > -1.0e29f) {
+        const double dlmax = (double)lmax;
+        for (int i = tid; i < V_local; i += 256) {
+            const float v = __bfloat162float(lr[i]);
+            if (isfinite(v) && v > -1.0e29f) {
+                tsum += exp(((double)v - dlmax) * inv_t);
+            }
+        }
+    }
+    s_sum[tid] = tsum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const size_t base = ((size_t)rank * (size_t)M_sel + (size_t)rslot) * 4u;
+        const bool valid = isfinite(lmax) && lmax > -1.0e29f;
+        out_packed[base + 0] = valid ? lmax : -1.0e30f;
+        out_packed[base + 1] = valid ? (float)s_sum[0] : 0.0f;
+        float pl = 0.0f;
+        float pown = 0.0f;
+        const int pid = probe_ids ? probe_ids[rslot] : -1;
+        if (pid >= v_offset && pid < v_offset + V_local) {
+            const float v = __bfloat162float(lr[pid - v_offset]);
+            if (isfinite(v) && v > -1.0e29f) {
+                pl = v;
+                pown = 1.0f;
+            }
+        }
+        out_packed[base + 2] = pl;
+        out_packed[base + 3] = pown;
+    }
+}
+
+// 256-bin SMEM log-histogram of scaled probability mass over `d = (gmax - logit) * inv_temp`
+// (bin step `0.0625`, bin 255 accumulates tail `d >= 15.9375`).
+// `bins_out [M_sel, 256]` MUST be zeroed before launch so `gridDim.y > 1` CTAs accumulate safely.
+// grid: (M_sel, CTAs_per_row, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_nucleus_bins_bf16(
+        const __nv_bfloat16* __restrict__ logits,
+        const int* __restrict__ row_ids,
+        const float* __restrict__ gmax,
+        const float* __restrict__ inv_temps,
+        float* __restrict__ bins_out,
+        int M_sel, int V_local) {
+    GLM53_PDL_ENTRY();
+    const int rslot = (int)blockIdx.x;
+    if (rslot >= M_sel) return;
+    const int tid = (int)threadIdx.x;
+    const int row = row_ids ? row_ids[rslot] : rslot;
+    const float gm = gmax[rslot];
+    const float it = inv_temps[rslot];
+    const __nv_bfloat16* lr = logits + (size_t)row * (size_t)V_local;
+
+    __shared__ float s_bins[256];
+    s_bins[tid] = 0.0f;
+    __syncthreads();
+
+    if (isfinite(gm) && gm > -1.0e29f) {
+        const int stride = 256 * (int)gridDim.y;
+        const int start = (int)blockIdx.y * 256 + tid;
+        for (int i = start; i < V_local; i += stride) {
+            const float v = __bfloat162float(lr[i]);
+            if (isfinite(v) && v > -1.0e29f) {
+                const float d = fmaxf(0.0f, (gm - v) * it);
+                int b = (int)(d * 16.0f);
+                if (b > 255) b = 255;
+                atomicAdd(&s_bins[b], __expf(-d));
+            }
+        }
+    }
+    __syncthreads();
+
+    const float bv = s_bins[tid];
+    if (bv != 0.0f) {
+        atomicAdd(&bins_out[(size_t)rslot * 256u + (size_t)tid], bv);
+    }
+}
+
+// Warp-ballot-compacted collection of all `(logit, global_id)` pairs with `logit >= thresh[rslot]`,
+// writing up to `cap` items per row while tracking total matches in `out_cnt[rslot]`.
+// `out_cnt [M_sel]` MUST be zeroed before launch.
+// grid: (M_sel, CTAs_per_row, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_collect_above_thresh_bf16(
+        const __nv_bfloat16* __restrict__ logits,
+        const int* __restrict__ row_ids,
+        const float* __restrict__ thresh,
+        int* __restrict__ out_cnt,
+        float* __restrict__ out_vals,
+        int* __restrict__ out_ids,
+        int M_sel, int V_local, int v_offset, int cap) {
+    GLM53_PDL_ENTRY();
+    const int rslot = (int)blockIdx.x;
+    if (rslot >= M_sel) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int row = row_ids ? row_ids[rslot] : rslot;
+    const float th = thresh[rslot];
+    const __nv_bfloat16* lr = logits + (size_t)row * (size_t)V_local;
+
+    const int stride = 256 * (int)gridDim.y;
+    const int warp_base0 = (int)blockIdx.y * 256 + (warp_id << 5);
+    for (int base = warp_base0; base < V_local; base += stride) {
+        const int i = base + lane;
+        const bool inb = (i < V_local);
+        const float v = inb ? __bfloat162float(lr[i]) : -INFINITY;
+        const bool keep = inb && isfinite(v) && v > -1.0e29f && v >= th;
+        const unsigned m = __ballot_sync(0xFFFFFFFFu, keep);
+        if (m != 0u) {
+            const int n = __popc(m);
+            const int leader = __ffs((int)m) - 1;
+            int base_pos = 0;
+            if (lane == leader) {
+                base_pos = atomicAdd(&out_cnt[rslot], n);
+            }
+            base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, leader);
+            if (keep) {
+                const int rank_in_warp = __popc(m & ((1u << lane) - 1u));
+                const int pos = base_pos + rank_in_warp;
+                if (pos < cap) {
+                    const size_t dst = (size_t)rslot * (size_t)cap + (size_t)pos;
+                    out_vals[dst] = v;
+                    out_ids[dst] = v_offset + i;
+                }
+            }
+        }
+    }
+}

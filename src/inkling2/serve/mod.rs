@@ -98,8 +98,8 @@ pub fn resolve_kv_fp8(args: &[String], dir: &Path, tp: usize, lanes: usize, max_
     match raw.as_deref() {
         Some("fp8" | "fp8_e4m3" | "e4m3") => true,
         Some("bf16" | "fp16" | "f16") => false,
-        // An explicit lazy KV pool on one box sizes the FP16 KV itself (lanes share the pool), so `auto` keeps FP16.
-        _ if tp <= 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) => false,
+        // An explicit lazy KV pool sizes the KV itself across all ranks (lanes share the pool), so `auto` keeps FP16.
+        _ if crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) => false,
         _ => {
             // Estimate per-rank FP16 KV + weight bytes for full-attention layers
             if let Ok(pack) = super::pack::Inkling2Pack::open(dir) {

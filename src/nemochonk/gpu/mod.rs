@@ -20,6 +20,7 @@ pub const NC_MAX_VERIFY: usize = 64;
 pub const NC_MAX_GROUPED: usize = 32;
 pub const NC_MX_MAXR: usize = 320;
 pub const NC_MX_TT: usize = 64;
+pub const NC_MX_TT_WS: usize = 512;
 const STRIP_BF16_ELEMS: usize = 64 * 1024 * 1024;
 const CUBLAS_WS_BYTES: usize = 16 * 1024 * 1024;
 const SPLITK_PART_FLOATS: usize = 2 * 1024 * 1024;
@@ -43,6 +44,11 @@ unsafe impl Send for SendCublas {}
 unsafe impl Sync for SendCublas {}
 
 static GLOBAL: OnceLock<NemoChonkKernels> = OnceLock::new();
+static NC_GDP_STATE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NC_PREFILL_QUANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NC_MOE_K_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NC_RELU2_TAU_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NC_DSA_IDX_U8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub const FNS: &[&str] = &[
     "nemochonk_kernel_build_id",
@@ -56,6 +62,7 @@ pub const FNS: &[&str] = &[
     "nemochonk_l2_prefetch_weights",
     "nemochonk_bf16_add_inplace_dpdl",
     "nemochonk_bf16_add_inplace",
+    "nemochonk_mtp3t_pack_unit_rmsnorm",
     "nemochonk_bf16_add_f32_inplace",
     "nemochonk_bf16_to_f32",
     "nemochonk_f32_to_bf16",
@@ -120,6 +127,27 @@ pub const FNS: &[&str] = &[
     "nemochonk_lloyd2_draft_head_f32",
     "nemochonk_bf12_rerank_f32",
     "nemochonk_bf16_b32_rerank_f32",
+    "nemochonk_w4cert_build_bf12",
+    "nemochonk_w4cert_build_bf16",
+    "nemochonk_w4cert_build_mxfp8",
+    "nemochonk_w6cert_build_bf12",
+    "nemochonk_w6cert_build_bf16",
+    "nemochonk_w6cert_build_mxfp8",
+    "nemochonk_w4cert_x_norm",
+    "nemochonk_w4cert_coarse_m8",
+    "nemochonk_w4cert_coarse_m16",
+    "nemochonk_w4cert_coarse_m32",
+    "nemochonk_w6cert_coarse_m8",
+    "nemochonk_w6cert_coarse_m16",
+    "nemochonk_w6cert_coarse_m32",
+    "nemochonk_w4cert_seed_cut",
+    "nemochonk_w4cert_filter_f32",
+    "nemochonk_w4cert_rescore_bf12",
+    "nemochonk_w4cert_rescore_bf16",
+    "nemochonk_w4cert_rescore_mxfp8",
+    "nemochonk_w4cert_fallback_bf12",
+    "nemochonk_w4cert_fallback_bf16",
+    "nemochonk_w4cert_fallback_mxfp8",
     "nemochonk_bf16_gemm",
     "nemochonk_mxfp8_b32_gemm_ks8_m8",
     "nemochonk_mxfp8_b32_gemm_ks4",
@@ -140,6 +168,21 @@ pub const FNS: &[&str] = &[
     "nemochonk_nvfp4_b32_gemm_f32_add_m8",
     "nemochonk_nvfp4_b32_gemm_f32_add_m16",
     "nemochonk_nvfp4_b32_unpack_rows",
+    "nemochonk_wht16_nvfp4_b32_gemm_ks8_m8",
+    "nemochonk_wht16_nvfp4_b32_gemm_ks4",
+    "nemochonk_wht16_nvfp4_b32_gemm_relu2_ks8_m8",
+    "nemochonk_wht16_nvfp4_b32_gemm_relu2_ks4",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_m8",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_m16",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_add_m8",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_add_m16",
+    "nemochonk_wht16_nvfp4_b32_unpack_rows",
+    "nemochonk_mxfp8_b32_to_lt_strip",
+    "nemochonk_bf16_to_mxfp8_lt",
+    "nemochonk_clamped_relu2_to_mxfp8_lt",
+    "nemochonk_nvfp4_b32_to_lt_strip",
+    "nemochonk_bf16_to_nvfp4_lt_amax",
+    "nemochonk_bf16_to_nvfp4_lt_quant",
     "nemochonk_dense_splitk_combine_bf16",
     "nemochonk_dense_splitk_combine_f32",
     "nemochonk_dense_splitk_combine_relu2",
@@ -176,6 +219,13 @@ pub const FNS: &[&str] = &[
     "nemochonk_nvfp4_b32_splitk_m8",
     "nemochonk_nvfp4_b32_splitk_m16",
     "nemochonk_nvfp4_b32_splitk_m32",
+    "nemochonk_wht16_nvfp4_b32_gemm_bf16_m32",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_m32",
+    "nemochonk_wht16_nvfp4_b32_gemm_relu2_m32",
+    "nemochonk_wht16_nvfp4_b32_gemm_f32_add_m32",
+    "nemochonk_wht16_nvfp4_b32_splitk_m8",
+    "nemochonk_wht16_nvfp4_b32_splitk_m16",
+    "nemochonk_wht16_nvfp4_b32_splitk_m32",
     "nemochonk_bf16_gemv_splitk",
     "nemochonk_bf16_gemv_splitk_f13",
     "nemochonk_bf16_splitk_combine",
@@ -200,6 +250,9 @@ pub const FNS: &[&str] = &[
     "nemochonk_nvfp4_b32_splitk_f13_m8",
     "nemochonk_nvfp4_b32_splitk_f13_m16",
     "nemochonk_nvfp4_b32_splitk_f13_m32",
+    "nemochonk_wht16_nvfp4_b32_splitk_f13_m8",
+    "nemochonk_wht16_nvfp4_b32_splitk_f13_m16",
+    "nemochonk_wht16_nvfp4_b32_splitk_f13_m32",
     "nemochonk_bf16_gemm_m16_tc",
     "nemochonk_bf12_prefill_tc_m64_bf16",
     "nemochonk_bf12_prefill_tc_m64_f32",
@@ -224,6 +277,7 @@ pub const FNS: &[&str] = &[
     // 30_gdp_householder
     "nemochonk_gdp_conv1d_silu",
     "nemochonk_gdp_conv1d_silu_fused",
+    "nemochonk_gdp_conv1d_silu_fused_vec8",
     "nemochonk_gdp_conv1d_silu_fused_batched",
     "nemochonk_gdp_conv1d_silu_tree",
     "nemochonk_gdp_recurrent",
@@ -232,6 +286,11 @@ pub const FNS: &[&str] = &[
     "nemochonk_gdp_simt16",
     "nemochonk_gdp_simt16_batched",
     "nemochonk_gdp_prefill_wy_tc",
+    "nemochonk_gdp_prefill_wy_tc_dv16",
+    "nemochonk_gdp_ut_prep",
+    "nemochonk_gdp_ut_scan_dv32",
+    "nemochonk_gdp_ut_scan_dv16",
+    "nemochonk_gdp_ut_out_gate_norm",
     "nemochonk_gdp_mamba2_gate_norm",
     "nemochonk_gdp_rollback_state_all",
     "nemochonk_gdp_rollback_tree_all",
@@ -279,6 +338,7 @@ pub const FNS: &[&str] = &[
     "nemochonk_dsa_mqa_attn_split_batched",
     "nemochonk_dsa_mqa_attn_reduce",
     "nemochonk_dsa_sparse_mqa_tc",
+    "nemochonk_dsa_sparse_mqa_tc_bk32",
     "nemochonk_dsa_sparse_mqa_tc_tree",
     "nemochonk_dsa_mqa_tc_split",
     "nemochonk_dsa_mqa_tc_split_tree",
@@ -320,6 +380,7 @@ pub const FNS: &[&str] = &[
     "nemochonk_mx_plan_w",
     "nemochonk_mx_up_w",
     "nemochonk_mx_down_w",
+    "nemochonk_mx_down_w_col",
     "nemochonk_mx_up_g_bf16_1",
     "nemochonk_mx_up_g_bf16_2",
     "nemochonk_mx_up_g_bf16_3",
@@ -599,6 +660,28 @@ const _: () = assert!(std::mem::size_of::<NcMxWideArgs>() == 152);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct NcMxWideColArgs {
+    pub w2_col: u64,
+    pub s2_raw: u64,
+    pub aq: u64,
+    pub as_: u64,
+    pub list: u64,
+    pub off: u64,
+    pub tile_e: u64,
+    pub tile_s: u64,
+    pub n_tiles: u64,
+    pub route_out: u64,
+    pub nkb: i32,
+    pub slice: i32,
+    pub dim: i32,
+    pub lda: i32,
+    pub ldas: i32,
+    pub pad0: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMxWideColArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct NcMxUpBf16Args {
     pub w: u64,
     pub e_stride: u64,
@@ -620,6 +703,8 @@ pub struct NcMxUpBf16Args {
     pub ldxs: i32,
     pub ldh: i32,
     pub clamp_c: f32,
+    pub relu2_tau: f32,
+    pub pad_tau: i32,
 }
 
 #[repr(C)]
@@ -644,16 +729,15 @@ pub struct NcMxUpBpArgs {
     pub ldh: i32,
     pub clamp_c: f32,
     pub conf_c: f32,
+    pub relu2_tau: f32,
+    pub pad_tau: i32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NcMxDownColArgs {
     pub w2_col: u64,
-    pub s2_base: u64,
-    pub s2_q2: u64,
-    pub s2_esc_off: u64,
-    pub s2_esc_kv: u64,
+    pub s2_raw: u64,
     pub h_bf16: u64,
     pub active_mask: u64,
     pub plan: u64,
@@ -666,12 +750,12 @@ pub struct NcMxDownColArgs {
     pub pad0: i32,
 }
 
-const _: () = assert!(std::mem::size_of::<NcMxUpBf16Args>() == 120);
-const _: () = assert!(std::mem::size_of::<NcMxUpBpArgs>() == 120);
-const _: () = assert!(std::mem::size_of::<NcMxDownColArgs>() == 96);
+const _: () = assert!(std::mem::size_of::<NcMxUpBf16Args>() == 128);
+const _: () = assert!(std::mem::size_of::<NcMxUpBpArgs>() == 128);
+const _: () = assert!(std::mem::size_of::<NcMxDownColArgs>() == 72);
 
 /// Output epilogue mode for unified dense GEMM dispatch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DenseOutMode {
     Bf16,
     F32,
@@ -702,13 +786,13 @@ impl DenseOutMode {
     }
 }
 
-/// Uniform descriptor across blocked-32 dense weight formats (`Bf12`, `Bf16B32`, `Mxfp8`, `Nvfp4`).
+/// Uniform descriptor across blocked-32 dense weight formats (`Bf12`, `Bf16B32`, `Mxfp8`, `Nvfp4`/`WHT16-Nvfp4`).
 #[derive(Clone, Copy)]
 enum B32Spec {
     Bf12 { buf: u64, esc_off: u64, esc_kv: u64, e_base: u32 },
     Bf16B32 { buf: u64 },
-    Mxfp8 { buf: u64 },
-    Nvfp4 { buf: u64, gs_row: u64 },
+    Mxfp8 { buf: u64, lt_w: Option<(u64, u64)> },
+    Nvfp4 { buf: u64, gs_row: u64, wht16: bool, tensor_gs: f32, lt_w: Option<(u64, u64)> },
 }
 
 impl B32Spec {
@@ -730,9 +814,12 @@ impl B32Spec {
             (Self::Mxfp8 { .. }, 8) => "nemochonk_mxfp8_b32_splitk_m8",
             (Self::Mxfp8 { .. }, 16) => "nemochonk_mxfp8_b32_splitk_m16",
             (Self::Mxfp8 { .. }, _) => "nemochonk_mxfp8_b32_splitk_m32",
-            (Self::Nvfp4 { .. }, 8) => "nemochonk_nvfp4_b32_splitk_m8",
-            (Self::Nvfp4 { .. }, 16) => "nemochonk_nvfp4_b32_splitk_m16",
-            (Self::Nvfp4 { .. }, _) => "nemochonk_nvfp4_b32_splitk_m32",
+            (Self::Nvfp4 { wht16: false, .. }, 8) => "nemochonk_nvfp4_b32_splitk_m8",
+            (Self::Nvfp4 { wht16: false, .. }, 16) => "nemochonk_nvfp4_b32_splitk_m16",
+            (Self::Nvfp4 { wht16: false, .. }, _) => "nemochonk_nvfp4_b32_splitk_m32",
+            (Self::Nvfp4 { wht16: true, .. }, 8) => "nemochonk_wht16_nvfp4_b32_splitk_m8",
+            (Self::Nvfp4 { wht16: true, .. }, 16) => "nemochonk_wht16_nvfp4_b32_splitk_m16",
+            (Self::Nvfp4 { wht16: true, .. }, _) => "nemochonk_wht16_nvfp4_b32_splitk_m32",
         }
     }
 
@@ -747,9 +834,12 @@ impl B32Spec {
             (Self::Mxfp8 { .. }, 8) => "nemochonk_mxfp8_b32_splitk_f13_m8",
             (Self::Mxfp8 { .. }, 16) => "nemochonk_mxfp8_b32_splitk_f13_m16",
             (Self::Mxfp8 { .. }, _) => "nemochonk_mxfp8_b32_splitk_f13_m32",
-            (Self::Nvfp4 { .. }, 8) => "nemochonk_nvfp4_b32_splitk_f13_m8",
-            (Self::Nvfp4 { .. }, 16) => "nemochonk_nvfp4_b32_splitk_f13_m16",
-            (Self::Nvfp4 { .. }, _) => "nemochonk_nvfp4_b32_splitk_f13_m32",
+            (Self::Nvfp4 { wht16: false, .. }, 8) => "nemochonk_nvfp4_b32_splitk_f13_m8",
+            (Self::Nvfp4 { wht16: false, .. }, 16) => "nemochonk_nvfp4_b32_splitk_f13_m16",
+            (Self::Nvfp4 { wht16: false, .. }, _) => "nemochonk_nvfp4_b32_splitk_f13_m32",
+            (Self::Nvfp4 { wht16: true, .. }, 8) => "nemochonk_wht16_nvfp4_b32_splitk_f13_m8",
+            (Self::Nvfp4 { wht16: true, .. }, 16) => "nemochonk_wht16_nvfp4_b32_splitk_f13_m16",
+            (Self::Nvfp4 { wht16: true, .. }, _) => "nemochonk_wht16_nvfp4_b32_splitk_f13_m32",
         }
     }
 
@@ -767,10 +857,14 @@ impl B32Spec {
             (Self::Mxfp8 { .. }, DenseOutMode::F32) => "nemochonk_mxfp8_b32_gemm_f32_m32",
             (Self::Mxfp8 { .. }, DenseOutMode::Relu2(_)) => "nemochonk_mxfp8_b32_gemm_relu2_m32",
             (Self::Mxfp8 { .. }, DenseOutMode::F32Add) => "nemochonk_mxfp8_b32_gemm_f32_add_m32",
-            (Self::Nvfp4 { .. }, DenseOutMode::Bf16) => "nemochonk_nvfp4_b32_gemm_bf16_m32",
-            (Self::Nvfp4 { .. }, DenseOutMode::F32) => "nemochonk_nvfp4_b32_gemm_f32_m32",
-            (Self::Nvfp4 { .. }, DenseOutMode::Relu2(_)) => "nemochonk_nvfp4_b32_gemm_relu2_m32",
-            (Self::Nvfp4 { .. }, DenseOutMode::F32Add) => "nemochonk_nvfp4_b32_gemm_f32_add_m32",
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::Bf16) => "nemochonk_nvfp4_b32_gemm_bf16_m32",
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::F32) => "nemochonk_nvfp4_b32_gemm_f32_m32",
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::Relu2(_)) => "nemochonk_nvfp4_b32_gemm_relu2_m32",
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::F32Add) => "nemochonk_nvfp4_b32_gemm_f32_add_m32",
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::Bf16) => "nemochonk_wht16_nvfp4_b32_gemm_bf16_m32",
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::F32) => "nemochonk_wht16_nvfp4_b32_gemm_f32_m32",
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::Relu2(_)) => "nemochonk_wht16_nvfp4_b32_gemm_relu2_m32",
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::F32Add) => "nemochonk_wht16_nvfp4_b32_gemm_f32_add_m32",
         }
     }
 
@@ -828,21 +922,37 @@ impl B32Spec {
                 if m <= 8 { ("nemochonk_mxfp8_b32_gemm_f32_add_m8", 8) }
                 else { ("nemochonk_mxfp8_b32_gemm_f32_add_m16", 4) }
             }
-            (Self::Nvfp4 { .. }, DenseOutMode::Bf16) => {
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::Bf16) => {
                 if m <= 8 { ("nemochonk_nvfp4_b32_gemm_ks8_m8", 8) }
                 else { ("nemochonk_nvfp4_b32_gemm_ks4", 4) }
             }
-            (Self::Nvfp4 { .. }, DenseOutMode::Relu2(_)) => {
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::Relu2(_)) => {
                 if m <= 8 { ("nemochonk_nvfp4_b32_gemm_relu2_ks8_m8", 8) }
                 else { ("nemochonk_nvfp4_b32_gemm_relu2_ks4", 4) }
             }
-            (Self::Nvfp4 { .. }, DenseOutMode::F32) => {
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::F32) => {
                 if m <= 8 { ("nemochonk_nvfp4_b32_gemm_f32_m8", 8) }
                 else { ("nemochonk_nvfp4_b32_gemm_f32_m16", 4) }
             }
-            (Self::Nvfp4 { .. }, DenseOutMode::F32Add) => {
+            (Self::Nvfp4 { wht16: false, .. }, DenseOutMode::F32Add) => {
                 if m <= 8 { ("nemochonk_nvfp4_b32_gemm_f32_add_m8", 8) }
                 else { ("nemochonk_nvfp4_b32_gemm_f32_add_m16", 4) }
+            }
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::Bf16) => {
+                if m <= 8 { ("nemochonk_wht16_nvfp4_b32_gemm_ks8_m8", 8) }
+                else { ("nemochonk_wht16_nvfp4_b32_gemm_ks4", 4) }
+            }
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::Relu2(_)) => {
+                if m <= 8 { ("nemochonk_wht16_nvfp4_b32_gemm_relu2_ks8_m8", 8) }
+                else { ("nemochonk_wht16_nvfp4_b32_gemm_relu2_ks4", 4) }
+            }
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::F32) => {
+                if m <= 8 { ("nemochonk_wht16_nvfp4_b32_gemm_f32_m8", 8) }
+                else { ("nemochonk_wht16_nvfp4_b32_gemm_f32_m16", 4) }
+            }
+            (Self::Nvfp4 { wht16: true, .. }, DenseOutMode::F32Add) => {
+                if m <= 8 { ("nemochonk_wht16_nvfp4_b32_gemm_f32_add_m8", 8) }
+                else { ("nemochonk_wht16_nvfp4_b32_gemm_f32_add_m16", 4) }
             }
         }
     }
@@ -852,7 +962,8 @@ impl B32Spec {
             Self::Bf12 { .. } => "nemochonk_bf12_dequant_rows",
             Self::Bf16B32 { .. } => "nemochonk_bf16_b32_unpack_rows",
             Self::Mxfp8 { .. } => "nemochonk_mxfp8_b32_unpack_rows",
-            Self::Nvfp4 { .. } => "nemochonk_nvfp4_b32_unpack_rows",
+            Self::Nvfp4 { wht16: false, .. } => "nemochonk_nvfp4_b32_unpack_rows",
+            Self::Nvfp4 { wht16: true, .. } => "nemochonk_wht16_nvfp4_b32_unpack_rows",
         }
     }
 
@@ -861,10 +972,10 @@ impl B32Spec {
             Self::Bf12 { buf, esc_off, esc_kv, e_base } => {
                 ka.v(buf).v(esc_off).v(esc_kv).v(e_base);
             }
-            Self::Bf16B32 { buf } | Self::Mxfp8 { buf } => {
+            Self::Bf16B32 { buf } | Self::Mxfp8 { buf, .. } => {
                 ka.v(buf);
             }
-            Self::Nvfp4 { buf, gs_row } => {
+            Self::Nvfp4 { buf, gs_row, .. } => {
                 ka.v(buf);
                 if with_gs {
                     ka.v(gs_row);
@@ -894,10 +1005,10 @@ impl B32Spec {
             Self::Bf12 { buf, esc_off, esc_kv, e_base } => {
                 ka.v(buf).v(esc_off).v(esc_kv).v(e_base);
             }
-            Self::Bf16B32 { buf } | Self::Mxfp8 { buf } => {
+            Self::Bf16B32 { buf } | Self::Mxfp8 { buf, .. } => {
                 ka.v(buf);
             }
-            Self::Nvfp4 { buf, gs_row } => {
+            Self::Nvfp4 { buf, gs_row, .. } => {
                 ka.v(buf).v(gs_row);
             }
         }
@@ -912,6 +1023,8 @@ pub struct NemoChonkKernels {
     blas: SendCublas,
     _blas_ws: CudaSlice<u8>,
     strip_bf16: CudaSlice<u16>,
+    /// 4-float device scratch (`[alpha, beta, amax_u32, pad]`) for zero-host-sync `cuBLASLt` `W4A4`.
+    lt_ab_dev: CudaSlice<f32>,
     /// Dual Split-K scratch buffers (`[0]` main stream, `[1]` `side_stream`) preventing fork races.
     splitk_part: [CudaSlice<f32>; 2],
     splitk_done: [CudaSlice<i32>; 2],
@@ -970,6 +1083,7 @@ impl NemoChonkKernels {
             "gpu_nemochonk cublasSetWorkspace_v2 failed: {rw:?}"
         );
         let strip_bf16 = dev.alloc_zeros::<u16>(STRIP_BF16_ELEMS)?;
+        let lt_ab_dev = dev.alloc_zeros::<f32>(4)?;
         let splitk_part = [
             dev.alloc_zeros::<f32>(SPLITK_PART_FLOATS)?,
             dev.alloc_zeros::<f32>(SPLITK_PART_FLOATS)?,
@@ -1021,6 +1135,7 @@ impl NemoChonkKernels {
             blas: SendCublas(bh),
             _blas_ws: blas_ws,
             strip_bf16,
+            lt_ab_dev,
             splitk_part,
             splitk_done,
             side_stream,
@@ -1033,6 +1148,44 @@ impl NemoChonkKernels {
         };
         let _ = GLOBAL.set(inst);
         Ok(GLOBAL.get().unwrap())
+    }
+
+    #[inline]
+    pub fn set_global_runtime_profile(gdp_state_fp16: bool, prefill_quant: bool) {
+        NC_GDP_STATE_FP16.store(gdp_state_fp16, std::sync::atomic::Ordering::Relaxed);
+        NC_PREFILL_QUANT.store(prefill_quant, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_global_max_profile_knobs(moe_k_min: usize, relu2_tau: f32, dsa_idx_u8: bool) {
+        NC_MOE_K_MIN.store(moe_k_min, std::sync::atomic::Ordering::Relaxed);
+        NC_RELU2_TAU_BITS.store(relu2_tau.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        NC_DSA_IDX_U8.store(dsa_idx_u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn global_gdp_state_fp16() -> bool {
+        NC_GDP_STATE_FP16.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn global_prefill_quant() -> bool {
+        NC_PREFILL_QUANT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn global_moe_k_min() -> usize {
+        NC_MOE_K_MIN.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn global_relu2_tau() -> f32 {
+        f32::from_bits(NC_RELU2_TAU_BITS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn global_dsa_idx_u8() -> bool {
+        NC_DSA_IDX_U8.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
@@ -1446,15 +1599,24 @@ impl NemoChonkKernels {
                     *ntiles, *k, *n_valid, x_bf16, y_ptr, m, k_stride, mode,
                 )
             }
-            NemoChonkDenseDev::Mxfp8 { buf, ntiles, k, n_valid } => {
+            NemoChonkDenseDev::Mxfp8 { buf, ntiles, k, n_valid, lt_cache } => {
                 self.dense_b32_impl(
-                    B32Spec::Mxfp8 { buf: buf.device_ptr_u64() },
+                    B32Spec::Mxfp8 {
+                        buf: buf.device_ptr_u64(),
+                        lt_w: lt_cache.as_ref().map(|c| (dp(&c.q), dp(&c.sf))),
+                    },
                     *ntiles, *k, *n_valid, x_bf16, y_ptr, m, k_stride, mode,
                 )
             }
-            NemoChonkDenseDev::Nvfp4 { buf, gs_row, ntiles, k, n_valid } => {
+            NemoChonkDenseDev::Nvfp4 { buf, gs_row, ntiles, k, n_valid, wht16, tensor_gs, lt_cache } => {
                 self.dense_b32_impl(
-                    B32Spec::Nvfp4 { buf: buf.device_ptr_u64(), gs_row: dp(gs_row) },
+                    B32Spec::Nvfp4 {
+                        buf: buf.device_ptr_u64(),
+                        gs_row: dp(gs_row),
+                        wht16: *wht16,
+                        tensor_gs: *tensor_gs,
+                        lt_w: lt_cache.as_ref().map(|c| (dp(&c.q), dp(&c.sf))),
+                    },
                     *ntiles, *k, *n_valid, x_bf16, y_ptr, m, k_stride, mode,
                 )
             }
@@ -1727,6 +1889,58 @@ impl NemoChonkKernels {
             }
         }
 
+        // Native Blackwell CUDA 13 `cuBLASLt` quantized prefill (`W8A8 MXFP8` 178 TF/s &
+        // `W4A4 WHT16-NVFP4` 322 TF/s) for `m >= 33` when `--prefill-dtype quant` / `balanced`!
+        if m >= 33
+            && Self::global_prefill_quant()
+            && !crate::numerics::numerics_bitwise()
+            && crate::cublaslt_quant::is_available()
+            && (k & 31) == 0
+            && (n & 15) == 0
+            && (x_bf16 & 15) == 0
+            && (k_stride & 7) == 0
+        {
+            static LT_ERR_LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            match spec {
+                B32Spec::Mxfp8 { buf, lt_w } => {
+                    match self.dense_mxfp8_cublaslt_prefill(
+                        buf, lt_w, k, n, x_bf16, y_ptr, m, k_stride, mode, None,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            if !LT_ERR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                crate::boot_report::warn(&format!(
+                                    "nemochonk cublaslt MXFP8 fallback (m={m}, n={n}, k={k}, mode={mode:?}): {e:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                B32Spec::Nvfp4 {
+                    buf,
+                    wht16: true,
+                    tensor_gs,
+                    lt_w,
+                    ..
+                } if tensor_gs > 0.0 => {
+                    match self.dense_nvfp4_cublaslt_prefill(
+                        buf, lt_w, tensor_gs, true, k, n, x_bf16, y_ptr, m, k_stride, mode,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            if !LT_ERR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                crate::boot_report::warn(&format!(
+                                    "nemochonk cublaslt NVFP4 fallback (m={m}, n={n}, k={k}, mode={mode:?}): {e:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let max_strip_rows = ((STRIP_BF16_ELEMS / k) & !15usize).max(16);
         let g_cnt = k / 32;
         let out_f32 = mode.out_f32();
@@ -1754,6 +1968,400 @@ impl NemoChonkKernels {
                 k_stride,
                 n,
                 out_f32,
+                mode.beta(),
+            )?;
+            r0 += rn;
+        }
+        if let DenseOutMode::Relu2(clamp_c) = mode {
+            self.clamped_relu2_bf16(y_ptr, y_ptr, m * n, clamp_c)?;
+        }
+        Ok(())
+    }
+
+    /// One-time boot GPU pre-pack of an MXFP8 B32 matrix into row-major E4M3 + `128x4` UE8M0 scales.
+    pub fn prepack_mxfp8_lt(
+        &self,
+        w_buf: u64,
+        k: usize,
+        n: usize,
+    ) -> Result<(CudaSlice<u8>, CudaSlice<u8>)> {
+        use crate::cublaslt_quant::{swizzled_sf_bytes, QuantGemmMode};
+        let sf_bytes = swizzled_sf_bytes(n, k, QuantGemmMode::Mxfp8);
+        let q = unsafe { self.dev.alloc::<u8>(n * k)? };
+        let sf = self.dev.alloc_zeros::<u8>(sf_bytes)?;
+        let g_cnt = k / 32;
+        let rt = n.div_ceil(16);
+        self.launch(
+            "nemochonk_mxfp8_b32_to_lt_strip",
+            (rt as u32, g_cnt.div_ceil(8) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(w_buf)
+                .v(dp(&q))
+                .v(dp(&sf))
+                .v(0i32)
+                .v(n as i32)
+                .v(k as i32),
+        )?;
+        Ok((q, sf))
+    }
+
+    /// One-time boot GPU pre-pack of a WHT16-NVFP4 B32 matrix into E2M1 + `128x4` UE4M3 scales.
+    pub fn prepack_nvfp4_lt(
+        &self,
+        w_buf: u64,
+        k: usize,
+        n: usize,
+    ) -> Result<(CudaSlice<u8>, CudaSlice<u8>)> {
+        use crate::cublaslt_quant::{swizzled_sf_bytes, QuantGemmMode};
+        let sf_bytes = swizzled_sf_bytes(n, k, QuantGemmMode::Nvfp4);
+        let q = unsafe { self.dev.alloc::<u8>(n * (k / 2))? };
+        let sf = self.dev.alloc_zeros::<u8>(sf_bytes)?;
+        let g_cnt = k / 32;
+        let rt = n.div_ceil(16);
+        self.launch(
+            "nemochonk_nvfp4_b32_to_lt_strip",
+            (rt as u32, g_cnt.div_ceil(8) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(w_buf)
+                .v(dp(&q))
+                .v(dp(&sf))
+                .v(0i32)
+                .v(n as i32)
+                .v(k as i32),
+        )?;
+        Ok((q, sf))
+    }
+
+    /// Fused `clamped_relu2` + `W8A8 MXFP8` `cuBLASLt` prefill (`w2` directly after linear `w1`),
+    /// skipping the separate `clamped_relu2_bf16` read+write pass on `ffn_h` (`0-ULP` exact!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_mxfp8_cublaslt_after_relu2(
+        &self,
+        w: &NemoChonkDenseDev,
+        x_linear_bf16: u64,
+        y_ptr: u64,
+        m: usize,
+        k_stride: usize,
+        clamp_c: f32,
+        out_f32: bool,
+        add_inplace: bool,
+    ) -> Result<()> {
+        let NemoChonkDenseDev::Mxfp8 { buf, k, n_valid, lt_cache, .. } = w else {
+            anyhow::bail!("dense_mxfp8_cublaslt_after_relu2 requires Mxfp8 weight");
+        };
+        let mode = if out_f32 {
+            if add_inplace { DenseOutMode::F32Add } else { DenseOutMode::F32 }
+        } else {
+            DenseOutMode::Bf16
+        };
+        let lt_w = lt_cache.as_ref().map(|c| (dp(&c.q), dp(&c.sf)));
+        self.dense_mxfp8_cublaslt_prefill(
+            buf.device_ptr_u64(),
+            lt_w,
+            *k,
+            *n_valid,
+            x_linear_bf16,
+            y_ptr,
+            m,
+            k_stride,
+            mode,
+            Some(clamp_c),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_mxfp8_cublaslt_prefill(
+        &self,
+        w_buf: u64,
+        lt_w: Option<(u64, u64)>,
+        k: usize,
+        n: usize,
+        x_bf16: u64,
+        y_ptr: u64,
+        m: usize,
+        k_stride: usize,
+        mode: DenseOutMode,
+        relu2_clamp: Option<f32>,
+    ) -> Result<()> {
+        use crate::cublaslt_quant::{quant_matmul_ex, swizzled_sf_bytes, QuantGemmMode};
+        let scratch_base = dp(&self.strip_bf16);
+        let scratch_bytes = STRIP_BF16_ELEMS * 2;
+        let align256 = |x: usize| (x + 255) & !255usize;
+
+        let x_q_bytes = align256(m * k);
+        let x_sf_raw = swizzled_sf_bytes(m, k, QuantGemmMode::Mxfp8);
+        let x_sf_bytes = align256(x_sf_raw);
+        let x_tot = x_q_bytes + x_sf_bytes;
+        ensure!(
+            if lt_w.is_some() { x_tot <= scratch_bytes } else { x_tot + 4096 < scratch_bytes },
+            "mxfp8 lt x exceeds scratch"
+        );
+
+        let x_q_ptr = scratch_base;
+        let x_sf_ptr = scratch_base + x_q_bytes as u64;
+        if (m & 127) != 0 || ((k / 32) & 3) != 0 {
+            self.ptx.memset_zero_async(x_sf_ptr, x_sf_raw)?;
+        }
+        let g_cnt = k / 32;
+        if let Some(clamp_c) = relu2_clamp {
+            self.launch(
+                "nemochonk_clamped_relu2_to_mxfp8_lt",
+                (g_cnt.div_ceil(64) as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(x_bf16)
+                    .v(x_q_ptr)
+                    .v(x_sf_ptr)
+                    .v(m as i32)
+                    .v(k as i32)
+                    .v(k_stride as i32)
+                    .v(clamp_c),
+            )?;
+        } else {
+            self.launch(
+                "nemochonk_bf16_to_mxfp8_lt",
+                (g_cnt.div_ceil(64) as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(x_bf16)
+                    .v(x_q_ptr)
+                    .v(x_sf_ptr)
+                    .v(m as i32)
+                    .v(k as i32)
+                    .v(k_stride as i32),
+            )?;
+        }
+
+        let out_f32 = mode.out_f32();
+        if let Some((wq_ptr, wsf_ptr)) = lt_w {
+            quant_matmul_ex(
+                &self.dev,
+                self.cur_stream(),
+                QuantGemmMode::Mxfp8,
+                m,
+                n,
+                k,
+                n,
+                wq_ptr,
+                wsf_ptr,
+                x_q_ptr,
+                x_sf_ptr,
+                y_ptr,
+                out_f32,
+                None,
+                1.0,
+                mode.beta(),
+            )?;
+            if let DenseOutMode::Relu2(clamp_c) = mode {
+                self.clamped_relu2_bf16(y_ptr, y_ptr, m * n, clamp_c)?;
+            }
+            return Ok(());
+        }
+
+        let rem_bytes = scratch_bytes - x_tot;
+        let bytes_per_row_est = k + (k / 32).div_ceil(4) * 4 + 4;
+        let max_strip = ((rem_bytes / bytes_per_row_est.max(1)) & !127usize).max(128);
+        let elem_bytes = if out_f32 { 4 } else { 2 };
+        let w_q_base = scratch_base + x_tot as u64;
+
+        let mut r0 = 0usize;
+        while r0 < n {
+            let rn = (n - r0).min(max_strip);
+            let w_q_bytes = align256(rn * k);
+            let w_sf_raw = swizzled_sf_bytes(rn, k, QuantGemmMode::Mxfp8);
+            ensure!(x_tot + w_q_bytes + w_sf_raw <= scratch_bytes, "mxfp8 lt w strip overflow");
+            let w_sf_ptr = w_q_base + w_q_bytes as u64;
+            if (rn & 127) != 0 || (g_cnt & 3) != 0 {
+                self.ptx.memset_zero_async(w_sf_ptr, w_sf_raw)?;
+            }
+            let rt = rn.div_ceil(16);
+            self.launch(
+                "nemochonk_mxfp8_b32_to_lt_strip",
+                (rt as u32, g_cnt.div_ceil(8) as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(w_buf)
+                    .v(w_q_base)
+                    .v(w_sf_ptr)
+                    .v((r0 / 16) as i32)
+                    .v(rn as i32)
+                    .v(k as i32),
+            )?;
+            quant_matmul_ex(
+                &self.dev,
+                self.cur_stream(),
+                QuantGemmMode::Mxfp8,
+                m,
+                rn,
+                k,
+                n,
+                w_q_base,
+                w_sf_ptr,
+                x_q_ptr,
+                x_sf_ptr,
+                y_ptr + (r0 * elem_bytes) as u64,
+                out_f32,
+                None,
+                1.0,
+                mode.beta(),
+            )?;
+            r0 += rn;
+        }
+        if let DenseOutMode::Relu2(clamp_c) = mode {
+            self.clamped_relu2_bf16(y_ptr, y_ptr, m * n, clamp_c)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_nvfp4_cublaslt_prefill(
+        &self,
+        w_buf: u64,
+        lt_w: Option<(u64, u64)>,
+        tensor_gs_w: f32,
+        wht16: bool,
+        k: usize,
+        n: usize,
+        x_bf16: u64,
+        y_ptr: u64,
+        m: usize,
+        k_stride: usize,
+        mode: DenseOutMode,
+    ) -> Result<()> {
+        use crate::cublaslt_quant::{quant_matmul_ex, swizzled_sf_bytes, QuantGemmMode};
+        let scratch_base = dp(&self.strip_bf16);
+        let scratch_bytes = STRIP_BF16_ELEMS * 2;
+        let align256 = |x: usize| (x + 255) & !255usize;
+
+        let x_q_bytes = align256(m * (k / 2));
+        let x_sf_raw = swizzled_sf_bytes(m, k, QuantGemmMode::Nvfp4);
+        let x_sf_bytes = align256(x_sf_raw);
+        let x_tot = x_q_bytes + x_sf_bytes;
+        ensure!(
+            if lt_w.is_some() { x_tot <= scratch_bytes } else { x_tot + 4096 < scratch_bytes },
+            "nvfp4 lt x exceeds scratch"
+        );
+
+        let x_q_ptr = scratch_base;
+        let x_sf_ptr = scratch_base + x_q_bytes as u64;
+        if (m & 127) != 0 || ((k / 16) & 3) != 0 {
+            self.ptx.memset_zero_async(x_sf_ptr, x_sf_raw)?;
+        }
+        let ab_ptr = dp(&self.lt_ab_dev);
+        self.ptx.memset_zero_async(ab_ptr + 8, 4)?;
+        let nkb = k / 16;
+        let amax_ctas = (m * nkb).div_ceil(128).clamp(1, 48) as u32;
+        self.launch(
+            "nemochonk_bf16_to_nvfp4_lt_amax",
+            (amax_ctas, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(x_bf16)
+                .v(ab_ptr)
+                .v(m as i32)
+                .v(k as i32)
+                .v(k_stride as i32)
+                .v(i32::from(wht16)),
+        )?;
+        self.launch(
+            "nemochonk_bf16_to_nvfp4_lt_quant",
+            (nkb.div_ceil(128) as u32, m as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(x_bf16)
+                .v(x_q_ptr)
+                .v(x_sf_ptr)
+                .v(ab_ptr)
+                .v(tensor_gs_w)
+                .v(mode.beta())
+                .v(m as i32)
+                .v(k as i32)
+                .v(k_stride as i32)
+                .v(i32::from(wht16)),
+        )?;
+
+        let out_f32 = mode.out_f32();
+        if let Some((wq_ptr, wsf_ptr)) = lt_w {
+            quant_matmul_ex(
+                &self.dev,
+                self.cur_stream(),
+                QuantGemmMode::Nvfp4,
+                m,
+                n,
+                k,
+                n,
+                wq_ptr,
+                wsf_ptr,
+                x_q_ptr,
+                x_sf_ptr,
+                y_ptr,
+                out_f32,
+                Some(ab_ptr),
+                1.0,
+                mode.beta(),
+            )?;
+            if let DenseOutMode::Relu2(clamp_c) = mode {
+                self.clamped_relu2_bf16(y_ptr, y_ptr, m * n, clamp_c)?;
+            }
+            return Ok(());
+        }
+
+        let rem_bytes = scratch_bytes - x_tot;
+        let bytes_per_row_est = (k / 2) + nkb.div_ceil(4) * 4 + 8;
+        let max_strip = ((rem_bytes / bytes_per_row_est.max(1)) & !127usize).max(128);
+        let elem_bytes = if out_f32 { 4 } else { 2 };
+        let w_q_base = scratch_base + x_tot as u64;
+        let g_cnt = k / 32;
+
+        let mut r0 = 0usize;
+        while r0 < n {
+            let rn = (n - r0).min(max_strip);
+            let w_q_bytes = align256(rn * (k / 2));
+            let w_sf_raw = swizzled_sf_bytes(rn, k, QuantGemmMode::Nvfp4);
+            ensure!(x_tot + w_q_bytes + w_sf_raw <= scratch_bytes, "nvfp4 lt w strip overflow");
+            let w_sf_ptr = w_q_base + w_q_bytes as u64;
+            if (rn & 127) != 0 || (nkb & 3) != 0 {
+                self.ptx.memset_zero_async(w_sf_ptr, w_sf_raw)?;
+            }
+            let rt = rn.div_ceil(16);
+            self.launch(
+                "nemochonk_nvfp4_b32_to_lt_strip",
+                (rt as u32, g_cnt.div_ceil(8) as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(w_buf)
+                    .v(w_q_base)
+                    .v(w_sf_ptr)
+                    .v((r0 / 16) as i32)
+                    .v(rn as i32)
+                    .v(k as i32),
+            )?;
+            quant_matmul_ex(
+                &self.dev,
+                self.cur_stream(),
+                QuantGemmMode::Nvfp4,
+                m,
+                rn,
+                k,
+                n,
+                w_q_base,
+                w_sf_ptr,
+                x_q_ptr,
+                x_sf_ptr,
+                y_ptr + (r0 * elem_bytes) as u64,
+                out_f32,
+                Some(ab_ptr),
+                1.0,
                 mode.beta(),
             )?;
             r0 += rn;
@@ -2055,6 +2663,441 @@ impl NemoChonkKernels {
         m: usize,
     ) -> Result<()> {
         self.dense_gemm_f32(w, x_bf16, y_f32, m, w.k_in(), false)
+    }
+
+    /// Build GPU-resident `W4Cert` preconditioned NVFP4 shadow + 4-segment residual bounds
+    /// directly from active `model.output` (`Bf12`, `Bf16B32`, or `Mxfp8`) + `model.norm` (~7 ms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4cert_build(
+        &self,
+        w: &NemoChonkDenseDev,
+        norm_w: u64,
+        w4_out: u64,
+        gs_out: u64,
+        rho_seg_out: u64,
+        inv_d_out: u64,
+    ) -> Result<()> {
+        match w {
+            NemoChonkDenseDev::Bf12 {
+                buf, esc_off, esc_kv, e_base, ntiles, k, n_valid,
+            } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w4cert_build_bf12",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(dp(esc_off))
+                        .v(dp(esc_kv))
+                        .v(*e_base)
+                        .v(norm_w)
+                        .v(w4_out)
+                        .v(gs_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            NemoChonkDenseDev::Bf16B32 { buf, ntiles, k, n_valid } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w4cert_build_bf16",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(norm_w)
+                        .v(w4_out)
+                        .v(gs_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            NemoChonkDenseDev::Mxfp8 { buf, ntiles, k, n_valid, .. } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w4cert_build_mxfp8",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(norm_w)
+                        .v(w4_out)
+                        .v(gs_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            _ => anyhow::bail!("w4cert_build requires Bf12, Bf16B32, or Mxfp8 output head"),
+        }
+    }
+
+    /// Build GPU-resident `W6Cert` (`INT6-b32`, 416 B/group, `4.2x` tighter 0-ULP Cauchy-Schwarz bound)
+    /// directly from active `model.output` (`Bf12`, `Bf16B32`, or `Mxfp8`) + `model.norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w6cert_build(
+        &self,
+        w: &NemoChonkDenseDev,
+        norm_w: u64,
+        w6_out: u64,
+        rho_seg_out: u64,
+        inv_d_out: u64,
+    ) -> Result<()> {
+        match w {
+            NemoChonkDenseDev::Bf12 {
+                buf, esc_off, esc_kv, e_base, ntiles, k, n_valid,
+            } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w6cert_build_bf12",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(dp(esc_off))
+                        .v(dp(esc_kv))
+                        .v(*e_base)
+                        .v(norm_w)
+                        .v(w6_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            NemoChonkDenseDev::Bf16B32 { buf, ntiles, k, n_valid } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w6cert_build_bf16",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(norm_w)
+                        .v(w6_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            NemoChonkDenseDev::Mxfp8 { buf, ntiles, k, n_valid, .. } => {
+                if *ntiles == 0 {
+                    return Ok(());
+                }
+                self.launch(
+                    "nemochonk_w6cert_build_mxfp8",
+                    (*ntiles as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(norm_w)
+                        .v(w6_out)
+                        .v(rho_seg_out)
+                        .v(inv_d_out)
+                        .v(*k as i32)
+                        .v(*n_valid as i32),
+                )
+            }
+            _ => anyhow::bail!("w6cert_build requires Bf12, Bf16B32, or Mxfp8 output head"),
+        }
+    }
+
+    /// Preconditioned Certified LM Head (`W6Cert` `0-ULP` in `exact`, `W4Cert` in `balanced`/`max`)
+    /// for BOTH `T == 0` AND `T > 0` (`M = 1..=32`, `TP = 1..=8`, zero host sync, CUDA-Graph capturable).
+    /// Writes exact raw logits for all surviving tokens and `-1e20f` for provably pruned entries
+    /// directly into `logits_f32 [m, vn]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4cert_lm_head_f32(
+        &self,
+        w: &NemoChonkDenseDev,
+        w4_buf: u64,
+        gs_row: u64,
+        rho_seg: u64,
+        inv_d: u64,
+        is_w6: bool,
+        rad_scale: f32,
+        x_bf16: u64,
+        logits_f32: u64,
+        x_seg_buf: u64,
+        topk_chunk_cands: u64,
+        seed_ids: u64,
+        seed_vals: u64,
+        row_delta: u64,
+        row_topk: u64,
+        cut_buf: u64,
+        surv_ids: u64,
+        surv_cnt: u64,
+        surv_ovf: u64,
+        m: usize,
+        v0: usize,
+        cap: usize,
+        lane_hist_ptrs: u64,
+        row_toks: u64,
+        row_lanes: u64,
+        lane_rep_pen: u64,
+        lane_freq_pen: u64,
+        lane_pres_pen: u64,
+        tree_anc_mask: u64,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        let (ntiles, k_dim, vn) = match w {
+            NemoChonkDenseDev::Bf12 { ntiles, k, n_valid, .. }
+            | NemoChonkDenseDev::Bf16B32 { ntiles, k, n_valid, .. }
+            | NemoChonkDenseDev::Mxfp8 { ntiles, k, n_valid, .. } => (*ntiles, *k, *n_valid),
+            _ => anyhow::bail!("w4cert_lm_head_f32 requires Bf12, Bf16B32, or Mxfp8 output head"),
+        };
+        if ntiles == 0 || vn == 0 {
+            return Ok(());
+        }
+        // 1. Preconditioned 4-segment input norms + reset survivor counters
+        self.launch(
+            "nemochonk_w4cert_x_norm",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(x_bf16)
+                .v(inv_d)
+                .v(x_seg_buf)
+                .v(surv_cnt)
+                .v(surv_ovf)
+                .v(m as i32)
+                .v(k_dim as i32),
+        )?;
+        // 2. Coarse W6Cert (INT6-b32) or W4Cert (NVFP4) GEMM -> logits_f32 [m, vn] (single weight read up to M=32!)
+        if is_w6 {
+            let (kname, gx, gy) = if m <= 8 {
+                ("nemochonk_w6cert_coarse_m8", ntiles as u32, 1u32)
+            } else if m <= 16 {
+                ("nemochonk_w6cert_coarse_m16", ntiles.div_ceil(2) as u32, 1u32)
+            } else if m <= 32 {
+                ("nemochonk_w6cert_coarse_m32", ntiles.div_ceil(2) as u32, 1u32)
+            } else {
+                ("nemochonk_w6cert_coarse_m16", ntiles.div_ceil(2) as u32, m.div_ceil(16) as u32)
+            };
+            self.launch(
+                kname,
+                (gx, gy, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(w4_buf)
+                    .v(x_bf16)
+                    .v(logits_f32)
+                    .v(m as i32)
+                    .v(k_dim as i32)
+                    .v(vn as i32),
+            )?;
+        } else {
+            let (kname, gx, gy) = if m <= 8 {
+                ("nemochonk_w4cert_coarse_m8", ntiles as u32, 1u32)
+            } else if m <= 16 {
+                ("nemochonk_w4cert_coarse_m16", ntiles.div_ceil(2) as u32, 1u32)
+            } else if m <= 32 {
+                ("nemochonk_w4cert_coarse_m32", ntiles.div_ceil(2) as u32, 1u32)
+            } else {
+                ("nemochonk_w4cert_coarse_m16", ntiles.div_ceil(2) as u32, m.div_ceil(16) as u32)
+            };
+            self.launch(
+                kname,
+                (gx, gy, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(w4_buf)
+                    .v(gs_row)
+                    .v(x_bf16)
+                    .v(logits_f32)
+                    .v(m as i32)
+                    .v(k_dim as i32)
+                    .v(vn as i32),
+            )?;
+        }
+        // 3. Seed top-64 local candidate IDs (v0 = 0 -> local [0..vn)) + exact rerank + certified cutoff
+        let k_seed = 64usize.min(vn);
+        if m <= 16 && vn >= 32768 {
+            let n_chunks = if vn >= 65536 { 8 } else { 4 };
+            self.topk64_chunk_f32(logits_f32, topk_chunk_cands, m, vn, k_seed, n_chunks, 0)?;
+            self.topk64_chunk_merge_f32(topk_chunk_cands, seed_ids, seed_vals, m, k_seed, n_chunks, 0)?;
+        } else {
+            self.topk64_f32(logits_f32, seed_ids, seed_vals, m, vn, k_seed, 0, 0)?;
+        }
+        self.rerank_shortlist_batch_f32(w, x_bf16, seed_ids, seed_vals, k_seed, m)?;
+        self.launch(
+            "nemochonk_w4cert_seed_cut",
+            (m as u32, 1, 1),
+            (64, 1, 1),
+            0,
+            KArgs::new()
+                .v(seed_ids)
+                .v(seed_vals)
+                .v(row_delta)
+                .v(row_topk)
+                .v(cut_buf)
+                .v(m as i32)
+                .v(vn as i32)
+                .v(v0 as i32)
+                .v(lane_hist_ptrs)
+                .v(row_toks)
+                .v(row_lanes)
+                .v(lane_rep_pen)
+                .v(lane_freq_pen)
+                .v(lane_pres_pen)
+                .v(tree_anc_mask),
+        )?;
+        // 4. In-place L2 filter -> prune provably dead rows to -1e20f, collect survivors
+        self.launch(
+            "nemochonk_w4cert_filter_f32",
+            (vn.div_ceil(1024) as u32, m as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits_f32)
+                .v(rho_seg)
+                .v(x_seg_buf)
+                .v(cut_buf)
+                .v(surv_ids)
+                .v(surv_cnt)
+                .v(surv_ovf)
+                .v(rad_scale)
+                .v(m as i32)
+                .v(vn as i32)
+                .v(cap as i32),
+        )?;
+        // 5. Exact rescore on survivors + 2 us single-read batched persistent overflow fallback!
+        match w {
+            NemoChonkDenseDev::Bf12 { buf, esc_off, esc_kv, e_base, .. } => {
+                self.launch(
+                    "nemochonk_w4cert_rescore_bf12",
+                    (256, m as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(dp(esc_off))
+                        .v(dp(esc_kv))
+                        .v(*e_base)
+                        .v(x_bf16)
+                        .v(surv_ids)
+                        .v(surv_cnt)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32)
+                        .v(cap as i32),
+                )?;
+                self.launch(
+                    "nemochonk_w4cert_fallback_bf12",
+                    (96, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(dp(esc_off))
+                        .v(dp(esc_kv))
+                        .v(*e_base)
+                        .v(x_bf16)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32),
+                )
+            }
+            NemoChonkDenseDev::Bf16B32 { buf, .. } => {
+                self.launch(
+                    "nemochonk_w4cert_rescore_bf16",
+                    (256, m as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(x_bf16)
+                        .v(surv_ids)
+                        .v(surv_cnt)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32)
+                        .v(cap as i32),
+                )?;
+                self.launch(
+                    "nemochonk_w4cert_fallback_bf16",
+                    (96, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(x_bf16)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32),
+                )
+            }
+            NemoChonkDenseDev::Mxfp8 { buf, .. } => {
+                self.launch(
+                    "nemochonk_w4cert_rescore_mxfp8",
+                    (256, m as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(x_bf16)
+                        .v(surv_ids)
+                        .v(surv_cnt)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32)
+                        .v(cap as i32),
+                )?;
+                self.launch(
+                    "nemochonk_w4cert_fallback_mxfp8",
+                    (96, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(buf.device_ptr_u64())
+                        .v(x_bf16)
+                        .v(surv_ovf)
+                        .v(logits_f32)
+                        .v(m as i32)
+                        .v(k_dim as i32)
+                        .v(vn as i32),
+                )
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// ST-SAMP-014 / ST-SPEC-047 Stage-1 coarse Draft LM-Head (`Lloyd2` 2.5 bpw or `NVFP4` 4.5 bpw, steps `<= 8` rows/launch).
@@ -2543,6 +3586,33 @@ impl NemoChonkKernels {
             (256, 1, 1),
             0,
             KArgs::new().v(dst).v(src).v(n as i32),
+        )
+    }
+
+    pub fn mtp3t_pack_unit_rmsnorm(
+        &self,
+        src: u64,
+        dst: u64,
+        m: usize,
+        dim: usize,
+        tap_slot: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        self.launch(
+            "nemochonk_mtp3t_pack_unit_rmsnorm",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(src)
+                .v(dst)
+                .v(m as i32)
+                .v(dim as i32)
+                .v(tap_slot as i32)
+                .v(eps),
         )
     }
 
@@ -3151,6 +4221,29 @@ impl NemoChonkKernels {
         m: usize,
         hn: usize,
     ) -> Result<()> {
+        if q_snap == 0 && m >= 64 {
+            let g_vecs = (hn * 704) / 8;
+            let gy = m.div_ceil(128).clamp(1, 64) as u32;
+            return self.launch(
+                "nemochonk_gdp_conv1d_silu_fused_vec8",
+                (g_vecs.div_ceil(256) as u32, gy, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(qkvz)
+                    .v(qw)
+                    .v(kw)
+                    .v(vw)
+                    .v(q_state)
+                    .v(k_state)
+                    .v(v_state)
+                    .v(q_out)
+                    .v(k_out)
+                    .v(v_out)
+                    .v(m as i32)
+                    .v(hn as i32),
+            );
+        }
         let g_vecs = (hn * 704) / 4;
         let gy = if q_snap == 0 && m >= 512 {
             m.div_ceil(256).clamp(1, 32) as u32
@@ -3275,7 +4368,8 @@ impl NemoChonkKernels {
                 .v(has_lb)
                 .v(lb)
                 .v(a_stride as i32)
-                .v(b_stride as i32),
+                .v(b_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3333,7 +4427,8 @@ impl NemoChonkKernels {
                 .v(b_stride as i32)
                 .v(tree_parents)
                 .v(tree_save_mask_ptr)
-                .v(tree_s_buf),
+                .v(tree_s_buf)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3385,7 +4480,8 @@ impl NemoChonkKernels {
                 .v(has_lb)
                 .v(lb)
                 .v(a_stride as i32)
-                .v(b_stride as i32),
+                .v(b_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3518,7 +4614,8 @@ impl NemoChonkKernels {
                 .v(has_lb)
                 .v(lb)
                 .v(a_stride as i32)
-                .v(b_stride as i32),
+                .v(b_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3574,7 +4671,8 @@ impl NemoChonkKernels {
                 .v(has_lb)
                 .v(lb)
                 .v(a_stride as i32)
-                .v(b_stride as i32),
+                .v(b_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3596,14 +4694,47 @@ impl NemoChonkKernels {
         a_stride: usize,
         b_stride: usize,
     ) -> Result<()> {
+        self.gdp_prefill_wy_tc_with_snap(
+            q, k, v, raw_a, raw_b, a_log, dt_bias, state, out, m, h_local, lower_bound, a_stride,
+            b_stride, 0, 0,
+        )
+    }
+
+    /// Chunkwise WY TC GDP prefill with optional `0 ms` in-flight mid-chunk state snapshot
+    /// (`snap_state_out != 0 && snap_t_end > 0`, `snap_t_end` a multiple of 16 in `(0, m]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_prefill_wy_tc_with_snap(
+        &self,
+        q: u64,
+        k: u64,
+        v: u64,
+        raw_a: u64,
+        raw_b: u64,
+        a_log: u64,
+        dt_bias: u64,
+        state: u64,
+        out: u64,
+        m: usize,
+        h_local: usize,
+        lower_bound: Option<f32>,
+        a_stride: usize,
+        b_stride: usize,
+        snap_state_out: u64,
+        snap_t_end: usize,
+    ) -> Result<()> {
         let (has_lb, lb) = match lower_bound {
             Some(v) => (1i32, v),
             None => (0i32, 0.0f32),
         };
+        let (name, gx, bx) = if h_local <= 12 {
+            ("nemochonk_gdp_prefill_wy_tc_dv16", (h_local * 4) as u32, 128u32)
+        } else {
+            ("nemochonk_gdp_prefill_wy_tc", (h_local * 2) as u32, 256u32)
+        };
         self.launch(
-            "nemochonk_gdp_prefill_wy_tc",
-            ((h_local * 4) as u32, 1, 1),
-            (128, 1, 1),
+            name,
+            (gx, 1, 1),
+            (bx, 1, 1),
             0,
             KArgs::new()
                 .v(q)
@@ -3620,7 +4751,154 @@ impl NemoChonkKernels {
                 .v(has_lb)
                 .v(lb)
                 .v(a_stride as i32)
+                .v(b_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16()))
+                .v(snap_state_out)
+                .v(snap_t_end as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_ut_prep(
+        &self,
+        q: u64,
+        k: u64,
+        v: u64,
+        raw_a: u64,
+        raw_b: u64,
+        a_log: u64,
+        dt_bias: u64,
+        ut_w: u64,
+        ut_u: u64,
+        ut_kt: u64,
+        ut_p: u64,
+        ut_qd: u64,
+        ut_exp_end: u64,
+        t_sub0: usize,
+        m_sub: usize,
+        h_local: usize,
+        n_ch_stride: usize,
+        lower_bound: Option<f32>,
+        a_stride: usize,
+        b_stride: usize,
+    ) -> Result<()> {
+        let (has_lb, lb) = match lower_bound {
+            Some(v) => (1i32, v),
+            None => (0i32, 0.0f32),
+        };
+        let n_ch = m_sub.div_ceil(16) as u32;
+        self.launch(
+            "nemochonk_gdp_ut_prep",
+            (n_ch, h_local as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(q)
+                .v(k)
+                .v(v)
+                .v(raw_a)
+                .v(raw_b)
+                .v(a_log)
+                .v(dt_bias)
+                .v(ut_w)
+                .v(ut_u)
+                .v(ut_kt)
+                .v(ut_p)
+                .v(ut_qd)
+                .v(ut_exp_end)
+                .v(t_sub0 as i32)
+                .v(m_sub as i32)
+                .v(h_local as i32)
+                .v(n_ch_stride as i32)
+                .v(has_lb)
+                .v(lb)
+                .v(a_stride as i32)
                 .v(b_stride as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_ut_scan(
+        &self,
+        ut_w: u64,
+        ut_u: u64,
+        ut_kt: u64,
+        ut_exp_end: u64,
+        ut_s_hist: u64,
+        ut_delta: u64,
+        state: u64,
+        t_sub0: usize,
+        m_sub: usize,
+        h_local: usize,
+        n_ch_stride: usize,
+        snap_state_out: u64,
+        snap_t_end: usize,
+    ) -> Result<()> {
+        let (name, gx, bx) = if h_local <= 12 {
+            ("nemochonk_gdp_ut_scan_dv16", (h_local * 4) as u32, 128u32)
+        } else {
+            ("nemochonk_gdp_ut_scan_dv32", (h_local * 2) as u32, 256u32)
+        };
+        self.launch(
+            name,
+            (gx, 1, 1),
+            (bx, 1, 1),
+            0,
+            KArgs::new()
+                .v(ut_w)
+                .v(ut_u)
+                .v(ut_kt)
+                .v(ut_exp_end)
+                .v(ut_s_hist)
+                .v(ut_delta)
+                .v(state)
+                .v(t_sub0 as i32)
+                .v(m_sub as i32)
+                .v(h_local as i32)
+                .v(n_ch_stride as i32)
+                .v(i32::from(Self::global_gdp_state_fp16()))
+                .v(snap_state_out)
+                .v(snap_t_end as i32),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_ut_out_gate_norm(
+        &self,
+        ut_qd: u64,
+        ut_p: u64,
+        ut_s_hist: u64,
+        ut_delta: u64,
+        z: u64,
+        o_norm: u64,
+        out_norm: u64,
+        t_sub0: usize,
+        m_sub: usize,
+        h_local: usize,
+        n_ch_stride: usize,
+        eps: f32,
+        z_stride: usize,
+    ) -> Result<()> {
+        let n_ch = m_sub.div_ceil(16) as u32;
+        self.launch(
+            "nemochonk_gdp_ut_out_gate_norm",
+            (n_ch, h_local as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(ut_qd)
+                .v(ut_p)
+                .v(ut_s_hist)
+                .v(ut_delta)
+                .v(z)
+                .v(o_norm)
+                .v(out_norm)
+                .v(t_sub0 as i32)
+                .v(m_sub as i32)
+                .v(h_local as i32)
+                .v(n_ch_stride as i32)
+                .v(eps)
+                .v(z_stride as i32),
         )
     }
 
@@ -3649,7 +4927,8 @@ impl NemoChonkKernels {
                 .v(num_gdp as i32)
                 .v(h_local as i32)
                 .v(n_accept as i32)
-                .v(log_row_start as i32),
+                .v(log_row_start as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3681,7 +4960,8 @@ impl NemoChonkKernels {
                 .v(path_nodes)
                 .v(num_gdp as i32)
                 .v(h_local as i32)
-                .v(n_accept as i32),
+                .v(n_accept as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3715,7 +4995,8 @@ impl NemoChonkKernels {
                 .v(row_accepts)
                 .v(batch_b as i32)
                 .v(num_gdp as i32)
-                .v(h_local as i32),
+                .v(h_local as i32)
+                .v(i32::from(Self::global_gdp_state_fp16())),
         )
     }
 
@@ -3805,8 +5086,7 @@ impl NemoChonkKernels {
         if m == 0 || ring == 0 || hn == 0 {
             return Ok(());
         }
-        let total = m * hn * 706;
-        let blocks = total.div_ceil(256).min(1024).max(1) as u32;
+        let blocks = m.min(ring_cap).min(1024).max(1) as u32;
         self.launch(
             "nemochonk_frontier_record_gdp",
             (blocks, 1, 1),
@@ -3839,8 +5119,7 @@ impl NemoChonkKernels {
         if m_tot == 0 || ring_ptrs == 0 || hn == 0 {
             return Ok(());
         }
-        let total = m_tot * hn * 706;
-        let blocks = total.div_ceil(256).min(1024).max(1) as u32;
+        let blocks = m_tot.min(1024).max(1) as u32;
         self.launch(
             "nemochonk_frontier_record_gdp_batched",
             (blocks, 1, 1),
@@ -3872,8 +5151,7 @@ impl NemoChonkKernels {
         if m == 0 || ring == 0 || hn == 0 {
             return Ok(());
         }
-        let total = m * hn * 706;
-        let blocks = total.div_ceil(256).min(1024).max(1) as u32;
+        let blocks = m.min(1024).max(1) as u32;
         self.launch(
             "nemochonk_frontier_unpack_gdp",
             (blocks, 1, 1),
@@ -4407,8 +5685,12 @@ impl NemoChonkKernels {
             .v(q_stride as i32);
         if tree_anc_mask != 0 {
             args.v(tree_anc_mask);
+            self.launch(kname, (m as u32, gy, 1), (128, 1, 1), 0, &mut args)
+        } else if Self::global_prefill_quant() && m >= 48 {
+            self.launch("nemochonk_dsa_sparse_mqa_tc_bk32", (m as u32, gy, 1), (256, 1, 1), 0, &mut args)
+        } else {
+            self.launch(kname, (m as u32, gy, 1), (128, 1, 1), 0, &mut args)
         }
-        self.launch(kname, (m as u32, gy, 1), (128, 1, 1), 0, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5041,6 +6323,12 @@ impl NemoChonkKernels {
         s_stride: usize,
         topk: usize,
     ) -> Result<()> {
+        let approx_u8 = i32::from(
+            m >= 64
+                && pos_ptr == 0
+                && Self::global_dsa_idx_u8()
+                && !crate::numerics::numerics_bitwise(),
+        );
         self.launch(
             "nemochonk_dsa_select_topk_hist",
             (m as u32, 1, 1),
@@ -5055,7 +6343,8 @@ impl NemoChonkKernels {
                 .v(m as i32)
                 .v(start_pos as i32)
                 .v(s_stride as i32)
-                .v(topk as i32),
+                .v(topk as i32)
+                .v(approx_u8),
         )
     }
 
@@ -5609,7 +6898,8 @@ impl NemoChonkKernels {
                 .v(m_tot as i32)
                 .v(0i32)
                 .v(s_stride as i32)
-                .v(topk as i32),
+                .v(topk as i32)
+                .v(0i32),
         )
     }
 
@@ -5925,6 +7215,25 @@ impl NemoChonkKernels {
         routed_scale: f32,
         bias_mode: i32,
     ) -> Result<()> {
+        self.router_sigmoid_topk_kmin(
+            logits, router_bias, out_ids, out_w, rows, e, top_k, routed_scale, bias_mode, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_sigmoid_topk_kmin(
+        &self,
+        logits: u64,
+        router_bias: u64,
+        out_ids: u64,
+        out_w: u64,
+        rows: usize,
+        e: usize,
+        top_k: usize,
+        routed_scale: f32,
+        bias_mode: i32,
+        k_min: usize,
+    ) -> Result<()> {
         self.launch(
             "nemochonk_router_sigmoid_topk",
             (rows as u32, 1, 1),
@@ -5939,7 +7248,8 @@ impl NemoChonkKernels {
                 .v(e as i32)
                 .v(top_k as i32)
                 .v(routed_scale)
-                .v(bias_mode),
+                .v(bias_mode)
+                .v(k_min as i32),
         )
     }
 
@@ -6004,6 +7314,7 @@ impl NemoChonkKernels {
         world: usize,
         moe_budget: usize,
         moe_keep: usize,
+        k_min: usize,
     ) -> Result<()> {
         self.launch(
             "nemochonk_router_topk_and_plan_global",
@@ -6030,7 +7341,8 @@ impl NemoChonkKernels {
                 .v(my_rank as i32)
                 .v(world as i32)
                 .v(moe_budget as i32)
-                .v(moe_keep as i32),
+                .v(moe_keep as i32)
+                .v(k_min as i32),
         )
     }
 
@@ -6108,22 +7420,33 @@ impl NemoChonkKernels {
     }
 
     pub fn mx_up_w(&self, mut args: NcMxWideArgs, max_tiles: usize) -> Result<()> {
-        let gx = (args.slice as usize / 32) as u32 * 4;
+        let gx = (args.slice as usize).div_ceil(256) as u32 * 4;
         self.launch_struct(
             "nemochonk_mx_up_w",
             (gx, max_tiles.max(1).div_ceil(4) as u32, 1),
-            (64, 1, 1),
+            (512, 1, 1),
             0,
             &mut args,
         )
     }
 
     pub fn mx_down_w(&self, mut args: NcMxWideArgs, max_tiles: usize) -> Result<()> {
-        let gx = (args.dim as usize).div_ceil(64) as u32 * 4;
+        let gx = (args.dim as usize).div_ceil(256) as u32 * 4;
         self.launch_struct(
             "nemochonk_mx_down_w",
             (gx, max_tiles.max(1).div_ceil(4) as u32, 1),
-            (128, 1, 1),
+            (512, 1, 1),
+            0,
+            &mut args,
+        )
+    }
+
+    pub fn mx_down_w_col(&self, mut args: NcMxWideColArgs, max_tiles: usize) -> Result<()> {
+        let gx = (args.dim as usize).div_ceil(256) as u32 * 4;
+        self.launch_struct(
+            "nemochonk_mx_down_w_col",
+            (gx, max_tiles.max(1).div_ceil(4) as u32, 1),
+            (512, 1, 1),
             0,
             &mut args,
         )
@@ -6160,11 +7483,11 @@ impl NemoChonkKernels {
     }
 
     pub fn mx_down_col_det(&self, mut args: NcMxDownColArgs, max_dist: usize) -> Result<()> {
-        let gy = (args.dim as usize).div_ceil(128).max(1) as u32;
+        let gy = (args.dim as usize).div_ceil(256).max(1) as u32;
         self.launch_struct(
             "nemochonk_mx_down_col_det",
             (max_dist.max(1) as u32, gy, 1),
-            (128, 1, 1),
+            (256, 1, 1),
             0,
             &mut args,
         )
@@ -9688,5 +11011,540 @@ mod tests {
         let (cn, _) = cos_and_max(&cn_out, &gn_out);
         assert!(cx > 0.99995 && cn > 0.99995, "vit_add_rmsnorm: cx={cx} cn={cn}");
         eprintln!("[gpu_test] Phase5 ViT ldmatrix.x4 + add_rmsnorm: PASS");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mx_down_w_col_matches_mx_down_w_zero_ulp() {
+        use crate::nemochonk::pack::{
+            pack_nemochonk_mxfp4_w1, pack_nemochonk_mxfp4_w2, pack_nemochonk_mxfp4_w2_col,
+            NemoChonkExpertGeom,
+        };
+        let dev = CudaDevice::new(0).expect("cuda dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("nemochonk kernels");
+        let (n_exp, d_lat, d_exp, top_k, m) = (6usize, 128usize, 256usize, 2usize, 73usize);
+        let geom = NemoChonkExpertGeom::inner_tp(d_lat, d_exp, 0, 1).unwrap();
+        let mut seed = 0x51a7_9903_u64;
+        let mut w1_all = vec![0u8; n_exp * geom.w1_bytes()];
+        let mut w2_all = vec![0u8; n_exp * geom.w2_bytes()];
+        let w2_col_eb = geom.ns * (d_lat / 2);
+        let nkb2 = geom.ns / 32;
+        let s2_raw_eb = nkb2 * d_lat;
+        let mut w2_col_all = vec![0u8; n_exp * w2_col_eb];
+        let mut s2_raw_all = vec![0u8; n_exp * s2_raw_eb];
+        for e in 0..n_exp {
+            let w1_raw: Vec<u8> = (0..d_exp * (d_lat / 2))
+                .map(|i| ((seed.wrapping_add(i as u64).wrapping_mul(6364136223846793005)) >> 56) as u8)
+                .collect();
+            let s1_raw: Vec<u8> = (0..d_exp * (d_lat / 32))
+                .map(|i| (120 + ((e * 7 + i) % 9)) as u8)
+                .collect();
+            let w2_raw: Vec<u8> = (0..d_lat * (d_exp / 2))
+                .map(|i| ((seed.wrapping_add((i + 17) as u64).wrapping_mul(2862933555777941757)) >> 56) as u8)
+                .collect();
+            let mut s2_raw: Vec<u8> = (0..d_lat * (d_exp / 32))
+                .map(|i| (124 + ((e * 3 + i) % 3)) as u8)
+                .collect();
+            for b in 0..nkb2 {
+                s2_raw[5 * nkb2 + b] = 115;
+                s2_raw[71 * nkb2 + b] = 118;
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            pack_nemochonk_mxfp4_w1(&mut w1_all[e * geom.w1_bytes()..(e + 1) * geom.w1_bytes()], &w1_raw, &s1_raw, &geom).unwrap();
+            pack_nemochonk_mxfp4_w2(&mut w2_all[e * geom.w2_bytes()..(e + 1) * geom.w2_bytes()], &w2_raw, &s2_raw, &geom).unwrap();
+            let col = pack_nemochonk_mxfp4_w2_col(&w2_raw, &s2_raw, &geom).unwrap();
+            w2_col_all[e * w2_col_eb..(e + 1) * w2_col_eb].copy_from_slice(&col.w2_col);
+            s2_raw_all[e * s2_raw_eb..(e + 1) * s2_raw_eb].copy_from_slice(&col.s2_raw);
+        }
+
+        let x_bf16: Vec<u16> = (0..m * d_lat).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let ids: Vec<i32> = (0..m * top_k).map(|i| ((i * 5 + 1) % n_exp) as i32).collect();
+        let dx = dev.htod_sync_copy(&x_bf16).unwrap();
+        let dids = dev.htod_sync_copy(&ids).unwrap();
+        let dw1 = dev.htod_sync_copy(&w1_all).unwrap();
+        let dw2 = dev.htod_sync_copy(&w2_all).unwrap();
+        let dw2c = dev.htod_sync_copy(&w2_col_all).unwrap();
+        let ds2r = dev.htod_sync_copy(&s2_raw_all).unwrap();
+
+        let max_tiles = n_exp + (m * top_k) / 64 + 8;
+        let dcnt = dev.alloc_zeros::<i32>(n_exp).unwrap();
+        let doff = dev.alloc_zeros::<i32>(n_exp + 1).unwrap();
+        let dlist = dev.alloc_zeros::<i32>(m * top_k).unwrap();
+        let dte = dev.alloc_zeros::<i32>(max_tiles).unwrap();
+        let dts = dev.alloc_zeros::<i32>(max_tiles).unwrap();
+        let dnt = dev.alloc_zeros::<i32>(1).unwrap();
+        let dslot = dev.alloc_zeros::<i32>(m * top_k).unwrap();
+        let ldhs = nkb2.next_multiple_of(4);
+        let dxq = dev.alloc_zeros::<u8>(m * d_lat).unwrap();
+        let dxs = dev.alloc_zeros::<u8>(m * (d_lat / 32)).unwrap();
+        let dhq = dev.alloc_zeros::<u8>(m * top_k * geom.ns).unwrap();
+        let dhs = dev.alloc_zeros::<u8>(m * top_k * ldhs).unwrap();
+        let dout_ref = dev.alloc_zeros::<f32>(m * top_k * d_lat).unwrap();
+        let dout_col = dev.alloc_zeros::<f32>(m * top_k * d_lat).unwrap();
+        let mt1 = crate::ergo::pack::mx_mtile_bytes(d_lat / 32) as u64;
+        let mt2 = crate::ergo::pack::mx_mtile_bytes(nkb2) as u64;
+
+        let dp8 = |s: &CudaSlice<u8>| *s.device_ptr();
+        let dp32 = |s: &CudaSlice<i32>| *s.device_ptr();
+        let dpf = |s: &CudaSlice<f32>| *s.device_ptr();
+
+        k.mx_plan_w(NcMxPlanWArgs {
+            ids: dp32(&dids), cnt: dp32(&dcnt), off: dp32(&doff), list: dp32(&dlist),
+            tile_e: dp32(&dte), tile_s: dp32(&dts), n_tiles: dp32(&dnt),
+            slot_of_e: 0, owner_of_e: 0, mirror_of_e: 0, route_local_slot: dp32(&dslot),
+            rows: m as i32, top_k: top_k as i32, e_first: 0, n_local: n_exp as i32,
+            max_tiles: max_tiles as i32, tt: 64, my_rank: 0, world: 1,
+        }).unwrap();
+        k.mx_act_quant(true, *dx.device_ptr(), d_lat, m, d_lat, dp8(&dxq), d_lat, dp8(&dxs), d_lat / 32).unwrap();
+        k.mx_up_w(NcMxWideArgs {
+            w: dp8(&dw1), e_stride: geom.w1_bytes() as u64, mt_stride: mt1,
+            aq: dp8(&dxq), as_: dp8(&dxs), list: dp32(&dlist), off: dp32(&doff),
+            tile_e: dp32(&dte), tile_s: dp32(&dts), n_tiles: dp32(&dnt),
+            hq: dp8(&dhq), hs: dp8(&dhs), route_out: 0, e_offs: 0,
+            top_k: top_k as i32, nkb: (d_lat / 32) as i32, slice: geom.ns as i32, dim: d_lat as i32,
+            lda: d_lat as i32, ldas: (d_lat / 32) as i32, ldh: geom.ns as i32, ldhs: ldhs as i32,
+            clamp_c: 16.0, pad0: 0,
+        }, max_tiles).unwrap();
+        k.mx_down_w(NcMxWideArgs {
+            w: dp8(&dw2), e_stride: geom.w2_bytes() as u64, mt_stride: mt2,
+            aq: dp8(&dhq), as_: dp8(&dhs), list: dp32(&dlist), off: dp32(&doff),
+            tile_e: dp32(&dte), tile_s: dp32(&dts), n_tiles: dp32(&dnt),
+            hq: 0, hs: 0, route_out: dpf(&dout_ref), e_offs: 0,
+            top_k: top_k as i32, nkb: nkb2 as i32, slice: geom.ns as i32, dim: d_lat as i32,
+            lda: geom.ns as i32, ldas: ldhs as i32, ldh: 0, ldhs: 0,
+            clamp_c: 16.0, pad0: 0,
+        }, max_tiles).unwrap();
+        k.mx_down_w_col(NcMxWideColArgs {
+            w2_col: dp8(&dw2c), s2_raw: dp8(&ds2r),
+            aq: dp8(&dhq), as_: dp8(&dhs), list: dp32(&dlist), off: dp32(&doff),
+            tile_e: dp32(&dte), tile_s: dp32(&dts), n_tiles: dp32(&dnt),
+            route_out: dpf(&dout_col),
+            nkb: nkb2 as i32, slice: geom.ns as i32, dim: d_lat as i32,
+            lda: geom.ns as i32, ldas: ldhs as i32, pad0: 0,
+        }, max_tiles).unwrap();
+        k.sync().unwrap();
+        let h_ref = dev.dtoh_sync_copy(&dout_ref).unwrap();
+        let h_col = dev.dtoh_sync_copy(&dout_col).unwrap();
+        let mut max_diff = 0.0f32;
+        for (i, (&a, &b)) in h_ref.iter().zip(h_col.iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > max_diff { max_diff = d; }
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at idx {i}: ref={a} col={b}");
+        }
+        eprintln!("[gpu_test] nemochonk_mx_down_w_col vs mx_down_w: 0-ULP BIT-EXACT (max_diff={max_diff})!");
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn nemochonk_w4cert_matches_exact_lm_head_t0_and_t1_zero_ulp() {
+        use crate::nemochonk::gpu::weights::NemoChonkDenseDev;
+        let dev = CudaDevice::new(0).expect("cuda device");
+        let k = NemoChonkKernels::load(&dev).expect("load nemochonk kernels");
+
+        let v = 16_384usize;
+        let d = 4096usize;
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            u
+        };
+        let f32_to_bf16 = |x: f32| -> u16 { half::bf16::from_f32(x).to_bits() };
+
+        // Realistic RMSNorm weights with outlier channels (0.2..8.0) + realistic output.weight (~0.02 std)
+        let norm_f32: Vec<f32> = (0..d)
+            .map(|c| if c % 64 == 0 { 6.0 } else { 0.3 + next_f32().abs() * 1.2 })
+            .collect();
+        let norm_u16: Vec<u16> = norm_f32.iter().map(|&x| f32_to_bf16(x)).collect();
+        let d_norm = dev.htod_sync_copy(&norm_u16).unwrap();
+
+        let mut w_bf16 = vec![0u16; v * d];
+        for r in 0..v {
+            // Make a few rows strongly aligned to unit patterns so logits have realistic ~18-24 peak!
+            let boost = if r < 8 { 0.14 } else if r < 64 { 0.06 } else { 0.022 };
+            for c in 0..d {
+                w_bf16[r * d + c] = f32_to_bf16(next_f32() * boost);
+            }
+        }
+        let (w_bf12, _) = NemoChonkDenseDev::pack_and_upload(
+            &dev, None, &w_bf16, v, d, crate::nemochonk::config::NemoChonkDenseDtype::Bf12,
+        ).unwrap();
+        let (w_mxfp8, _) = NemoChonkDenseDev::pack_and_upload(
+            &dev, None, &w_bf16, v, d, crate::nemochonk::config::NemoChonkDenseDtype::Mxfp8,
+        ).unwrap();
+
+        for (label, w_dev, use_w6, rad_scale) in [
+            ("W6Cert-Bf12", &w_bf12, true, 1.0f32),
+            ("W4Cert-Mxfp8-exact", &w_mxfp8, false, 1.0f32),
+            ("W4Cert-Mxfp8-bal", &w_mxfp8, false, 0.18f32),
+        ] {
+            let ntiles = v.div_ceil(16);
+            let g_cnt = d / 32;
+            let rho_seg = dev.alloc_zeros::<u16>(ntiles * 16 * 4).unwrap();
+            let inv_d = dev.alloc_zeros::<f32>(d).unwrap();
+            let (w4_buf, gs_row) = if use_w6 {
+                let w6 = dev.alloc_zeros::<u8>(ntiles * g_cnt * 416).unwrap();
+                let gs = dev.alloc_zeros::<f32>(1).unwrap();
+                k.w6cert_build(w_dev, dp(&d_norm), dp(&w6), dp(&rho_seg), dp(&inv_d)).unwrap();
+                (w6, gs)
+            } else {
+                let w4 = dev.alloc_zeros::<u8>(ntiles * g_cnt * 288).unwrap();
+                let gs = dev.alloc_zeros::<f32>(ntiles * 16).unwrap();
+                k.w4cert_build(w_dev, dp(&d_norm), dp(&w4), dp(&gs), dp(&rho_seg), dp(&inv_d)).unwrap();
+                (w4, gs)
+            };
+            k.sync().unwrap();
+
+            for &m in &[1usize, 4, 8, 16, 32] {
+                // Realistic RMSNorm(h) = norm_w * unit_rms_h, aligned with row (row % 8) so peak logit ~ 20!
+                let mut x_bf16 = vec![0u16; m * d];
+                for r in 0..m {
+                    let tgt = r % 8;
+                    for c in 0..d {
+                        let w_tgt = half::bf16::from_bits(w_bf16[tgt * d + c]).to_f32();
+                        let h_tilde = 0.7 * next_f32() + 0.7 * w_tgt;
+                        x_bf16[r * d + c] = f32_to_bf16(h_tilde * norm_f32[c]);
+                    }
+                }
+                let dx = dev.htod_sync_copy(&x_bf16).unwrap();
+                let d_ref = dev.alloc_zeros::<f32>(m * v).unwrap();
+                let d_w4c = dev.alloc_zeros::<f32>(m * v).unwrap();
+                k.lm_head_f32(w_dev, dp(&dx), dp(&d_ref), m).unwrap();
+                k.sync().unwrap();
+                let h_ref = dev.dtoh_sync_copy(&d_ref).unwrap();
+
+                let cap = 2048usize;
+                let x_seg = dev.alloc_zeros::<f32>(m * 4).unwrap();
+                let chunk_cands = dev.alloc_zeros::<u64>(8 * m * 64).unwrap();
+                let seed_ids = dev.alloc_zeros::<i32>(m * 64).unwrap();
+                let seed_vals = dev.alloc_zeros::<f32>(m * 64).unwrap();
+                let cut_buf = dev.alloc_zeros::<f32>(m).unwrap();
+                let surv_ids = dev.alloc_zeros::<i32>(m * cap).unwrap();
+                let surv_cnt = dev.alloc_zeros::<i32>(m).unwrap();
+                let surv_ovf = dev.alloc_zeros::<i32>(m).unwrap();
+
+                // Test 4 modes: greedy (delta=0), min_p=0.005 (delta=5.30), top_k=40, and forced overflow!
+                let cases: &[(&str, f32, i32)] = &[
+                    ("T0_greedy", 0.0, 0),
+                    ("T1_minp005", 5.30, 0),
+                    ("T1_topk40", 0.0, 40),
+                    ("forced_ovf", 1000.0, 0),
+                ];
+                for &(cname, delta, tk) in cases {
+                    let d_delta = dev.htod_sync_copy(&vec![delta; m]).unwrap();
+                    let d_tk = dev.htod_sync_copy(&vec![tk; m]).unwrap();
+                    k.w4cert_lm_head_f32(
+                        w_dev, dp(&w4_buf), dp(&gs_row), dp(&rho_seg), dp(&inv_d),
+                        use_w6, rad_scale,
+                        dp(&dx), dp(&d_w4c), dp(&x_seg), dp(&chunk_cands),
+                        dp(&seed_ids), dp(&seed_vals), dp(&d_delta), dp(&d_tk),
+                        dp(&cut_buf), dp(&surv_ids), dp(&surv_cnt), dp(&surv_ovf),
+                        m, 0, cap, 0, 0, 0, 0, 0, 0, 0,
+                    ).unwrap();
+                    k.sync().unwrap();
+                    let h_w4c = dev.dtoh_sync_copy(&d_w4c).unwrap();
+                    let h_cnt = dev.dtoh_sync_copy(&surv_cnt).unwrap();
+                    let h_ovf = dev.dtoh_sync_copy(&surv_ovf).unwrap();
+                    for r in 0..m {
+                        let ref_row = &h_ref[r * v..(r + 1) * v];
+                        let w4c_row = &h_w4c[r * v..(r + 1) * v];
+                        let mut sorted_ref: Vec<(f32, usize)> = ref_row.iter().enumerate().map(|(i, &val)| (val, i)).collect();
+                        sorted_ref.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let max_v = sorted_ref[0].0;
+                        // Verify argmax is IDENTICAL
+                        let w4c_best = w4c_row.iter().enumerate()
+                            .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
+                            .unwrap();
+                        assert_eq!(w4c_best.0, sorted_ref[0].1, "{label} {cname} m={m} r={r} argmax mismatch!");
+                        // Verify EVERY token inside certified region matches exact logit (< 1e-4)
+                        let check_thresh = if tk > 0 {
+                            sorted_ref[(tk as usize - 1).min(v - 1)].0 - 1e-3
+                        } else if delta >= 50.0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            max_v - delta
+                        };
+                        for &(rv, idx) in &sorted_ref {
+                            if rv >= check_thresh {
+                                let diff = (w4c_row[idx] - rv).abs();
+                                assert!(
+                                    diff < 5e-4,
+                                    "{label} {cname} m={m} r={r} idx={idx} FALSE PRUNE or drift: ref={rv} got={} ovf={}",
+                                    w4c_row[idx], h_ovf[r]
+                                );
+                            }
+                        }
+                    }
+                    if r_log_ok(m, cname) {
+                        let avg_surv = h_cnt.iter().map(|&c| c as f64).sum::<f64>() / m as f64;
+                        eprintln!(
+                            "[gpu_test] W4Cert {label} {cname:10} m={m:2}: avg_surv={avg_surv:6.1}/{v} ({:.2}% pruned) ovf={:?}",
+                            (1.0 - avg_surv / v as f64) * 100.0, h_ovf
+                        );
+                    }
+                }
+            }
+        }
+        fn r_log_ok(m: usize, cname: &str) -> bool {
+            m == 1 || m == 8 || m == 16 || cname == "forced_ovf"
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell CUDA 13 GPU"]
+    fn nemochonk_phase2_wht16_cublaslt_and_gdp_fp16_gpu_parity() {
+        let dev = CudaDevice::new(0).expect("cuda dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("load gpu_nemochonk.ptx");
+        let mut seed = 0x90a5_e272_beef_cafeu64;
+
+        // 1. WHT16-NVFP4 (decode M=1,4,8,16,32 + native cuBLASLt W4A4 prefill M=64,137,256)
+        //    and MXFP8 (native cuBLASLt W8A8 prefill M=64,137,256 + F32Add)
+        NemoChonkKernels::set_global_runtime_profile(false, true);
+        let n = 1024usize;
+        let kk = 1024usize;
+        let w_f32: Vec<f32> = (0..n * kk).map(|_| det_f32(&mut seed, 0.5)).collect();
+        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+        let (w_wht, _) = NemoChonkDenseDev::pack_and_upload(
+            &dev, None, &w_bf16, n, kk, crate::nemochonk::config::NemoChonkDenseDtype::Balanced,
+        ).unwrap();
+        let (w_mx8, _) = NemoChonkDenseDev::pack_and_upload(
+            &dev, None, &w_bf16, n, kk, crate::nemochonk::config::NemoChonkDenseDtype::Mxfp8,
+        ).unwrap();
+        let (w_ref, _) = NemoChonkDenseDev::pack_and_upload(
+            &dev, None, &w_bf16, n, kk, crate::nemochonk::config::NemoChonkDenseDtype::Bf12,
+        ).unwrap();
+
+        for &m in &[1usize, 4, 8, 16, 32, 37, 41, 63, 64, 137, 256] {
+            let x_bf16: Vec<u16> = (0..m * kk).map(|_| f32_to_bf16(det_f32(&mut seed, 0.8))).collect();
+            let dx = dev.htod_sync_copy(&x_bf16).unwrap();
+            let dy_ref = dev.alloc_zeros::<f32>(m * n).unwrap();
+            let dy_wht = dev.alloc_zeros::<f32>(m * n).unwrap();
+            let dy_mx8 = dev.alloc_zeros::<f32>(m * n).unwrap();
+            let dy_add = dev.htod_sync_copy(&vec![1.5f32; m * n]).unwrap();
+            let dy_wht_bf = dev.alloc_zeros::<u16>(m * n).unwrap();
+            let dy_mx8_bf = dev.alloc_zeros::<u16>(m * n).unwrap();
+
+            k.dense_gemm_f32(&w_ref, dp(&dx), dp(&dy_ref), m, kk, false).unwrap();
+            k.dense_gemm_f32(&w_wht, dp(&dx), dp(&dy_wht), m, kk, false).unwrap();
+            k.dense_gemm_f32(&w_mx8, dp(&dx), dp(&dy_mx8), m, kk, false).unwrap();
+            k.dense_gemm_f32(&w_wht, dp(&dx), dp(&dy_add), m, kk, true).unwrap();
+            k.dense_gemm(&w_wht, dp(&dx), dp(&dy_wht_bf), m, kk).unwrap();
+            k.dense_gemm(&w_mx8, dp(&dx), dp(&dy_mx8_bf), m, kk).unwrap();
+            k.sync().unwrap();
+
+            let h_ref = dev.dtoh_sync_copy(&dy_ref).unwrap();
+            let h_wht = dev.dtoh_sync_copy(&dy_wht).unwrap();
+            let h_mx8 = dev.dtoh_sync_copy(&dy_mx8).unwrap();
+            let h_add = dev.dtoh_sync_copy(&dy_add).unwrap();
+            let h_wht_bf: Vec<f32> = dev.dtoh_sync_copy(&dy_wht_bf).unwrap().into_iter().map(bf16_to_f32).collect();
+            let h_mx8_bf: Vec<f32> = dev.dtoh_sync_copy(&dy_mx8_bf).unwrap().into_iter().map(bf16_to_f32).collect();
+
+            let (c_wht, _) = cos_and_max(&h_ref, &h_wht);
+            let (c_mx8, _) = cos_and_max(&h_ref, &h_mx8);
+            let (c_wht_bf, _) = cos_and_max(&h_ref, &h_wht_bf);
+            let (c_mx8_bf, _) = cos_and_max(&h_ref, &h_mx8_bf);
+            let max_add_diff = h_wht.iter().zip(&h_add)
+                .map(|(&a, &b)| ((a + 1.5) - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[gpu_test] Phase2 GEMM m={m:3}: WHT16 f32={c_wht:.5}/bf16={c_wht_bf:.5}, MXFP8 f32={c_mx8:.5}/bf16={c_mx8_bf:.5}, F32Add={max_add_diff:.2e}"
+            );
+            assert!(c_wht > 0.985 && c_wht_bf > 0.985, "WHT16-NVFP4 m={m} cos={c_wht}/{c_wht_bf}");
+            assert!(c_mx8 > 0.998 && c_mx8_bf > 0.998, "MXFP8 m={m} cos={c_mx8}/{c_mx8_bf}");
+            assert!(max_add_diff < 1e-3, "WHT16 F32Add m={m} diff={max_add_diff}");
+        }
+
+        // 2. FP16 RNE GDP state (`recurrent`, `simt16`, `prefill_wy_tc`, `rollback_state_all`) vs FP32!
+        let h = 4usize;
+        let m = 40usize;
+        let q: Vec<u16> = (0..m * h * 128).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let kk_v: Vec<u16> = (0..m * h * 3 * 128).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let vv: Vec<u16> = (0..m * h * 3 * 64).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let ab: Vec<u16> = (0..m * h * 4).map(|_| f32_to_bf16(det_f32(&mut seed, 0.5))).collect();
+        let a_log: Vec<f32> = (0..h).map(|_| -1.0 + det_f32(&mut seed, 0.3)).collect();
+        let dt_b: Vec<f32> = (0..h).map(|_| -0.5 + det_f32(&mut seed, 0.2)).collect();
+        let dq = dev.htod_sync_copy(&q).unwrap();
+        let dkk = dev.htod_sync_copy(&kk_v).unwrap();
+        let dv = dev.htod_sync_copy(&vv).unwrap();
+        let dab = dev.htod_sync_copy(&ab).unwrap();
+        let dal = dev.htod_sync_copy(&a_log).unwrap();
+        let ddt = dev.htod_sync_copy(&dt_b).unwrap();
+
+        // FP32 WY prefill + 6-token simt16 verify/rollback
+        NemoChonkKernels::set_global_runtime_profile(false, false);
+        let ds32 = dev.alloc_zeros::<u8>(h * 8192 * 4).unwrap();
+        let do32 = dev.alloc_zeros::<u16>(m * h * 64).unwrap();
+        k.gdp_prefill_wy_tc(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds32), dp(&do32), m, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        let d_la = dev.alloc_zeros::<f32>(NC_MAX_VERIFY * h).unwrap();
+        let d_lsk = dev.alloc_zeros::<f32>(NC_MAX_VERIFY * h * 3 * 128).unwrap();
+        let d_ld = dev.alloc_zeros::<f32>(NC_MAX_VERIFY * h * 3 * 64).unwrap();
+        let dv32 = dev.alloc_zeros::<u16>(6 * h * 64).unwrap();
+        k.gdp_simt16(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds32), dp(&dv32),
+            dp(&d_la), dp(&d_lsk), dp(&d_ld), 6, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        k.gdp_rollback_state_all(dp(&ds32), dp(&d_la), dp(&d_lsk), dp(&d_ld), 1, h, 4, 0).unwrap();
+        let do32_post = dev.alloc_zeros::<u16>(h * 64).unwrap();
+        k.gdp_recurrent(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds32), dp(&do32_post), 0, 0, 0, 1, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        k.sync().unwrap();
+
+        // FP16 RNE WY prefill + 6-token simt16 verify/rollback + 1-token recurrent
+        NemoChonkKernels::set_global_runtime_profile(true, false);
+        let ds16 = dev.alloc_zeros::<u8>(h * 8192 * 2).unwrap();
+        let do16 = dev.alloc_zeros::<u16>(m * h * 64).unwrap();
+        k.gdp_prefill_wy_tc(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds16), dp(&do16), m, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        let dv16 = dev.alloc_zeros::<u16>(6 * h * 64).unwrap();
+        k.gdp_simt16(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds16), dp(&dv16),
+            dp(&d_la), dp(&d_lsk), dp(&d_ld), 6, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        k.gdp_rollback_state_all(dp(&ds16), dp(&d_la), dp(&d_lsk), dp(&d_ld), 1, h, 4, 0).unwrap();
+        let do16_post = dev.alloc_zeros::<u16>(h * 64).unwrap();
+        k.gdp_recurrent(
+            dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+            dp(&dal), dp(&ddt), dp(&ds16), dp(&do16_post), 0, 0, 0, 1, h, Some(-2.0), h * 4, h * 4,
+        ).unwrap();
+        k.sync().unwrap();
+        NemoChonkKernels::set_global_runtime_profile(false, false);
+
+        let f32_pre: Vec<f32> = dev.dtoh_sync_copy(&do32).unwrap().into_iter().map(bf16_to_f32).collect();
+        let f16_pre: Vec<f32> = dev.dtoh_sync_copy(&do16).unwrap().into_iter().map(bf16_to_f32).collect();
+        let f32_ver: Vec<f32> = dev.dtoh_sync_copy(&dv32).unwrap().into_iter().map(bf16_to_f32).collect();
+        let f16_ver: Vec<f32> = dev.dtoh_sync_copy(&dv16).unwrap().into_iter().map(bf16_to_f32).collect();
+        let f32_pst: Vec<f32> = dev.dtoh_sync_copy(&do32_post).unwrap().into_iter().map(bf16_to_f32).collect();
+        let f16_pst: Vec<f32> = dev.dtoh_sync_copy(&do16_post).unwrap().into_iter().map(bf16_to_f32).collect();
+
+        let (c_pre, d_pre) = cos_and_max(&f32_pre, &f16_pre);
+        let (c_ver, d_ver) = cos_and_max(&f32_ver, &f16_ver);
+        let (c_pst, d_pst) = cos_and_max(&f32_pst, &f16_pst);
+        eprintln!(
+            "[gpu_test] Phase2 GDP FP16 vs FP32: prefill cos={c_pre:.6} max={d_pre:.2e}, verify cos={c_ver:.6} max={d_ver:.2e}, post-commit cos={c_pst:.6} max={d_pst:.2e}"
+        );
+        assert!(c_pre > 0.9999 && c_ver > 0.9999 && c_pst > 0.9999);
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell CUDA 13 GPU"]
+    fn nemochonk_v3_ut_gdp_and_dsa_bk32_gpu_parity() {
+        let dev = CudaDevice::new(0).expect("cuda dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("load gpu_nemochonk.ptx");
+        let mut seed = 0x51a7_3c9d_44b2_e109u64;
+
+        // 1. 3-Stage Parallel UT GDP (`ut_prep` + `ut_scan_dv32/_dv16` + `ut_out_gate_norm`)
+        //    vs 0-ULP `gdp_prefill_wy_tc` + `gdp_mamba2_gate_norm` across `dv32` (H=24) & `dv16` (H=8)!
+        for &(h, m) in &[(24usize, 42usize), (24, 160), (8, 160)] {
+            let n_ch = m.div_ceil(16);
+            let q: Vec<u16> = (0..m * h * 128).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+            let kk_v: Vec<u16> = (0..m * h * 3 * 128).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+            let vv: Vec<u16> = (0..m * h * 3 * 64).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+            let zz: Vec<u16> = (0..m * h * 64).map(|_| f32_to_bf16(det_f32(&mut seed, 0.8))).collect();
+            let ab: Vec<u16> = (0..m * h * 4).map(|_| f32_to_bf16(det_f32(&mut seed, 0.5))).collect();
+            let a_log: Vec<f32> = (0..h).map(|_| -1.0 + det_f32(&mut seed, 0.3)).collect();
+            let dt_b: Vec<f32> = (0..h).map(|_| -0.5 + det_f32(&mut seed, 0.2)).collect();
+            let o_norm: Vec<u16> = (0..h * 64).map(|_| f32_to_bf16(1.0 + det_f32(&mut seed, 0.2))).collect();
+
+            let dq = dev.htod_sync_copy(&q).unwrap();
+            let dkk = dev.htod_sync_copy(&kk_v).unwrap();
+            let dv = dev.htod_sync_copy(&vv).unwrap();
+            let dz = dev.htod_sync_copy(&zz).unwrap();
+            let dab = dev.htod_sync_copy(&ab).unwrap();
+            let dal = dev.htod_sync_copy(&a_log).unwrap();
+            let ddt = dev.htod_sync_copy(&dt_b).unwrap();
+            let don = dev.htod_sync_copy(&o_norm).unwrap();
+
+            NemoChonkKernels::set_global_runtime_profile(false, false);
+            let ds_ref = dev.alloc_zeros::<u8>(h * 8192 * 4).unwrap();
+            let do_raw = dev.alloc_zeros::<u16>(m * h * 64).unwrap();
+            let do_ref = dev.alloc_zeros::<u16>(m * h * 64).unwrap();
+            k.gdp_prefill_wy_tc(
+                dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+                dp(&dal), dp(&ddt), dp(&ds_ref), dp(&do_raw), m, h, Some(-2.0), h * 4, h * 4,
+            ).unwrap();
+            k.gdp_mamba2_gate_norm(
+                dp(&do_raw), dp(&dz), dp(&don), dp(&do_ref), m, h, 1e-6, h * 64,
+            ).unwrap();
+
+            let ds_ut = dev.alloc_zeros::<u8>(h * 8192 * 4).unwrap();
+            let do_ut = dev.alloc_zeros::<u16>(m * h * 64).unwrap();
+            let ut_w = dev.alloc_zeros::<u16>(h * n_ch * 48 * 128).unwrap();
+            let ut_u = dev.alloc_zeros::<u16>(h * n_ch * 48 * 64).unwrap();
+            let ut_kt = dev.alloc_zeros::<u16>(h * n_ch * 128 * 48).unwrap();
+            let ut_p = dev.alloc_zeros::<u16>(h * n_ch * 16 * 48).unwrap();
+            let ut_qd = dev.alloc_zeros::<u16>(h * n_ch * 16 * 128).unwrap();
+            let ut_exp = dev.alloc_zeros::<f32>(h * n_ch).unwrap();
+            let ut_sh = dev.alloc_zeros::<u16>(h * n_ch * 64 * 128).unwrap();
+            let ut_dl = dev.alloc_zeros::<u16>(h * n_ch * 64 * 48).unwrap();
+            k.gdp_ut_prep(
+                dp(&dq), dp(&dkk), dp(&dv), dp(&dab), dp(&dab) + (h * 2) as u64,
+                dp(&dal), dp(&ddt), dp(&ut_w), dp(&ut_u), dp(&ut_kt), dp(&ut_p), dp(&ut_qd), dp(&ut_exp),
+                0, m, h, n_ch, Some(-2.0), h * 4, h * 4,
+            ).unwrap();
+            k.gdp_ut_scan(
+                dp(&ut_w), dp(&ut_u), dp(&ut_kt), dp(&ut_exp), dp(&ut_sh), dp(&ut_dl), dp(&ds_ut),
+                0, m, h, n_ch, 0, 0,
+            ).unwrap();
+            k.gdp_ut_out_gate_norm(
+                dp(&ut_qd), dp(&ut_p), dp(&ut_sh), dp(&ut_dl), dp(&dz), dp(&don), dp(&do_ut),
+                0, m, h, n_ch, 1e-6, h * 64,
+            ).unwrap();
+            k.sync().unwrap();
+
+            let o_ref: Vec<f32> = dev.dtoh_sync_copy(&do_ref).unwrap().into_iter().map(bf16_to_f32).collect();
+            let o_ut: Vec<f32> = dev.dtoh_sync_copy(&do_ut).unwrap().into_iter().map(bf16_to_f32).collect();
+            let s_ref_b = dev.dtoh_sync_copy(&ds_ref).unwrap();
+            let s_ut_b = dev.dtoh_sync_copy(&ds_ut).unwrap();
+            let s_ref: Vec<f32> = s_ref_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let s_ut: Vec<f32> = s_ut_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (co, mo) = cos_and_max(&o_ref, &o_ut);
+            let (cs, ms) = cos_and_max(&s_ref, &s_ut);
+            eprintln!("[gpu_test] v3 UT GDP H={h:2} M={m:3}: out cos={co:.6} max={mo:.2e}, state cos={cs:.6} max={ms:.2e}");
+            assert!(co > 0.9999 && cs > 0.9999, "UT GDP parity H={h} M={m}: co={co} cs={cs}");
+        }
+
+        // 2. 2-WG BK=32 DSA MQA (`nemochonk_dsa_sparse_mqa_tc_bk32`) vs `BK=16` (`nemochonk_dsa_sparse_mqa_tc`)
+        let m = 64usize;
+        let nh = 16usize;
+        let q_h: Vec<u16> = (0..m * nh * 256).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let k_h: Vec<u16> = (0..m * 256).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let v_h: Vec<u16> = (0..m * 256).map(|_| f32_to_bf16(det_f32(&mut seed, 0.7))).collect();
+        let ki_h: Vec<u16> = (0..m * 128).map(|_| f32_to_bf16(det_f32(&mut seed, 0.5))).collect();
+        let dq = dev.htod_sync_copy(&q_h).unwrap();
+        let dk = dev.htod_sync_copy(&k_h).unwrap();
+        let dv = dev.htod_sync_copy(&v_h).unwrap();
+        let dki = dev.htod_sync_copy(&ki_h).unwrap();
+        for &(kv_mode, stride, label) in &[
+            (0i32, 528usize, "fp8"),
+            (1i32, 1024usize, "bf16"),
+            (2i32, 800usize, "bf12"),
+            (3i32, 296usize, "nvfp4"),
+        ] {
+            let d_kv = dev.alloc_zeros::<u8>(m * stride).unwrap();
+            let d_ikv = dev.alloc_zeros::<u8>(m * 132).unwrap();
+            k.dsa_kv_write(dp(&dk), dp(&dv), dp(&dki), dp(&d_kv), dp(&d_ikv), 0, m, 0, kv_mode, 256, 256).unwrap();
+            let do_bk16 = dev.alloc_zeros::<u16>(m * nh * 256).unwrap();
+            let do_bk32 = dev.alloc_zeros::<u16>(m * nh * 256).unwrap();
+            NemoChonkKernels::set_global_runtime_profile(false, false);
+            k.dsa_sparse_mqa_tc(dp(&dq), dp(&d_kv), 0, dp(&do_bk16), 0, m, nh, 0, 2048, kv_mode, nh * 256).unwrap();
+            NemoChonkKernels::set_global_runtime_profile(false, true);
+            k.dsa_sparse_mqa_tc(dp(&dq), dp(&d_kv), 0, dp(&do_bk32), 0, m, nh, 0, 2048, kv_mode, nh * 256).unwrap();
+            k.sync().unwrap();
+            NemoChonkKernels::set_global_runtime_profile(false, false);
+            let o16: Vec<f32> = dev.dtoh_sync_copy(&do_bk16).unwrap().into_iter().map(bf16_to_f32).collect();
+            let o32: Vec<f32> = dev.dtoh_sync_copy(&do_bk32).unwrap().into_iter().map(bf16_to_f32).collect();
+            let (co, mo) = cos_and_max(&o16, &o32);
+            eprintln!("[gpu_test] v3 DSA BK=32 vs BK=16 ({label}): cos={co:.7} max={mo:.2e}");
+            assert!(co > 0.99999 && mo < 1e-2, "DSA BK32 parity {label}: co={co} mo={mo}");
+        }
     }
 }

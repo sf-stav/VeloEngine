@@ -6,9 +6,9 @@
 //! directly into 2 MiB `VmmArena` slabs on restore so warm reboots run at ~6.6 GB/s NVMe DMA!
 
 use super::weights::{
-    DenseDtype, DenseMlpWeights, DsaIndexerWeights, ExpertExl3, Glm53Weights, KdaWeights,
-    LayerAttnWeights, LayerMlpWeights, LayerWeights, LinearWeight, MhcWeights, MlaWeights,
-    MoeExperts, MoeMlpWeights, MtpWeights,
+    DenseDtype, DenseMlpWeights, DsaIndexerWeights, ExpertExl3, ExpertFp8B32, Glm53Weights,
+    KdaWeights, LayerAttnWeights, LayerMlpWeights, LayerWeights, LinearWeight, MhcWeights,
+    MlaWeights, MoeExperts, MoeMlpWeights, MtpWeights,
 };
 use crate::exl3::Codebook;
 use crate::glm53::config::Glm53Config;
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug)]
-struct LinMeta {
+pub(crate) struct LinMeta {
     kind: u8, // 0 = Exl3, 1 = Bf16, 2 = Nvfp4, 3 = Bf12, 4 = Fp8B32
     k_in: usize,
     n_out: usize,
@@ -81,6 +81,12 @@ struct DenseMlpMeta {
 #[derive(Serialize, Deserialize, Debug)]
 enum MoeBankMeta {
     Exl3 {
+        #[serde(default)]
+        i_local: usize,
+        #[serde(default)]
+        e0: usize,
+        #[serde(default)]
+        e1: usize,
         n_experts: usize,
         expert_bits: usize,
         expert_cb: u8,
@@ -89,6 +95,12 @@ enum MoeBankMeta {
         i_local: usize,
         e0: usize,
         e1: usize,
+    },
+    Fp8B32 {
+        i_local: usize,
+        e0: usize,
+        e1: usize,
+        n_experts: usize,
     },
 }
 
@@ -135,20 +147,23 @@ fn stage_fingerprint(
     enable_mtp: bool,
     dense_dtype: DenseDtype,
 ) -> String {
+    let inner_exl3 = u8::from(Glm53Shard::exl3_moe_inner_tp(cfg, shard.world));
     let tag = if dense_dtype == DenseDtype::Bf12 {
         format!(
-            "glm53-v2-vmm-veloq1:{}:{}:mtp={}",
-            cfg.arch.label(),
-            cfg.pack_format.label(),
-            u8::from(enable_mtp)
-        )
-    } else {
-        format!(
-            "glm53-v2-vmm-veloq1:{}:{}:mtp={}:dense={}",
+            "glm53-v2-wD-vmm-veloq1:{}:{}:mtp={}:exl3itp={}",
             cfg.arch.label(),
             cfg.pack_format.label(),
             u8::from(enable_mtp),
-            dense_dtype.label()
+            inner_exl3
+        )
+    } else {
+        format!(
+            "glm53-v2-wD-vmm-veloq1:{}:{}:mtp={}:dense={}:exl3itp={}",
+            cfg.arch.label(),
+            cfg.pack_format.label(),
+            u8::from(enable_mtp),
+            dense_dtype.label(),
+            inner_exl3
         )
     };
     stage_cache::compute_fingerprint(dir, "glm53", &shard.fingerprint_words(), &tag)
@@ -401,7 +416,7 @@ fn u8_to_cb(v: u8) -> Result<Codebook> {
     }
 }
 
-fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
+pub(crate) fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
     match l {
         LinearWeight::Exl3 { trellis, suh, svh, k_in, n_out, bits, codebook } => {
             lens.push(trellis.len() * 4);
@@ -432,7 +447,7 @@ fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
     }
 }
 
-fn write_lin(wr: &mut StageWriter, dev: &Arc<CudaDevice>, l: &LinearWeight) -> Result<()> {
+pub(crate) fn write_lin(wr: &mut StageWriter, dev: &Arc<CudaDevice>, l: &LinearWeight) -> Result<()> {
     match l {
         LinearWeight::Exl3 { trellis, suh, svh, .. } => {
             wr.write_slice(dev, trellis)?;
@@ -456,7 +471,7 @@ fn write_lin(wr: &mut StageWriter, dev: &Arc<CudaDevice>, l: &LinearWeight) -> R
     }
 }
 
-fn read_lin(
+pub(crate) fn read_lin(
     rd: &mut StageReader,
     dev: &Arc<CudaDevice>,
     vmm: Option<&Arc<VmmArena>>,
@@ -746,7 +761,7 @@ fn plan_moe_mlp(mo: &MoeMlpWeights, lens: &mut Vec<usize>) -> MoeMlpMeta {
     lens.push(mo.router_bias.len() * 4);
     let shared = plan_dense_mlp(&mo.shared, lens);
     let bank = match &mo.bank {
-        MoeExperts::Exl3 { experts, expert_bits, expert_cb, .. } => {
+        MoeExperts::Exl3 { i_local, e0, e1, experts, expert_bits, expert_cb, .. } => {
             for ex in experts {
                 lens.push(ex.w1_tr.len() * 4);
                 lens.push(ex.w1_suh.len() * 2);
@@ -759,9 +774,28 @@ fn plan_moe_mlp(mo: &MoeMlpWeights, lens: &mut Vec<usize>) -> MoeMlpMeta {
                 lens.push(ex.w2_svh.len() * 2);
             }
             MoeBankMeta::Exl3 {
+                i_local: *i_local,
+                e0: *e0,
+                e1: *e1,
                 n_experts: experts.len(),
                 expert_bits: *expert_bits,
                 expert_cb: cb_to_u8(*expert_cb),
+            }
+        }
+        MoeExperts::Fp8B32 { i_local, e0, e1, experts, .. } => {
+            for ex in experts {
+                lens.push(ex.w1_w8.len());
+                lens.push(ex.w1_sc.len() * 4);
+                lens.push(ex.w3_w8.len());
+                lens.push(ex.w3_sc.len() * 4);
+                lens.push(ex.w2_w8.len());
+                lens.push(ex.w2_sc.len() * 4);
+            }
+            MoeBankMeta::Fp8B32 {
+                i_local: *i_local,
+                e0: *e0,
+                e1: *e1,
+                n_experts: experts.len(),
             }
         }
         MoeExperts::Tfq5 {
@@ -830,6 +864,16 @@ fn write_moe_mlp(wr: &mut StageWriter, dev: &Arc<CudaDevice>, mo: &MoeMlpWeights
                 wr.write_slice(dev, &ex.w2_svh)?;
             }
         }
+        MoeExperts::Fp8B32 { experts, .. } => {
+            for ex in experts {
+                ex.w1_w8.write_stage(wr, dev)?;
+                wr.write_slice(dev, &ex.w1_sc)?;
+                ex.w3_w8.write_stage(wr, dev)?;
+                wr.write_slice(dev, &ex.w3_sc)?;
+                ex.w2_w8.write_stage(wr, dev)?;
+                wr.write_slice(dev, &ex.w2_sc)?;
+            }
+        }
         MoeExperts::Tfq5 {
             w1_w_slab,
             w1_word_offs,
@@ -884,7 +928,7 @@ fn read_moe_mlp(
     let router_bias = rd.next_slice::<f32>(dev)?;
     let shared = read_dense_mlp(rd, dev, vmm, &mm.shared)?;
     match &mm.bank {
-        MoeBankMeta::Exl3 { n_experts, expert_bits, expert_cb } => {
+        MoeBankMeta::Exl3 { i_local, e0, e1, n_experts, expert_bits, expert_cb } => {
             let mut experts = Vec::with_capacity(*n_experts);
             for _ in 0..*n_experts {
                 experts.push(ExpertExl3 {
@@ -907,6 +951,32 @@ fn read_moe_mlp(
                 experts,
                 *expert_bits,
                 u8_to_cb(*expert_cb)?,
+                *i_local,
+                *e0,
+                *e1,
+            )
+        }
+        MoeBankMeta::Fp8B32 { i_local, e0, e1, n_experts } => {
+            let mut experts = Vec::with_capacity(*n_experts);
+            for _ in 0..*n_experts {
+                experts.push(ExpertFp8B32 {
+                    w1_w8: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
+                    w1_sc: rd.next_slice::<f32>(dev)?,
+                    w3_w8: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
+                    w3_sc: rd.next_slice::<f32>(dev)?,
+                    w2_w8: WeightBuf::<u8>::from_stage(rd, dev, vmm)?,
+                    w2_sc: rd.next_slice::<f32>(dev)?,
+                });
+            }
+            MoeMlpWeights::build_fp8_b32(
+                dev,
+                router_gate,
+                router_bias,
+                shared,
+                experts,
+                *i_local,
+                *e0,
+                *e1,
             )
         }
         MoeBankMeta::Tfq5 { i_local, e0, e1 } => {

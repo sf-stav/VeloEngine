@@ -34,6 +34,23 @@ extern "C" __global__ __launch_bounds__(256) void glm53_drafter_slice_cols_bf16(
     dst[idx] = src[(size_t)r * (size_t)full_cols + (size_t)(col0 + c)];
 }
 
+// 2b. Wave-B2 Batched non-contiguous row gather + TP column slice for `DrafterInjectBatch`.
+// grid: ((n_rows * width + 255) / 256, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_drafter_tap_gather_rows_bf16(
+        const __nv_bfloat16* __restrict__ src,
+        __nv_bfloat16* __restrict__ dst,
+        const int* __restrict__ row_map,
+        int n_rows, int full_cols, int col0, int width) {
+    GLM53_PDL_ENTRY();
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int tot = n_rows * width;
+    if (idx >= tot) return;
+    const int r = idx / width;
+    const int c = idx - r * width;
+    const int sr = row_map[r];
+    dst[idx] = src[(size_t)sr * (size_t)full_cols + (size_t)(col0 + c)];
+}
+
 // 3. Standard Qwen3 RMSNorm (`(x / rms(x)) * w` in FP32 -> BF16, matching DSpark & DFlash2 Qwen3RMSNorm!).
 // grid: (rows, 1), block: 256
 extern "C" __global__ __launch_bounds__(256) void glm53_drafter_rmsnorm_bf16(

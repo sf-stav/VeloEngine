@@ -25,7 +25,7 @@
 pub mod prefix;
 pub mod probe;
 pub mod probe_s7;
-mod lazy;
+pub(crate) mod lazy;
 pub mod serve;
 
 use super::config::Inkling2Config;
@@ -155,7 +155,7 @@ pub struct Lane {
 }
 
 impl Lane {
-    pub(super) fn pooled_planes(&self) -> impl Iterator<Item = super::kv::PoolPlane> + '_ {
+    pub(crate) fn pooled_planes(&self) -> impl Iterator<Item = super::kv::PoolPlane> + '_ {
         super::kv::pooled_planes(&self.kc, &self.vc, &self.cap)
     }
 
@@ -674,7 +674,7 @@ impl GpuModel {
                 .map(|l| (l, crate::kimi31::tfq5::tfq5_layer_path(&pack.dir, l)))
                 .collect();
             let vmm_arena = crate::vmm_arena::VmmArena::new(dev).ok();
-            let vram_reserve_override = discrete_post_tier_vram_reserve(&cfg, &rk, ldy, kv_fmt(), &pack.dir);
+            let vram_reserve_override = post_tier_vram_reserve(&cfg, &rk, ldy, kv_fmt(), &pack.dir, &tier_paths);
             let ep_range = if rk.world > 1 {
                 Some((rk.e0, rk.e1))
             } else {
@@ -792,71 +792,19 @@ impl GpuModel {
         is_lazy_pool: bool,
         pool_bytes: Option<usize>,
     ) -> u64 {
-        let c = &self.cfg;
-        let n = c.visits();
-        let full_cap = max_ctx.max(16).next_power_of_two();
-        let swa_cap = SWA_CAP.min(full_cap.max(SWA_CAP));
-        let n_sliding = (0..n)
-            .filter(|&slot| {
-                let l = if slot < c.layers {
-                    slot
-                } else {
-                    c.loop_start + (slot - c.layers) % c.loop_len()
-                };
-                c.is_sliding[l]
-            })
-            .count();
-        let n_full = n.saturating_sub(n_sliding);
-        let kvw = self.rank.kvw();
-        let kv_row_b = match self.kv_fmt {
-            KvFmt::Fp16 => kvw * 2,
-            KvFmt::Fp8 => kvw,
-            KvFmt::Nvfp4 => self.rank.nkv * 72,
-        };
-        let scale_row_b = if self.kv_fmt == KvFmt::Fp8 { self.rank.nkv * 4 } else { 0 };
-        let row_pair_b = ((kv_row_b + scale_row_b) * 2) as u64;
-        let sliding_kv = (n_sliding as u64)
-            .saturating_mul(swa_cap as u64)
-            .saturating_mul(row_pair_b);
-        let full_kv = if is_lazy_pool {
-            0
-        } else {
-            (n_full as u64)
-                .saturating_mul(full_cap as u64)
-                .saturating_mul(row_pair_b)
-        };
-        let rings = (n as u64)
-            .saturating_mul(RING as u64)
-            .saturating_mul(((2 * kvw + 2 * c.hidden) * 4) as u64);
-        let drafter_per_lane = if spec_on {
-            if let Some(ref m) = c.mtp {
-                let full_ring = full_cap
-                    .min(crate::inkling2::mtp::gpu::MTP_FULL_CAP)
-                    .max(crate::inkling2::mtp::gpu::LOCAL_CAP);
-                let local = m.local_layer_ids.len();
-                (local * crate::inkling2::mtp::gpu::LOCAL_CAP * 1024 * 4
-                    + (m.layers.saturating_sub(local)) * full_ring * 1024 * 4
-                    + c.hidden * 2) as u64
-            } else {
-                // External DFlash2 / DWarp per-lane context ring estimate (~80 MiB).
-                (5 * 4096 * 1024 * 4 + c.hidden * 2) as u64
-            }
-        } else {
-            0
-        };
-        let per_lane = sliding_kv
-            .saturating_add(full_kv)
-            .saturating_add(rings)
-            .saturating_add(drafter_per_lane);
-        let pool_b = if is_lazy_pool {
-            pool_bytes.unwrap_or(0) as u64
-        } else {
-            0
-        };
-        (lanes.max(1) as u64).saturating_mul(per_lane).saturating_add(pool_b)
+        estimate_lanes_bytes_from_geom(
+            &self.cfg,
+            self.rank.nkv,
+            self.kv_fmt,
+            lanes,
+            max_ctx,
+            spec_on,
+            is_lazy_pool,
+            pool_bytes,
+        )
     }
 
-    pub(super) fn new_lane_with_pool(&self, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Lane> {
+    pub(crate) fn new_lane_with_pool(&self, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Lane> {
         let c = &self.cfg;
         let d = c.hidden;
         let n = c.visits();
@@ -2226,14 +2174,76 @@ mod sp_tests {
         }
     }
 
+    fn make_test_cfg(n_sliding: usize, with_mtp: bool) -> Inkling2Config {
+        let layers = 48usize;
+        let mut is_sliding = vec![true; layers];
+        for i in n_sliding..layers {
+            is_sliding[i] = false;
+        }
+        Inkling2Config {
+            hidden: 4608,
+            layers,
+            vocab: 201024,
+            unpadded_vocab: 200058,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            swa_heads: 32,
+            swa_kv_heads: 8,
+            swa_head_dim: 128,
+            sliding_window: 1024,
+            d_rel: 16,
+            rel_extent: 1024,
+            log_floor: 1.0,
+            log_alpha: 1.0,
+            eps: 1e-6,
+            qk_clip: 0.0,
+            rel_clip: 0.0,
+            block: 6,
+            n_experts: 384,
+            topk: 8,
+            inter: 2304,
+            route_scale: 1.0,
+            gate_softcap: 8.0,
+            up_softcap: 16.0,
+            logit_softcap: 30.0,
+            conv_k: 4,
+            loop_start: 0,
+            loop_end: 0,
+            passes: 1,
+            gate_rank: 0,
+            is_sliding,
+            eos: vec![1],
+            image_token_id: 200054,
+            mtp: with_mtp.then(|| crate::inkling2::config::MtpConfig {
+                hidden: 4608,
+                layers: 5,
+                heads: 48,
+                kv_heads: 8,
+                head_dim: 128,
+                inter: 18432,
+                eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                local_layer_ids: vec![0, 1, 2, 4],
+                sliding_window: 1024,
+                block_size: 8,
+                markov_rank: 256,
+                markov_head_type: "folded".to_string(),
+                target_layer_ids: vec![2, 10, 18, 26, 34, 42, 47],
+            }),
+        }
+    }
+
     #[test]
     fn discrete_post_tier_vram_reserve_sizes_inkling2_small_for_32gb_gpu() {
         // Inkling-2-Small geometry: 48 layers (36 sliding, 12 full), H=4608, I=2304, E=384, nkv=8.
+        let cfg = make_test_cfg(36, false);
         let ldy = 12_800usize;
         // 4 lanes + 1 GB lazy NVFP4 KV pool + prefix off + mtp off on 1x 32 GiB RTX 5090 (18.4 GiB free post-dense).
-        let res_4 = estimate_discrete_post_tier_vram_reserve_bytes(
-            48, 48, 36, 4608, 2304, 384, 8, 32, 8, ldy,
-            KvFmt::Nvfp4, 4, 65_536, true, Some(1_000_000_000), false, false, true, 256, 512 << 20,
+        let res_4 = estimate_post_tier_vram_reserve_bytes(
+            &cfg, 1, 8, ldy, KvFmt::Nvfp4, 4, 65_536,
+            Some(crate::kv_vmm::Mode::Lazy), Some(1_000_000_000),
+            false, false, true, 256, None, false, 0, 1u64 << 30, 0,
         );
         let post_dense_free = (18.38 * (1u64 << 30) as f64) as u64; // 18.38 GiB measured post-dense free VRAM on 1x RTX 5090
         let min_moe_1x = (8.32 * (1u64 << 30) as f64) as u64; // 4.74 GiB L1 (384 slots) + 3.58 GiB 1x Tideway = 8.32 GiB
@@ -2244,9 +2254,10 @@ mod sp_tests {
             post_dense_free.saturating_sub(res_4) as f64 / (1u64 << 30) as f64
         );
         // 32 lanes on 1x 32 GiB GPU must reserve > 18.4 GiB so check_tier_fit fails upfront instead of OOMing.
-        let res_32 = estimate_discrete_post_tier_vram_reserve_bytes(
-            48, 48, 36, 4608, 2304, 384, 8, 32, 8, ldy,
-            KvFmt::Nvfp4, 32, 65_536, true, Some(3_000_000_000), false, false, true, 256, 1_000_000_000,
+        let res_32 = estimate_post_tier_vram_reserve_bytes(
+            &cfg, 1, 8, ldy, KvFmt::Nvfp4, 32, 65_536,
+            Some(crate::kv_vmm::Mode::Lazy), Some(3_000_000_000),
+            false, false, true, 256, Some(1), false, 0, 1u64 << 30, 0,
         );
         assert!(
             post_dense_free.saturating_sub(res_32) < min_moe_1x,
@@ -2254,76 +2265,127 @@ mod sp_tests {
             res_32 as f64 / (1u64 << 30) as f64
         );
     }
+
+    #[test]
+    fn uma_post_tier_vram_reserve_covers_bug12_fit_and_tideway_host_staging() {
+        // Inkling-2-Small-VeloQ1-2.00bpw (48L: 40 sliding, 8 full, H=4608, I=2304, E=384, nkv=8, MTP 5L/4 local).
+        let cfg = make_test_cfg(40, true);
+        let ldy = 25_600usize;
+        let max_layer_b = (3.58 * (1u64 << 30) as f64) as u64;
+        let pool_b = 12_000_000_000usize;
+
+        let fit = lazy::Fit::from_geom(
+            &cfg, 8, KvFmt::Nvfp4, 32, 131_072, true, true, Some(4096),
+            true, None, 5_000_000_000,
+        );
+        let fit_need = fit.need_bytes(Some(pool_b));
+        // Matches Bug #12 Fit requirement (~79.47 GB after moving `commit_ctx` scratch out of per-lane Work).
+        assert!(
+            (79_300_000_000..=79_700_000_000).contains(&fit_need),
+            "unexpected Fit::need_bytes: {:.2} GB",
+            fit_need as f64 / 1e9
+        );
+
+        let res_32 = estimate_post_tier_vram_reserve_bytes(
+            &cfg, 1, 8, ldy, KvFmt::Nvfp4, 32, 131_072,
+            Some(crate::kv_vmm::Mode::Lazy), Some(pool_b),
+            true, true, true, 4096, None, true, 5_000_000_000, 12u64 << 30, max_layer_b,
+        );
+        // Must leave room for Tideway 2x host_bufs (7.16 GiB) + bounce + meta + vision + Work + Fit::need (~74.01 GiB).
+        let min_required = fit_need + 2 * max_layer_b + (5u64 << 30);
+        assert!(
+            res_32 >= min_required,
+            "UMA 32-lane reserve {:.2} GiB < min required {:.2} GiB",
+            res_32 as f64 / (1u64 << 30) as f64,
+            min_required as f64 / (1u64 << 30) as f64,
+        );
+        // On a clean 128 GB GB10 (~104.25 GiB free post-dense), 32 lanes still leaves room for >= min L1 + 2x Tideway (~11.90 GiB).
+        let post_dense_uma = (104.25 * (1u64 << 30) as f64) as u64;
+        let min_moe_2x = (11.90 * (1u64 << 30) as f64) as u64;
+        assert!(
+            post_dense_uma.saturating_sub(res_32) >= min_moe_2x,
+            "UMA 32-lane reserve {:.2} GiB over-reserves clean 104.25 GiB post-dense budget (leaves {:.2} GiB < 11.90 GiB)",
+            res_32 as f64 / (1u64 << 30) as f64,
+            post_dense_uma.saturating_sub(res_32) as f64 / (1u64 << 30) as f64,
+        );
+
+        // 8-lane --kv-pool-gb 6 shrinks reserve so L1 expands automatically without manual --expert-vram-gb.
+        let res_8 = estimate_post_tier_vram_reserve_bytes(
+            &cfg, 1, 8, ldy, KvFmt::Nvfp4, 8, 131_072,
+            Some(crate::kv_vmm::Mode::Lazy), Some(6_000_000_000),
+            true, true, true, 4096, None, true, 5_000_000_000, 12u64 << 30, max_layer_b,
+        );
+        assert!(
+            post_dense_uma.saturating_sub(res_8) >= (43u64 << 30),
+            "UMA 8-lane reserve {:.2} GiB should leave >= 43 GiB for L1+Tideway",
+            res_8 as f64 / (1u64 << 30) as f64,
+        );
+
+        // TP=8 (fallback to eager full KV + 8 GiB boot headroom) reserves well below 104 GiB post-dense budget.
+        let res_tp8 = estimate_post_tier_vram_reserve_bytes(
+            &cfg, 8, 1, ldy, KvFmt::Nvfp4, 32, 262_144,
+            Some(crate::kv_vmm::Mode::Lazy), Some(12_000_000_000),
+            true, true, true, 4096, None, true, 5_000_000_000, 8u64 << 30, max_layer_b / 8,
+        );
+        assert!(
+            res_tp8 < (45u64 << 30),
+            "UMA TP=8 reserve {:.2} GiB unexpectedly bloated",
+            res_tp8 as f64 / (1u64 << 30) as f64,
+        );
+    }
 }
 
-/// Pure estimator of VRAM allocated AFTER `MoeTierManager::try_init_tfp5_with_reserve` on discrete
-/// GPUs (TFQ5 pinned metadata + optional vision tower + `Work`/`Tfq5Scratch` + per-lane SWA/rings/KV
-/// + `Fit` serving/floor + CUDA-graph headroom). Ensures `--expert-tier auto` never oversizes the
-/// L1+Tideway MoE slab into OOM on 12–32 GiB discrete GPUs while keeping UMA unchanged (`None`).
-#[allow(clippy::too_many_arguments)]
-fn estimate_discrete_post_tier_vram_reserve_bytes(
-    layers: usize,
-    visits: usize,
-    n_sliding: usize,
-    hidden: usize,
-    inter: usize,
-    n_experts: usize,
-    topk: usize,
-    heads: usize,
-    nkv: usize,
-    ldy: usize,
-    kv_fmt: KvFmt,
-    lanes: usize,
-    max_ctx: usize,
-    is_lazy_pool: bool,
-    pool_bytes: Option<usize>,
-    spec_on: bool,
-    prefix_on: bool,
-    has_vision: bool,
-    image_max_tokens: usize,
-    fit_floor_bytes: u64,
-) -> u64 {
+#[inline]
+pub(crate) fn kv_row_pair_bytes(nkv: usize, kv_fmt: KvFmt) -> u64 {
     let kvw = nkv * HD;
-    // 1. TFQ5 pinned metadata uploaded per layer in `from_tfq5_tier` (scales + su + sv + rx2 + word_offs).
-    let b_h = (hidden / 128).max(1);
-    let b_i = (inter / 128).max(1);
-    let meta_per_expert = 3u64 * ((b_h * b_i * 3) as u64 + ((hidden + inter) * 2) as u64) + 24;
-    let tfq5_meta = (layers as u64)
-        .saturating_mul(n_experts as u64)
-        .saturating_mul(meta_per_expert);
-    // 2. Vision tower weights + scratch (~659 MB weights + ~194 KB/token scratch; ~1.45 GiB at 4096 tok).
-    let vision = if has_vision {
-        (672u64 << 20).saturating_add((image_max_tokens as u64).saturating_mul(200_000))
-    } else {
-        0
-    };
-    // 3. `Work` + `Tfq5Scratch` allocated in `GpuModel::new_work()`.
-    let cm = CHUNK as u64;
-    let d = hidden as u64;
-    let work_hidden = ((POOL + 13) as u64).saturating_mul(cm).saturating_mul(d).saturating_mul(4);
-    let work_attn = cm.saturating_mul(
-        (ldy as u64) * 4
-            + (heads * HD) as u64 * 6
-            + (heads * DREL) as u64 * 4
-            + d * 10,
-    );
-    let max_pairs = cm.saturating_mul(topk as u64);
-    let tfq5_scratch = max_pairs.saturating_mul(d * 2 + (inter as u64) * 9);
-    let work_total = work_hidden
-        .saturating_add(work_attn)
-        .saturating_add(tfq5_scratch)
-        .saturating_add(128 << 20);
-    // 4. Per-lane SWA KV + conv rings + optional eager full KV + optional lazy pool + drafter.
-    let n_full = visits.saturating_sub(n_sliding);
-    let full_cap = max_ctx.max(16).next_power_of_two();
-    let swa_cap = SWA_CAP.min(full_cap.max(SWA_CAP));
     let kv_row_b = match kv_fmt {
         KvFmt::Fp16 => kvw * 2,
         KvFmt::Fp8 => kvw,
         KvFmt::Nvfp4 => nkv * 72,
     };
     let scale_row_b = if kv_fmt == KvFmt::Fp8 { nkv * 4 } else { 0 };
-    let row_pair_b = ((kv_row_b + scale_row_b) * 2) as u64;
+    ((kv_row_b + scale_row_b) * 2) as u64
+}
+
+#[inline]
+pub(super) fn conv_rings_bytes(cfg: &Inkling2Config, nkv: usize) -> u64 {
+    let kvw = nkv * HD;
+    (cfg.visits() as u64)
+        .saturating_mul(RING as u64)
+        .saturating_mul(((2 * kvw + 2 * cfg.hidden) * 4) as u64)
+}
+
+#[inline]
+pub(super) fn bundled_mtp_lane_bytes(cfg: &Inkling2Config, max_ctx: usize) -> u64 {
+    let full_cap = max_ctx.max(16).next_power_of_two();
+    if let Some(ref m) = cfg.mtp {
+        let full_ring = full_cap
+            .min(crate::inkling2::mtp::gpu::MTP_FULL_CAP)
+            .max(crate::inkling2::mtp::gpu::LOCAL_CAP);
+        let local = m.local_layer_ids.len();
+        (local * crate::inkling2::mtp::gpu::LOCAL_CAP * 1024 * 4
+            + (m.layers.saturating_sub(local)) * full_ring * 1024 * 4
+            + cfg.hidden * 2) as u64
+    } else {
+        0
+    }
+}
+
+fn estimate_lanes_bytes_from_geom(
+    cfg: &Inkling2Config,
+    nkv: usize,
+    kv_fmt: KvFmt,
+    lanes: usize,
+    max_ctx: usize,
+    spec_on: bool,
+    is_lazy_pool: bool,
+    pool_bytes: Option<usize>,
+) -> u64 {
+    let full_cap = max_ctx.max(16).next_power_of_two();
+    let swa_cap = SWA_CAP.min(full_cap.max(SWA_CAP));
+    let n_sliding = cfg.sliding_visits();
+    let n_full = cfg.visits().saturating_sub(n_sliding);
+    let row_pair_b = kv_row_pair_bytes(nkv, kv_fmt);
     let sliding_kv = (n_sliding as u64)
         .saturating_mul(swa_cap as u64)
         .saturating_mul(row_pair_b);
@@ -2334,75 +2396,176 @@ fn estimate_discrete_post_tier_vram_reserve_bytes(
             .saturating_mul(full_cap as u64)
             .saturating_mul(row_pair_b)
     };
-    let rings = (visits as u64)
-        .saturating_mul(RING as u64)
-        .saturating_mul(((2 * kvw + 2 * hidden) * 4) as u64);
-    let drafter_lane = if spec_on { 96u64 << 20 } else { 0 };
-    let lanes_u64 = lanes.max(1) as u64;
-    let lanes_fixed = lanes_u64.saturating_mul(
-        sliding_kv
-            .saturating_add(full_kv)
-            .saturating_add(rings)
-            .saturating_add(drafter_lane),
-    );
-    let drafter_weights = if spec_on { 2u64 << 30 } else { 0 };
+    let rings = conv_rings_bytes(cfg, nkv);
+    let drafter_per_lane = if spec_on {
+        if cfg.mtp.is_some() {
+            bundled_mtp_lane_bytes(cfg, max_ctx)
+        } else {
+            // External DFlash2 / DWarp per-lane context ring estimate (~80 MiB).
+            (5 * 4096 * 1024 * 4 + cfg.hidden * 2) as u64
+        }
+    } else {
+        0
+    };
+    let per_lane = sliding_kv
+        .saturating_add(full_kv)
+        .saturating_add(rings)
+        .saturating_add(drafter_per_lane);
     let pool_b = if is_lazy_pool {
         pool_bytes.unwrap_or(0) as u64
     } else {
         0
     };
-    // 5. Match `lazy::Fit` serving + floor + 256 MiB CUDA-graph / driver safety margin.
-    let snap_lane = if prefix_on {
-        (n_sliding as u64)
-            .saturating_mul(prefix::WIN as u64)
-            .saturating_mul(row_pair_b)
-            .saturating_add(rings)
-            .saturating_add(drafter_lane)
+    (lanes.max(1) as u64).saturating_mul(per_lane).saturating_add(pool_b)
+}
+
+/// Pure estimator of memory allocated AFTER `MoeTierManager::try_init_tfp5_ep_range` on both
+/// discrete GPUs (VRAM) and integrated UMA (unified RAM/VRAM):
+/// - TFQ5 metadata (`scales`/`su`/`sv`/`rx2`/`word_offs`), optional vision tower, `Work`/`Tfq5Scratch`;
+/// - On integrated UMA: `TidewayPrefillPipe` `host_bufs` (`2× max_layer_bytes`), `DoorbellWorker`
+///   pinned bounce pools, and VMM driver/page-table overhead (which share `MemAvailable` with L1);
+/// - Exact `lazy::Fit::need_bytes` on solo non-FP8 lazy runs (including UMA's 20 GB floor) OR eager
+///   per-lane KV + `boot_headroom_bytes` when `--kv-pool lazy` falls back (TP > 1, FP8, full/off).
+#[allow(clippy::too_many_arguments)]
+fn estimate_post_tier_vram_reserve_bytes(
+    cfg: &Inkling2Config,
+    rk_world: usize,
+    nkv: usize,
+    ldy: usize,
+    kv_fmt: KvFmt,
+    lanes: usize,
+    max_ctx: usize,
+    kv_pool_mode: Option<crate::kv_vmm::Mode>,
+    pool_bytes: Option<usize>,
+    spec_on: bool,
+    prefix_on: bool,
+    has_vision: bool,
+    image_max_tokens: usize,
+    fit_floor_gb: Option<u64>,
+    is_uma: bool,
+    uma_memwatch_floor: u64,
+    boot_headroom_bytes: u64,
+    moe_max_layer_bytes: u64,
+) -> u64 {
+    let n_experts_local = (cfg.n_experts / rk_world.max(1)).max(1);
+    // 1. TFQ5 pinned metadata uploaded per layer in `from_tfq5_tier` (scales + su + sv + rx2 + word_offs).
+    let b_h = (cfg.hidden / 128).max(1);
+    let b_i = (cfg.inter / 128).max(1);
+    let meta_per_expert = 3u64 * ((b_h * b_i * 3) as u64 + ((cfg.hidden + cfg.inter) * 2) as u64) + 24;
+    let tfq5_meta = (cfg.layers as u64)
+        .saturating_mul(n_experts_local as u64)
+        .saturating_mul(meta_per_expert);
+    // 2. Vision tower weights + scratch (~659 MB weights + ~194 KB/token scratch; ~1.45 GiB at 4096 tok).
+    let vision = if has_vision {
+        (672u64 << 20).saturating_add((image_max_tokens as u64).saturating_mul(200_000))
     } else {
         0
     };
-    let img_lane = if has_vision {
-        (image_max_tokens as u64).saturating_mul((hidden * 4 + 4 * 4800 * 4) as u64)
+    // 3. `Work` + `Tfq5Scratch` allocated in `GpuModel::new_work()` (+ `Work.taps` on UMA).
+    let cm = CHUNK as u64;
+    let d = cfg.hidden as u64;
+    let work_hidden = ((POOL + 13) as u64).saturating_mul(cm).saturating_mul(d).saturating_mul(4);
+    let work_attn = cm.saturating_mul(
+        (ldy as u64) * 4
+            + (cfg.heads * HD) as u64 * 6
+            + (cfg.heads * DREL) as u64 * 4
+            + d * 10,
+    );
+    let max_pairs = cm.saturating_mul(cfg.topk as u64);
+    let tfq5_scratch = max_pairs.saturating_mul(d * 2 + (cfg.inter as u64) * 9);
+    let uma_taps = if is_uma && spec_on {
+        let ntaps = cfg
+            .mtp
+            .as_ref()
+            .map_or(8, |m| m.target_layer_ids.len().max(1) + 1);
+        cm.saturating_mul(ntaps as u64).saturating_mul(d).saturating_mul(2)
     } else {
         0
     };
-    let tower_cache = if has_vision { 256u64 << 20 } else { 0 };
-    let fit_serving = lanes_u64
-        .saturating_mul(snap_lane.saturating_add((3 * max_ctx * 4) as u64).saturating_add(img_lane))
-        .saturating_add(tower_cache)
-        .saturating_add(512 << 20);
+    let work_total = work_hidden
+        .saturating_add(work_attn)
+        .saturating_add(tfq5_scratch)
+        .saturating_add(uma_taps)
+        .saturating_add(128 << 20);
+    // 4. Integrated UMA non-VRAM-budgeted `moe_tier` pinned staging (`TidewayPrefillPipe::host_bufs` +
+    //    `DoorbellWorker` 16 req + 16 pf bounce slots + router/VMM/driver overhead).
+    let uma_moe_overhead = if is_uma && moe_max_layer_bytes > 0 {
+        let tideway_host = moe_max_layer_bytes.saturating_mul(2);
+        let bounce = (moe_max_layer_bytes / n_experts_local as u64).saturating_mul(32);
+        tideway_host.saturating_add(bounce).saturating_add(1u64 << 30)
+    } else if is_uma {
+        1u64 << 30
+    } else {
+        0
+    };
+    // 5. KV caches, drafter weights/rings, prefix snapshots, and `Fit` floor / `check_boot_kv_fit` headroom.
+    // Matches `GpuForward::start_model` (`serve.rs`): `KvVmm::Lazy` runs on TP=1..8 non-FP8 with `--kv-pool-gb`.
+    let use_lazy_pool = kv_fmt != KvFmt::Fp8
+        && kv_pool_mode == Some(crate::kv_vmm::Mode::Lazy)
+        && pool_bytes.is_some();
+    let nkv_fit = if rk_world > 1 { cfg.kv_heads.div_ceil(rk_world) } else { nkv };
+    let kv_and_fit = if use_lazy_pool {
+        let fit = lazy::Fit::from_geom(
+            cfg,
+            nkv_fit,
+            kv_fmt,
+            lanes,
+            max_ctx,
+            spec_on,
+            prefix_on,
+            has_vision.then_some(image_max_tokens),
+            is_uma,
+            fit_floor_gb,
+            uma_memwatch_floor,
+        );
+        let ext_draft = if spec_on && cfg.mtp.is_none() {
+            (lanes.max(1) as u64).saturating_mul((5 * 4096 * 1024 * 4) as u64)
+        } else {
+            0
+        };
+        fit.need_bytes(pool_bytes).saturating_add(ext_draft)
+    } else {
+        let boot_lanes = estimate_lanes_bytes_from_geom(
+            cfg, nkv, kv_fmt, lanes, max_ctx, spec_on, false, None,
+        );
+        let drafter_weights = if spec_on { 2560u64 << 20 } else { 0 };
+        let headroom = if is_uma {
+            boot_headroom_bytes
+        } else {
+            let floor = fit_floor_gb
+                .map(|g| g * 1_000_000_000)
+                .unwrap_or(512 << 20);
+            let snap_extra = if prefix_on {
+                let row_pair_b = kv_row_pair_bytes(nkv, kv_fmt);
+                let rings = conv_rings_bytes(cfg, nkv);
+                let snap_lane = (cfg.sliding_visits() as u64)
+                    .saturating_mul(prefix::WIN as u64)
+                    .saturating_mul(row_pair_b)
+                    .saturating_add(rings);
+                (lanes.max(1) as u64).saturating_mul(snap_lane)
+            } else {
+                0
+            };
+            floor.saturating_add(snap_extra).saturating_add(512 << 20)
+        };
+        boot_lanes.saturating_add(drafter_weights).saturating_add(headroom)
+    };
     tfq5_meta
         .saturating_add(vision)
         .saturating_add(work_total)
-        .saturating_add(lanes_fixed)
-        .saturating_add(drafter_weights)
-        .saturating_add(pool_b)
-        .saturating_add(fit_serving)
-        .saturating_add(fit_floor_bytes)
+        .saturating_add(uma_moe_overhead)
+        .saturating_add(kv_and_fit)
         .saturating_add(768 << 20)
 }
 
-fn discrete_post_tier_vram_reserve(
+fn post_tier_vram_reserve(
     cfg: &Inkling2Config,
     rk: &Rank,
     ldy: usize,
     kv_fmt: KvFmt,
     dir: &Path,
+    tier_paths: &[(usize, std::path::PathBuf)],
 ) -> Option<u64> {
-    if crate::memwatch::is_integrated_uma() {
-        return None;
-    }
-    let visits = cfg.visits();
-    let n_sliding = (0..visits)
-        .filter(|&slot| {
-            let l = if slot < cfg.layers {
-                slot
-            } else {
-                cfg.loop_start + (slot - cfg.layers) % cfg.loop_len()
-            };
-            cfg.is_sliding[l]
-        })
-        .count();
     let cli_args: Vec<String> = std::env::args().collect();
     let lanes = crate::opt_or_arg(&cli_args, "--max-batch")
         .and_then(|s| s.parse::<usize>().ok())
@@ -2412,12 +2575,14 @@ fn discrete_post_tier_vram_reserve(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(super::serve::DEFAULT_CTX)
         .min(super::serve::trained_window(dir).unwrap_or(super::serve::DEFAULT_CTX));
-    let is_lazy = crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy);
+    let kv_pool_mode = crate::kv_vmm::requested_mode();
     let pool_bytes = crate::kv_vmm::pool_bytes_from_opts();
+    let spec_src = crate::opt_or_arg(&cli_args, "--spec-source")
+        .map(|s| s.trim().to_ascii_lowercase());
     let mtp_off = matches!(
         crate::opt_or_arg(&cli_args, "--mtp").as_deref(),
         Some("off" | "0" | "false" | "none")
-    );
+    ) || matches!(spec_src.as_deref(), Some("none" | "plain" | "off"));
     let spec_on = !mtp_off
         && (dir.join("mtp.safetensors").exists()
             || crate::opt_or_arg(&cli_args, "--draft-dir").is_some_and(|s| !s.is_empty()));
@@ -2430,30 +2595,35 @@ fn discrete_post_tier_vram_reserve(
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(super::vision::preproc::DEFAULT_MAX_TOKENS);
-    let fit_floor_bytes = crate::opt_or_arg(&cli_args, "--fit-floor-gb")
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|g| g * 1_000_000_000)
-        .unwrap_or(512 << 20);
-    Some(estimate_discrete_post_tier_vram_reserve_bytes(
-        cfg.layers,
-        visits,
-        n_sliding,
-        cfg.hidden,
-        cfg.inter,
-        cfg.n_experts / rk.world.max(1),
-        cfg.topk,
-        cfg.heads,
+    let fit_floor_gb = crate::opt_or_arg(&cli_args, "--fit-floor-gb")
+        .and_then(|s| s.parse::<u64>().ok());
+    let is_uma = crate::memwatch::is_integrated_uma();
+    let uma_memwatch_floor = crate::dsv41::tp::mem::floor();
+    let boot_headroom_bytes = crate::memwatch::default_boot_headroom_bytes(rk.is_solo());
+    let moe_max_layer_bytes = tier_paths
+        .iter()
+        .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+        .max()
+        .unwrap_or(0)
+        / rk.world.max(1) as u64;
+    Some(estimate_post_tier_vram_reserve_bytes(
+        cfg,
+        rk.world,
         rk.nkv,
         ldy,
         kv_fmt,
         lanes,
         max_ctx,
-        is_lazy,
+        kv_pool_mode,
         pool_bytes,
         spec_on,
         prefix_on,
         has_vision,
         image_max_tokens,
-        fit_floor_bytes,
+        fit_floor_gb,
+        is_uma,
+        uma_memwatch_floor,
+        boot_headroom_bytes,
+        moe_max_layer_bytes,
     ))
 }

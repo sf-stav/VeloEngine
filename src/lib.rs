@@ -11,6 +11,7 @@ pub mod vision_tower;
 pub mod vision_encoder;
 pub mod vision_gpu;
 pub mod gpu;
+pub mod cublaslt_quant;
 pub mod ptx_embed; // EMB1: every PTX module embedded at compile time (one-file deploy)
 /// Multi-SQE io_uring whole-file shard reader (saturates NVMe queue depth regardless of read-ahead).
 pub mod load_pf;

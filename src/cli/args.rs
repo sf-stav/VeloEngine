@@ -175,7 +175,7 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
     // comes from on every model (halved mixer bytes + halved KV). --no-shard-mixers is the escape.
     if args.iter().any(|a| a == "--no-shard-mixers") {
         opts::unset(opt!("tp-shard-mixers"));
-    } else if parse_tp_world(args).is_some() || args.iter().any(|a| a == "--head") {
+    } else if parse_tp_cluster_world(args).is_some() || args.iter().any(|a| a == "--head") {
         opts::set(opt!("tp-shard-mixers"), "1");
     }
 }
@@ -367,6 +367,12 @@ pub(crate) fn parse_tp_world(args: &[String]) -> Option<u32> {
     None
 }
 
+/// Returns the distributed multi-node TP world size when `--tp` specifies 2 or more ranks,
+/// or `None` when `--tp` is omitted or explicitly `--tp 1`.
+pub(crate) fn parse_tp_cluster_world(args: &[String]) -> Option<u32> {
+    parse_tp_world(args).filter(|&w| w >= 2)
+}
+
 /// S9F: resolve `--spec-source` (default `dflash2-auto`, the S8F routing flip) — ONE parse shared
 /// by the serving path and the pre-load TP config build (the shipped source must equal the head's
 /// resolved source or the zero-config node takes a different lane branch and the verify
@@ -421,5 +427,22 @@ mod tests {
         assert!(!is_kv_fp8_or_exl3_supported("fp8", None));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tp_cluster_world_treats_tp1_as_single_gpu() {
+        let mk = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::parse_tp_world(&mk(&["bin"])), None);
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin"])), None);
+
+        assert_eq!(super::parse_tp_world(&mk(&["bin", "--tp", "1"])), Some(1));
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin", "--tp", "1"])), None);
+
+        assert_eq!(super::parse_tp_world(&mk(&["bin", "--tp=1"])), Some(1));
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin", "--tp=1"])), None);
+
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin", "--tp"])), Some(2));
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin", "--tp", "4"])), Some(4));
+        assert_eq!(super::parse_tp_cluster_world(&mk(&["bin", "--tp=8"])), Some(8));
     }
 }

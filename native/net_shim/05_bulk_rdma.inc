@@ -4,10 +4,10 @@
 // Handshake metadata (BulkEndpoint, 40 B) rides the existing TCP cluster control stream (no extra
 // TCP ports). Zero changes to the on-disk blob cache format.
 
-#define BULK_MAX_SLOTS      8
-#define BULK_TIMEOUT_MS     60000ull   /* 60 s per-chunk stall bound so a dead peer never wedges */
-#define BULK_IMM_SLOT_SHIFT 28
-#define BULK_IMM_LEN_MASK   0x0FFFFFFFu
+#define BULK_MAX_SLOTS           8
+#define BULK_DEFAULT_TIMEOUT_MS  300000ull  /* 300 s per-chunk stall bound (slow HDD ships overrideable via --bulk-timeout-ms) */
+#define BULK_IMM_SLOT_SHIFT      28
+#define BULK_IMM_LEN_MASK        0x0FFFFFFFu
 
 typedef struct {
     uint32_t qpn;
@@ -40,6 +40,8 @@ typedef struct {
     uint32_t            inflight_send;
     // Receiver credit-send pacing state
     uint32_t            inflight_ack;
+    uint64_t            timeout_ms;
+    int                 ctl_fd;
 } BulkCtx;
 
 static int bulk_post_empty_recv(BulkCtx* b) {
@@ -50,9 +52,17 @@ static int bulk_post_empty_recv(BulkCtx* b) {
     return ibv_post_recv(b->qp, &wr, &bad);
 }
 
-static int bulk_poll_cq_wait(struct ibv_cq* cq, struct ibv_wc* wc, uint64_t timeout_ms) {
+void bulk_set_timeout_and_ctl(BulkCtx* b, uint64_t timeout_ms, int ctl_fd) {
+    if (!b) return;
+    if (timeout_ms > 0) b->timeout_ms = timeout_ms;
+    b->ctl_fd = ctl_fd;
+}
+
+static int bulk_poll_cq_wait(BulkCtx* b, struct ibv_cq* cq, struct ibv_wc* wc) {
+    const uint64_t timeout_ms = (b && b->timeout_ms > 0) ? b->timeout_ms : BULK_DEFAULT_TIMEOUT_MS;
     uint64_t t0 = now_ms();
     unsigned spins = 0;
+    unsigned sleeps = 0;
     for (;;) {
         int n = ibv_poll_cq(cq, 1, wc);
         if (n < 0) return -1;
@@ -67,6 +77,13 @@ static int bulk_poll_cq_wait(struct ibv_cq* cq, struct ibv_wc* wc, uint64_t time
         if (++spins < 2000u) {
             cpu_relax();
         } else {
+            if ((++sleeps & 2047u) == 0u && b && b->ctl_fd >= 0) {
+                struct pollfd pfd = { .fd = b->ctl_fd, .events = POLLERR | POLLHUP | POLLRDHUP, .revents = 0 };
+                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLRDHUP))) {
+                    LOGE("bulk aborted: peer TCP control socket closed while waiting on CQ");
+                    return -4;
+                }
+            }
             if (now_ms() - t0 > timeout_ms) {
                 LOGE("bulk CQ timeout after %llu ms", (unsigned long long)timeout_ms);
                 return -3;
@@ -127,6 +144,8 @@ BulkCtx* bulk_open(const char* dev_name, int gid_idx, uint32_t chunk_bytes, uint
     b->chunk_bytes = chunk_bytes;
     b->slots = slots;
     b->credits = slots;
+    b->timeout_ms = BULK_DEFAULT_TIMEOUT_MS;
+    b->ctl_fd = -1;
 
     union ibv_gid mygid;
     if (get_valid_roce_gid(b->ctx, b->port_num, &b->gid_idx, &mygid) != 0) {
@@ -258,13 +277,13 @@ int bulk_send_acquire(BulkCtx* b, uint32_t* out_slot, uint8_t** out_ptr) {
     }
     // Wait until a peer slot credit is available.
     while (b->credits == 0) {
-        if (bulk_poll_cq_wait(b->cq_recv, &wc, BULK_TIMEOUT_MS) <= 0) return -4;
+        if (bulk_poll_cq_wait(b, b->cq_recv, &wc) <= 0) return -4;
         if (bulk_post_empty_recv(b) != 0) return -3;
         b->credits++;
     }
     // Ensure our local send buffer slot isn't still in flight on the NIC.
     while (b->inflight_send >= b->slots) {
-        if (bulk_poll_cq_wait(b->cq_send, &wc, BULK_TIMEOUT_MS) <= 0) return -5;
+        if (bulk_poll_cq_wait(b, b->cq_send, &wc) <= 0) return -5;
         b->inflight_send--;
     }
     uint32_t s = b->send_seq % b->slots;
@@ -305,7 +324,7 @@ int bulk_send_drain(BulkCtx* b) {
     if (!b) return -1;
     struct ibv_wc wc;
     while (b->inflight_send > 0) {
-        if (bulk_poll_cq_wait(b->cq_send, &wc, BULK_TIMEOUT_MS) <= 0) return -1;
+        if (bulk_poll_cq_wait(b, b->cq_send, &wc) <= 0) return -1;
         b->inflight_send--;
     }
     return 0;
@@ -315,7 +334,7 @@ int bulk_send_drain(BulkCtx* b) {
 int bulk_recv_next(BulkCtx* b, uint32_t* out_slot, const uint8_t** out_ptr, uint32_t* out_len) {
     if (!b || !out_slot || !out_ptr || !out_len) return -1;
     struct ibv_wc wc;
-    if (bulk_poll_cq_wait(b->cq_recv, &wc, BULK_TIMEOUT_MS) <= 0) return -1;
+    if (bulk_poll_cq_wait(b, b->cq_recv, &wc) <= 0) return -1;
     if (bulk_post_empty_recv(b) != 0) { LOGE("bulk_recv_next: post_recv failed"); return -2; }
     uint32_t imm = ntohl(wc.imm_data);
     uint32_t slot = imm >> BULK_IMM_SLOT_SHIFT;
@@ -340,7 +359,7 @@ int bulk_recv_release(BulkCtx* b, uint32_t slot) {
         b->inflight_ack--;
     }
     while (b->inflight_ack >= 16) {
-        if (bulk_poll_cq_wait(b->cq_send, &wc, BULK_TIMEOUT_MS) <= 0) return -3;
+        if (bulk_poll_cq_wait(b, b->cq_send, &wc) <= 0) return -3;
         b->inflight_ack--;
     }
     struct ibv_send_wr wr, *bad = NULL;

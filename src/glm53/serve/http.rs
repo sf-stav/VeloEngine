@@ -293,6 +293,9 @@ async fn chat_completions(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    if crate::server::admit_gate_busy() {
+        return crate::server::server_busy();
+    }
     m::add(&m::REQUESTS, 1);
     let v: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -425,11 +428,12 @@ async fn chat_completions(
         } else {
             (Vec::new(), 0u64, ren.prompt_ids.clone(), None)
         };
-        Ok((ren, images, vl_digest, prompt_ids, vis_pos_map))
+        let next_turn_v = (crate::turn_resume::accepting() && images.is_empty()).then_some(v);
+        Ok((ren, images, vl_digest, prompt_ids, vis_pos_map, next_turn_v))
     })
     .await;
 
-    let (ren, images, vl_digest, mut prompt_ids, vis_pos_map) = match prep {
+    let (ren, images, vl_digest, mut prompt_ids, vis_pos_map, next_turn_v) = match prep {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return json_resp(e.status, e.json()),
         Err(_) => return json_resp(500, ApiError::bad("request preparation failed").json()),
@@ -463,6 +467,7 @@ async fn chat_completions(
     let max_new = req_max.unwrap_or(room).min(room).max(1);
     let prompt_len = prompt_ids.len();
     let n_imgs = images.len();
+    let mut audit_snap = ren.audit_snap;
     let eff_think_budget = crate::think_budget::resolve_request_budget(
         max_new,
         think_budget_choice.resolve(ren.think_budget.or(a.settings.default_think_budget)),
@@ -485,6 +490,7 @@ async fn chat_completions(
         raw_reasoning_summary,
     );
 
+    let has_vis = !images.is_empty();
     let (tx, mut rx) = mpsc::unbounded_channel::<WorkerEvent>();
     let job = Job {
         prompt_ids,
@@ -509,6 +515,7 @@ async fn chat_completions(
         schema: req_schema.mask,
         loop_detect: a.settings.loop_detect,
         logprobs,
+        prefix_ckpt_positions: if has_vis { Vec::new() } else { ren.prefix_ckpt_positions },
         tx,
     };
     if a.worker.submit(job).is_err() {
@@ -519,12 +526,14 @@ async fn chat_completions(
     let created = a.created;
     let tok = a.tok.clone();
     let eos_ids = a.settings.eos_ids.clone();
+    let a_turn = next_turn_v.map(|nv| (a.clone(), nv));
     let turn_trace = trace_ctx
         .then(|| crate::tool_trace::capture(&ren.prompt_text, json!({"id": req_id, "model": model_name})))
         .flatten();
 
     if stream {
-        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(128);
+        let backlog_cap = crate::server::stream_backlog_events().max(128);
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(backlog_cap);
         tokio::spawn(async move {
             let mut asm = OutputAssembler::new(
                 ren.enable_thinking,
@@ -562,6 +571,7 @@ async fn chat_completions(
                 match ev {
                     WorkerEvent::Admitted(c) => {
                         cached_toks = c;
+                        crate::prefix_audit::observe_admission(audit_snap.take(), c);
                     }
                     WorkerEvent::Logprob(lp) => {
                         next_tok_lp = Some(lp);
@@ -741,6 +751,11 @@ async fn chat_completions(
                 let _ = sse_tx.send(Ok(format!("data: {u_chunk}\n\n"))).await;
             }
             let _ = sse_tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+            if matches!(end_reason, EndReason::Stop) {
+                if let Some((a_t, nv)) = a_turn {
+                    spawn_turn_resume_from_deltas(&a_t, nv, scrub_mode, all_raw_deltas);
+                }
+            }
         });
 
         let mut resp = Response::new(Body::from_stream(ReceiverStream::new(sse_rx)));
@@ -780,6 +795,7 @@ async fn chat_completions(
             match ev {
                 WorkerEvent::Admitted(c) => {
                     cached_toks = c;
+                    crate::prefix_audit::observe_admission(audit_snap.take(), c);
                 }
                 WorkerEvent::Logprob(lp) => {
                     next_tok_lp = Some(lp);
@@ -869,6 +885,7 @@ async fn chat_completions(
         if !reasoning.is_empty() {
             msg.insert("reasoning_content".into(), json!(reasoning));
         }
+        let tool_calls_turn = if a_turn.is_some() { tool_calls.clone() } else { Vec::new() };
         if !tool_calls.is_empty() {
             msg.insert("tool_calls".into(), Value::Array(tool_calls));
         }
@@ -907,13 +924,87 @@ async fn chat_completions(
             }
         });
         let _ = ToolCatalogue::default();
+        if matches!(end_reason, EndReason::Stop) {
+            if let Some((a_t, nv)) = a_turn {
+                spawn_turn_resume_assistant_msg(a_t, nv, content, tool_calls_turn);
+            }
+        }
         let mut resp = json_resp(200, resp_json.to_string());
         crate::json_schema::attach_schema_header(&mut resp, schema_enforced, schema_unenforced);
         resp
     }
 }
 
+fn spawn_turn_resume_from_deltas(
+    a: &Arc<AppState>,
+    nv: Value,
+    scrub_mode: crate::tool_scrub::Mode,
+    raw_deltas: Vec<Delta>,
+) {
+    let mut scrubber = (scrub_mode != crate::tool_scrub::Mode::Off)
+        .then(|| crate::tool_scrub::Scrubber::new(scrub_mode, &crate::tool_scrub::messages_from_json(nv.get("messages"))));
+    let mut scrubbed = scrub_deltas(scrubber.as_mut(), raw_deltas);
+    scrubbed.extend(scrub_tail(scrubber.as_mut()));
+    let mut content = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    for d in scrubbed {
+        match d {
+            Delta::Reasoning(_) => {}
+            Delta::Content(c) => content.push_str(&c),
+            Delta::Call { id, name, arguments, .. } => {
+                tool_calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }));
+            }
+        }
+    }
+    spawn_turn_resume_assistant_msg(Arc::clone(a), nv, content, tool_calls);
+}
+
+fn spawn_turn_resume_assistant_msg(
+    a: Arc<AppState>,
+    mut nv: Value,
+    content: String,
+    tool_calls: Vec<Value>,
+) {
+    if content.is_empty() && tool_calls.is_empty() {
+        return;
+    }
+    let Some(msgs) = nv.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut amsg = serde_json::Map::new();
+    amsg.insert("role".into(), json!("assistant"));
+    if !content.is_empty() {
+        amsg.insert("content".into(), json!(content));
+    } else {
+        amsg.insert("content".into(), Value::Null);
+    }
+    if !tool_calls.is_empty() {
+        amsg.insert("tool_calls".into(), Value::Array(tool_calls));
+    }
+    msgs.push(Value::Object(amsg));
+    nv["add_generation_prompt"] = Value::Bool(false);
+    tokio::task::spawn_blocking(move || {
+        if let Ok(ren) = render_chat_request_with_defaults(
+            &nv,
+            a.settings.arch,
+            &a.tok,
+            &a.settings.reasoning_defaults,
+        ) {
+            if ren.prompt_ids.len() >= 128 {
+                crate::turn_resume::post(ren.prompt_ids);
+            }
+        }
+    });
+}
+
 async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Response {
+    if crate::server::admit_gate_busy() {
+        return crate::server::server_busy();
+    }
     m::add(&m::REQUESTS, 1);
     let v: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -984,10 +1075,21 @@ async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Respo
     let schema_enforced = req_schema.enforced();
     let schema_unenforced = req_schema.is_unenforced();
 
-    let mut prompt_ids = match a.tok.encode(prompt_str, false) {
-        Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return json_resp(400, ApiError::bad("'prompt' encoded to 0 tokens").json()),
-        Err(e) => return json_resp(400, ApiError::bad(format!("encode failed: {e}")).json()),
+    let mut prompt_ids = if prompt_str.len() >= 65_536 {
+        let tok_enc = Arc::clone(&a.tok);
+        let p_owned = prompt_str.to_string();
+        match tokio::task::spawn_blocking(move || tok_enc.encode(&p_owned, false)).await {
+            Ok(Ok(ids)) if !ids.is_empty() => ids,
+            Ok(Ok(_)) => return json_resp(400, ApiError::bad("'prompt' encoded to 0 tokens").json()),
+            Ok(Err(e)) => return json_resp(400, ApiError::bad(format!("encode failed: {e}")).json()),
+            Err(_) => return json_resp(500, ApiError::bad("tokenization task failed").json()),
+        }
+    } else {
+        match a.tok.encode(prompt_str, false) {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => return json_resp(400, ApiError::bad("'prompt' encoded to 0 tokens").json()),
+            Err(e) => return json_resp(400, ApiError::bad(format!("encode failed: {e}")).json()),
+        }
     };
     if let Err(msg) = crate::request_opts::apply_truncate_prompt_tokens(&mut prompt_ids, trunc_limit, false) {
         return json_resp(400, ApiError::bad(msg).json());
@@ -1029,6 +1131,7 @@ async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Respo
         schema: req_schema.mask,
         loop_detect: a.settings.loop_detect,
         logprobs,
+        prefix_ckpt_positions: Vec::new(),
         tx,
     };
     if a.worker.submit(job).is_err() {
@@ -1041,7 +1144,8 @@ async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Respo
     let eos_ids = a.settings.eos_ids.clone();
 
     if stream {
-        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(128);
+        let backlog_cap = crate::server::stream_backlog_events().max(128);
+        let (sse_tx, sse_rx) = mpsc::channel::<Result<String, Infallible>>(backlog_cap);
         tokio::spawn(async move {
             let mut dec = tok.stream_decoder();
             let mut stop_m = StopMatcher::new(stops);

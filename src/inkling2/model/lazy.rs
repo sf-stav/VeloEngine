@@ -11,9 +11,9 @@ use crate::kv_vmm::{self, rows_grid, KvVmm, Mode, PAGE};
 const FLOOR: usize = 4096;
 
 /// Minimum shared prefix length for an Inkling-2 active-lane zero-copy page-aliased fork.
-pub(super) const FORK_MIN_REUSE: usize = 8192;
+pub(crate) const FORK_MIN_REUSE: usize = 8192;
 
-pub(super) fn requested_bytes(mode: Mode, bytes: Option<usize>) -> Result<Option<usize>> {
+pub(crate) fn requested_bytes(mode: Mode, bytes: Option<usize>) -> Result<Option<usize>> {
     match mode {
         Mode::Full => Ok(None),
         Mode::Lazy => bytes.map(Some).ok_or_else(|| anyhow::anyhow!("Inkling-2 --kv-pool lazy requires --kv-pool-gb")),
@@ -21,59 +21,107 @@ pub(super) fn requested_bytes(mode: Mode, bytes: Option<usize>) -> Result<Option
 }
 
 // Model, target work and image tower are already allocated when this fit check runs.
-pub(super) struct Fit {
+pub(crate) struct Fit {
     fixed: usize,
     serving: usize,
     floor: u64,
 }
 
 impl Fit {
-    pub(super) fn new(g: &super::GpuModel, lanes: usize, ctx: usize, mtp: bool, prefix: bool, image_tokens: Option<usize>) -> Self {
-        let c = &g.cfg;
-        let n = c.visits();
-        let sliding = (0..n).filter(|&slot| {
-            let l = if slot < c.layers { slot } else { c.loop_start + (slot - c.layers) % c.loop_len() };
-            c.is_sliding[l]
-        }).count();
-        let kvw = g.rank.kvw();
-        let kv_row_b = match g.kv_fmt {
-            super::KvFmt::Fp16 => kvw * 2,
-            super::KvFmt::Fp8 => kvw,
-            super::KvFmt::Nvfp4 => g.rank.nkv * 72,
-        };
-        let kv_scale_row_b = if g.kv_fmt == super::KvFmt::Fp8 { g.rank.nkv * 4 } else { 0 };
-        let row_pair_b = (kv_row_b + kv_scale_row_b) * 2;
-        let rings = n * super::RING * (2 * kvw + 2 * c.hidden) * 4;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_geom(
+        c: &crate::inkling2::config::Inkling2Config,
+        nkv: usize,
+        kv_fmt: super::KvFmt,
+        lanes: usize,
+        ctx: usize,
+        mtp: bool,
+        prefix: bool,
+        image_tokens: Option<usize>,
+        is_uma: bool,
+        fit_floor_gb: Option<u64>,
+        uma_memwatch_floor: u64,
+    ) -> Self {
+        let sliding = c.sliding_visits();
+        let row_pair_b = super::kv_row_pair_bytes(nkv, kv_fmt) as usize;
+        let rings = super::conv_rings_bytes(c, nkv) as usize;
         let target = sliding * super::SWA_CAP * row_pair_b + rings;
         // The drafter's planes are all per-lane device rings (its full-attention layer is capped at
         // MTP_FULL_CAP rows), none pooled; the prefix snapshot copies every ring whole.
         let drafter = if mtp {
-            let (layers, local) = c.mtp.as_ref().map_or((0, 0), |m| (m.layers, m.local_layer_ids.len()));
-            let full_ring = ctx.max(16).next_power_of_two().min(crate::inkling2::mtp::gpu::MTP_FULL_CAP)
-                .max(crate::inkling2::mtp::gpu::LOCAL_CAP);
-            local * crate::inkling2::mtp::gpu::LOCAL_CAP * 1024 * 4 + (layers - local) * full_ring * 1024 * 4 + c.hidden * 2
-        } else { 0 };
-        let fixed = (target + drafter + if mtp { 128 << 20 } else { 0 }) * lanes
-            + if mtp { 2 << 30 } else { 0 };
-        let snapshot = if prefix { sliding * super::prefix::WIN * row_pair_b + rings + drafter } else { 0 };
+            super::bundled_mtp_lane_bytes(c, ctx) as usize
+        } else {
+            0
+        };
+        // Shared `commit_ctx` scratch now lives once on the drafter device (not per lane):
+        // ~28-40 MiB per-lane work (`64 MiB` budget) + ~2.4 GiB drafter weights/shared commit/batch (`2.5 GiB` budget).
+        let fixed = (target + drafter + if mtp { 64 << 20 } else { 0 }) * lanes
+            + if mtp { 2560 << 20 } else { 0 };
+        let snapshot = if prefix {
+            sliding * super::prefix::WIN * row_pair_b + rings + drafter
+        } else {
+            0
+        };
         let image = image_tokens.map_or(0, |tokens| tokens * (c.hidden * 4 + 4 * 4800 * 4));
         let tower = image_tokens.map_or(0, |_| 256 << 20);
-        let is_uma = crate::memwatch::is_integrated_uma();
         let serving_base = if is_uma { 1 << 30 } else { 512 << 20 };
         let serving = (snapshot + 3 * ctx * 4 + image) * lanes + tower + serving_base;
-        let configured: Option<u64> = crate::opts::var(crate::opt!("fit-floor-gb"))
-            .ok()
-            .and_then(|v| v.parse().ok());
         let floor = if is_uma {
-            (configured.unwrap_or(20) * 1_000_000_000).max(crate::dsv41::tp::mem::floor())
+            (fit_floor_gb.unwrap_or(20) * 1_000_000_000).max(uma_memwatch_floor)
         } else {
-            configured.map(|g| g * 1_000_000_000).unwrap_or(512 << 20)
+            fit_floor_gb.map(|g| g * 1_000_000_000).unwrap_or(512 << 20)
         };
         Self { fixed, serving, floor }
     }
 
+    pub(crate) fn new(
+        g: &super::GpuModel,
+        lanes: usize,
+        ctx: usize,
+        mtp: bool,
+        prefix: bool,
+        image_tokens: Option<usize>,
+    ) -> Self {
+        Self::new_with_nkv(g, g.rank.nkv, lanes, ctx, mtp, prefix, image_tokens)
+    }
+
+    pub(crate) fn new_with_nkv(
+        g: &super::GpuModel,
+        nkv: usize,
+        lanes: usize,
+        ctx: usize,
+        mtp: bool,
+        prefix: bool,
+        image_tokens: Option<usize>,
+    ) -> Self {
+        let configured: Option<u64> = crate::opts::var(crate::opt!("fit-floor-gb"))
+            .ok()
+            .and_then(|v| v.parse().ok());
+        Self::from_geom(
+            &g.cfg,
+            nkv,
+            g.kv_fmt,
+            lanes,
+            ctx,
+            mtp,
+            prefix,
+            image_tokens,
+            crate::memwatch::is_integrated_uma(),
+            configured,
+            crate::dsv41::tp::mem::floor(),
+        )
+    }
+
+    fn pending_bytes(&self, pool_to_allocate: Option<usize>) -> usize {
+        pool_to_allocate.map_or(0, |bytes| bytes.div_ceil(PAGE) * PAGE + self.fixed)
+    }
+
+    pub(super) fn need_bytes(&self, pool_to_allocate: Option<usize>) -> u64 {
+        self.pending_bytes(pool_to_allocate) as u64 + self.serving as u64 + self.floor
+    }
+
     pub(super) fn check_with_avail(&self, pool_to_allocate: Option<usize>, available: u64, label: &str) -> Result<()> {
-        let pending = pool_to_allocate.map_or(0, |bytes| bytes.div_ceil(PAGE) * PAGE + self.fixed);
+        let pending = self.pending_bytes(pool_to_allocate);
         let need = pending as u64 + self.serving as u64 + self.floor;
         ensure!(available >= need,
             "Inkling-2 Lazy KV pool does not fit: need {:.2} GB available (pending {:.2}, serving {:.2}, floor {:.2}); {label} {:.2} GB. \
@@ -82,7 +130,7 @@ impl Fit {
         Ok(())
     }
 
-    pub(super) fn check(&self, pool_to_allocate: Option<usize>) -> Result<()> {
+    pub(crate) fn check(&self, pool_to_allocate: Option<usize>) -> Result<()> {
         if crate::memwatch::is_integrated_uma() {
             let available = crate::memwatch::mem_available_bytes()
                 .ok_or_else(|| anyhow::anyhow!("Inkling-2 Lazy fit: MemAvailable is unavailable"))?;
@@ -106,13 +154,13 @@ struct LaneExtent {
     high_water: usize,
 }
 
-pub(super) struct Layout {
+pub(crate) struct Layout {
     cap: usize,
     lanes: Vec<LaneExtent>,
 }
 
 impl Layout {
-    pub(super) fn new(cap: usize, planes: Vec<Vec<PoolPlane>>) -> Self {
+    pub(crate) fn new(cap: usize, planes: Vec<Vec<PoolPlane>>) -> Self {
         Self {
             cap,
             lanes: planes.into_iter().map(|planes| LaneExtent { planes, mapped: 0, high_water: 0 }).collect(),
@@ -147,16 +195,16 @@ fn page_count(rows: usize, row_bytes: usize) -> usize {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ForkPlan {
+pub(crate) struct ForkPlan {
     /// `(src_addr, dst_addr, shared_bytes, copy_tail_bytes)` per full-attention K/V plane.
-    pub(super) ranges: Vec<(u64, u64, usize, usize)>,
+    pub(crate) ranges: Vec<(u64, u64, usize, usize)>,
 }
 
 impl ForkPlan {
-    pub(super) fn shared_pages(&self) -> usize {
+    pub(crate) fn shared_pages(&self) -> usize {
         self.ranges.iter().map(|&(_, _, s, _)| s / PAGE).sum()
     }
-    pub(super) fn copy_bytes(&self) -> usize {
+    pub(crate) fn copy_bytes(&self) -> usize {
         self.ranges.iter().map(|&(_, _, _, c)| c).sum()
     }
 }
@@ -179,25 +227,64 @@ pub(super) fn plan_inkling2_fork(planes: &[(u64, u64, usize)], reuse: usize) -> 
     ForkPlan { ranges }
 }
 
-pub(super) struct LazyKv<'a> {
-    pub(super) layout: Layout,
+pub(crate) struct LazyKv<'a> {
+    pub(crate) layout: Layout,
     pool: &'a mut KvVmm,
-    dev: &'a Arc<CudaDevice>,
+    dev: Option<&'a Arc<CudaDevice>>,
     /// Pre-allocated 2 MiB staging buffer for straddling-page COW privatization (0 runtime allocs).
-    cow_buf: CudaSlice<u8>,
+    cow_buf: Option<CudaSlice<u8>>,
 }
 
 impl<'a> LazyKv<'a> {
-    pub(super) fn new(layout: Layout, pool: &'a mut KvVmm, dev: &'a Arc<CudaDevice>) -> Result<Self> {
+    pub(crate) fn new(layout: Layout, pool: &'a mut KvVmm, dev: &'a Arc<CudaDevice>) -> Result<Self> {
         let cow_buf = dev.alloc_zeros::<u8>(PAGE)?;
-        Ok(Self { layout, pool, dev, cow_buf })
+        Ok(Self { layout, pool, dev: Some(dev), cow_buf: Some(cow_buf) })
     }
 
-    pub(super) fn floor(&self) -> usize { self.layout.extent(0) }
-    pub(super) fn covers(&self, lane: usize, rows: usize) -> bool { self.layout.lanes[lane].mapped >= rows }
-    pub(super) fn free_pages(&self) -> usize { self.pool.free_pages() }
+    pub(crate) fn new_shadow(layout: Layout, pool: &'a mut KvVmm) -> Self {
+        Self { layout, pool, dev: None, cow_buf: None }
+    }
 
-    pub(super) fn boot(&mut self) -> Result<()> {
+    pub(crate) fn floor(&self) -> usize { self.layout.extent(0) }
+    pub(crate) fn pool_pages(&self) -> usize { self.pool.pool_pages() }
+    pub(crate) fn covers(&self, lane: usize, rows: usize) -> bool { self.layout.lanes[lane].mapped >= rows }
+    pub(crate) fn free_pages(&self) -> usize { self.pool.free_pages() }
+
+    pub(crate) fn plan_fork(&self, src: usize, dst: usize, reuse: usize) -> ForkPlan {
+        let pairs: Vec<(u64, u64, usize)> = self.layout.lanes[src].planes.iter()
+            .zip(&self.layout.lanes[dst].planes)
+            .map(|(sp, dp)| (sp.addr, dp.addr, sp.row_bytes))
+            .collect();
+        plan_inkling2_fork(&pairs, reuse)
+    }
+
+    pub(crate) fn would_trim(&self, li: usize, keep: usize) -> bool {
+        let want = self.layout.extent(keep);
+        let lane = &self.layout.lanes[li];
+        want < lane.high_water || want < lane.mapped
+    }
+
+    pub(crate) fn pages_needed_for_ensure(&self, li: usize, rows: usize) -> Result<usize> {
+        ensure!(rows <= self.layout.cap, "Inkling-2 KV extent {rows} exceeds context {}", self.layout.cap);
+        let want = self.layout.extent(rows);
+        if want <= self.layout.lanes[li].mapped { return Ok(0); }
+        let ranges: Vec<(u64, usize)> = self.layout.lanes[li].planes.iter()
+            .map(|&p| (p.addr, page_count(want, p.row_bytes) * PAGE))
+            .collect();
+        self.pool.pages_needed_union(&ranges)
+    }
+
+    pub(crate) fn any_shared_past(&self, li: usize, keep_rows: usize) -> Result<bool> {
+        let cap = self.layout.cap;
+        let write_ranges: Vec<(u64, usize)> = self.layout.lanes[li].planes.iter().filter_map(|&p| {
+            let keep_b = keep_rows.min(cap) * p.row_bytes;
+            let cap_b = page_count(cap, p.row_bytes) * PAGE;
+            (cap_b > keep_b).then_some((p.addr + keep_b as u64, cap_b - keep_b))
+        }).collect();
+        Ok(self.pool.shared_pages_touched_union(&write_ranges)? > 0)
+    }
+
+    pub(crate) fn boot(&mut self) -> Result<()> {
         ensure!(self.fits_alone(0, self.floor()), "Inkling-2 KV pool is smaller than the lane floors");
         for i in 0..self.layout.lanes.len() {
             ensure!(self.ensure(i, self.floor())?, "Inkling-2 KV pool ran out while mapping the lane floors");
@@ -283,7 +370,7 @@ impl<'a> LazyKv<'a> {
 
     /// Write barrier: unmap every aliased page `li` would write from `keep_rows` onward,
     /// COW-preserving any straddling page prefix through `self.cow_buf`. Transactional on COW headroom.
-    pub(super) fn privatize_past(&mut self, li: usize, keep_rows: usize) -> Result<usize> {
+    pub(crate) fn privatize_past(&mut self, li: usize, keep_rows: usize) -> Result<usize> {
         let cap = self.layout.cap;
         let write_ranges: Vec<(u64, usize)> = self.layout.lanes[li].planes.iter().filter_map(|&p| {
             let keep_b = keep_rows.min(cap) * p.row_bytes;
@@ -298,19 +385,23 @@ impl<'a> LazyKv<'a> {
             bail!("kv-vmm: pool exhausted (Inkling-2 COW privatize needs {cow_need} pages, {} free)",
                   self.pool.free_pages());
         }
-        self.dev.bind_to_thread()?;
-        let status = unsafe { sys::cuCtxSynchronize() };
-        ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV privatize sync: {status:?}");
+        if let Some(dev) = self.dev {
+            dev.bind_to_thread()?;
+            let status = unsafe { sys::cuCtxSynchronize() };
+            ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV privatize sync: {status:?}");
+        }
         // Reset contiguous fast-path while preserving `high_water` so eviction never leaks pages.
         self.layout.lanes[li].mapped = 0;
-        let cow_ptr = *self.cow_buf.device_ptr() as u64;
+        let cow_ptr = self.cow_buf.as_ref().map(|b| *b.device_ptr() as u64);
         let mut n = 0usize;
         for (at, len) in write_ranges {
             let cow = if at % PAGE as u64 != 0 && self.pool.is_shared_page(at) {
                 let page_at = at - (at % PAGE as u64);
                 let keep_b = (at - page_at) as usize;
-                let st = unsafe { sys::cuMemcpyDtoD_v2(cow_ptr as sys::CUdeviceptr, page_at as sys::CUdeviceptr, keep_b) };
-                ensure!(st == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV COW stage copy: {st:?}");
+                if let Some(cp) = cow_ptr {
+                    let st = unsafe { sys::cuMemcpyDtoD_v2(cp as sys::CUdeviceptr, page_at as sys::CUdeviceptr, keep_b) };
+                    ensure!(st == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV COW stage copy: {st:?}");
+                }
                 Some((page_at, keep_b))
             } else {
                 None
@@ -318,30 +409,32 @@ impl<'a> LazyKv<'a> {
             n += self.pool.privatize_range(at, len)?;
             if let Some((page_at, keep_b)) = cow {
                 self.pool.ensure(page_at, PAGE)?;
-                let st = unsafe { sys::cuMemcpyDtoD_v2(page_at as sys::CUdeviceptr, cow_ptr as sys::CUdeviceptr, keep_b) };
-                ensure!(st == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV COW restore copy: {st:?}");
+                if let Some(cp) = cow_ptr {
+                    let st = unsafe { sys::cuMemcpyDtoD_v2(page_at as sys::CUdeviceptr, cp as sys::CUdeviceptr, keep_b) };
+                    ensure!(st == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV COW restore copy: {st:?}");
+                }
             }
         }
-        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
-        kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        if self.dev.is_some() {
+            kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+            kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        }
         Ok(n)
     }
 
     /// Active-lane fork: privatize `dst`, then zero-copy alias `src`'s completely filled immutable
     /// 2 MiB full-attention KV pages `[0..floor(reuse*rb/PAGE)*PAGE)` into `dst` (hardware `PROT_READ`).
-    pub(super) fn alias_fork(&mut self, src: usize, dst: usize, reuse: usize) -> Result<ForkPlan> {
+    pub(crate) fn alias_fork(&mut self, src: usize, dst: usize, reuse: usize) -> Result<ForkPlan> {
         ensure!(src != dst, "Inkling-2 KV alias fork: src == dst ({src})");
         self.privatize_past(dst, 0)?;
-        let pairs: Vec<(u64, u64, usize)> = self.layout.lanes[src].planes.iter()
-            .zip(&self.layout.lanes[dst].planes)
-            .map(|(sp, dp)| (sp.addr, dp.addr, sp.row_bytes))
-            .collect();
-        let plan = plan_inkling2_fork(&pairs, reuse);
+        let plan = self.plan_fork(src, dst, reuse);
         ensure!(plan.shared_pages() > 0 || plan.copy_bytes() > 0,
                 "Inkling-2 KV alias fork of {reuse} tokens has nothing to alias or copy");
-        self.dev.bind_to_thread()?;
-        let status = unsafe { sys::cuCtxSynchronize() };
-        ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV alias sync: {status:?}");
+        if let Some(dev) = self.dev {
+            dev.bind_to_thread()?;
+            let status = unsafe { sys::cuCtxSynchronize() };
+            ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV alias sync: {status:?}");
+        }
         let reuse_ext = self.layout.extent(reuse);
         self.layout.lanes[dst].high_water = self.layout.lanes[dst].high_water.max(reuse_ext);
         if plan.shared_pages() == 0 {
@@ -360,34 +453,43 @@ impl<'a> LazyKv<'a> {
                 Ok(_) => done.push((da, shared)),
                 Err(e) => {
                     for (at, len) in done { let _ = self.pool.drop_range(at, len); }
-                    kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
-                    kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+                    if self.dev.is_some() {
+                        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+                        kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+                    }
                     return Err(e);
                 }
             }
         }
-        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
-        kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        if self.dev.is_some() {
+            kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+            kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        }
         Ok(plan)
     }
 
     /// Roll back `dst`'s aliased mappings on fork failure (preserves `high_water` for clean trim).
-    pub(super) fn alias_rollback(&mut self, dst: usize, plan: &ForkPlan) {
-        let _ = self.dev.bind_to_thread();
-        let _ = unsafe { sys::cuCtxSynchronize() };
+    pub(crate) fn alias_rollback(&mut self, dst: usize, plan: &ForkPlan) {
+        if let Some(dev) = self.dev {
+            let _ = dev.bind_to_thread();
+            let _ = unsafe { sys::cuCtxSynchronize() };
+        }
         self.layout.lanes[dst].mapped = 0;
         for &(_, da, shared, _) in &plan.ranges {
             if shared > 0 {
                 let _ = self.pool.drop_range(da, shared);
             }
         }
-        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
-        kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        if self.dev.is_some() {
+            kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+            kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        }
     }
 
     /// Copy each plane's partial trailing page (`< 2 MiB`) privately into `dst`.
-    pub(super) fn copy_fork_tail(&self, plan: &ForkPlan) -> Result<()> {
-        self.dev.bind_to_thread()?;
+    pub(crate) fn copy_fork_tail(&self, plan: &ForkPlan) -> Result<()> {
+        let Some(dev) = self.dev else { return Ok(()); };
+        dev.bind_to_thread()?;
         for &(sa, da, shared, copy_len) in &plan.ranges {
             if copy_len > 0 {
                 let st = unsafe {
@@ -405,7 +507,7 @@ impl<'a> LazyKv<'a> {
 
     /// One lane's full-attention planes grow as one transaction, scanning `[0..want)` so any holes
     /// left by COW privatization or partial aliasing are filled cleanly. Capacity failure maps nothing.
-    pub(super) fn ensure(&mut self, li: usize, rows: usize) -> Result<bool> {
+    pub(crate) fn ensure(&mut self, li: usize, rows: usize) -> Result<bool> {
         ensure!(rows <= self.layout.cap, "Inkling-2 KV extent {rows} exceeds context {}", self.layout.cap);
         let want = self.layout.extent(rows);
         if want <= self.layout.lanes[li].mapped { return Ok(true); }
@@ -414,25 +516,29 @@ impl<'a> LazyKv<'a> {
             .collect();
         let needed = self.pool.pages_needed_union(&ranges)?;
         if needed > self.pool.free_pages() { return Ok(false); }
-        self.dev.bind_to_thread()?;
+        if let Some(dev) = self.dev { dev.bind_to_thread()?; }
         self.layout.lanes[li].high_water = self.layout.lanes[li].high_water.max(want);
         for (at, len) in ranges {
             self.pool.ensure(at, len)?;
         }
         self.layout.lanes[li].mapped = want;
-        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+        if self.dev.is_some() {
+            kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+        }
         Ok(true)
     }
 
     /// Invalidation of any affected prefix precedes this call. Wait for graph and eager work alike.
-    pub(super) fn trim(&mut self, li: usize, keep: usize) -> Result<bool> {
+    pub(crate) fn trim(&mut self, li: usize, keep: usize) -> Result<bool> {
         let want = self.layout.extent(keep);
         let cap = self.layout.cap;
         let lane = &mut self.layout.lanes[li];
         if want >= lane.high_water && want >= lane.mapped { return Ok(false); }
-        self.dev.bind_to_thread()?;
-        let status = unsafe { sys::cuCtxSynchronize() };
-        ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV reclaim synchronization: {status:?}");
+        if let Some(dev) = self.dev {
+            dev.bind_to_thread()?;
+            let status = unsafe { sys::cuCtxSynchronize() };
+            ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling-2 KV reclaim synchronization: {status:?}");
+        }
         lane.mapped = lane.mapped.min(want);
         for &plane in &lane.planes {
             let a = page_count(want, plane.row_bytes) * PAGE;
@@ -442,8 +548,10 @@ impl<'a> LazyKv<'a> {
             }
         }
         lane.high_water = want;
-        kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
-        kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        if self.dev.is_some() {
+            kv_vmm::MAPPED_BYTES.store(self.pool.mapped_bytes() as u64, Relaxed);
+            kv_vmm::SHARED_PAGES.store(self.pool.shared_mappings() as u64, Relaxed);
+        }
         Ok(true)
     }
 }
@@ -525,5 +633,49 @@ mod tests {
         assert!(msg.contains("free VRAM"), "{msg}");
         assert!(msg.contains("--max-batch"), "{msg}");
         assert!(fit.check_with_avail(Some(1 << 30), 15 << 30, "free VRAM").is_ok());
+    }
+
+    #[test]
+    fn shadow_lazy_enforces_uneven_tp3_tp6_capacity_and_cow() {
+        // Model TP=6 uneven split: min_nkv=1 rank (rb=256 B, Fp16) vs max_nkv=2 rank (rb=512 B).
+        let cap = 16_384usize;
+        let rb_min = 256usize;
+        let rb_max = 512usize;
+        let mk_planes = |rb: usize| -> Vec<Vec<PoolPlane>> {
+            (0..2)
+                .map(|li| vec![PoolPlane { addr: ((li + 1) as u64) * 0x1_0000_0000u64, row_bytes: rb }])
+                .collect()
+        };
+        let mut p_min = KvVmm::new_shadow(Mode::Lazy, Some(4 * PAGE)).unwrap();
+        let min_planes: Vec<Vec<PoolPlane>> = (0..2)
+            .map(|_| vec![PoolPlane { addr: p_min.reserve(cap * rb_min, false).unwrap(), row_bytes: rb_min }])
+            .collect();
+        p_min.seal();
+        let mut p_max = KvVmm::new_shadow(Mode::Lazy, Some(4 * PAGE)).unwrap();
+        let max_planes: Vec<Vec<PoolPlane>> = (0..2)
+            .map(|_| vec![PoolPlane { addr: p_max.reserve(cap * rb_max, false).unwrap(), row_bytes: rb_max }])
+            .collect();
+        p_max.seal();
+        let _ = mk_planes;
+
+        let mut kv_min = LazyKv::new_shadow(Layout::new(cap, min_planes), &mut p_min);
+        let mut kv_max = LazyKv::new_shadow(Layout::new(cap, max_planes), &mut p_max);
+        kv_min.boot().unwrap();
+        kv_max.boot().unwrap();
+
+        // Populate lane 0 to 8192 rows: kv_min uses 1 page (4096*256=1 MiB, rounded up) -> 1 page; kv_max uses 2 pages (4 MiB).
+        assert!(kv_min.ensure(0, 8192).unwrap());
+        assert!(kv_max.ensure(0, 8192).unwrap());
+        // Fork lane 0 -> lane 1 at reuse=8192 (4096*2=8192): both alias >= 1 page cleanly.
+        assert_eq!(kv_min.alias_fork(0, 1, 8192).unwrap().shared_pages(), 1);
+        assert_eq!(kv_max.alias_fork(0, 1, 8192).unwrap().shared_pages(), 2);
+        // At keep_rows=4096: max rank is 2 MiB-aligned (cow=0), while min rank straddles page 0 (cow=1)!
+        assert_eq!(kv_max.cow_pages_needed(1, 4096), 0);
+        assert_eq!(kv_min.cow_pages_needed(1, 4096), 1);
+        assert!(kv_min.free_pages() >= 1);
+        kv_min.privatize_past(1, 4096).unwrap();
+        kv_max.privatize_past(1, 4096).unwrap();
+        assert!(kv_min.trim(0, 0).unwrap());
+        assert!(kv_max.trim(0, 0).unwrap());
     }
 }

@@ -99,7 +99,9 @@ fn head_negotiate_bulk(s: &mut TcpStream, node: &NodeInfo, total: u64) -> Result
     match recv_msg(s)? {
         Msg::BulkReply { ok: true, ep: peer_ep } => {
             if let Some((mut link, _)) = local_link.take() {
+                use std::os::unix::io::AsRawFd;
                 link.connect(&peer_ep).with_context(|| format!("bulk RDMA connect to {}", node.hostname))?;
+                link.configure_wait(crate::net::bulk::resolved_bulk_timeout_ms(), Some(s.as_raw_fd()));
                 crate::deprintln!("[head] bulk RDMA active for {} ({:.2} GB over RoCEv2)", node.hostname, total as f64 / 1e9);
                 Ok(Some(link))
             } else {
@@ -109,6 +111,36 @@ fn head_negotiate_bulk(s: &mut TcpStream, node: &NodeInfo, total: u64) -> Result
         Msg::BulkReply { ok: false, .. } => Ok(None),
         Msg::Error { msg } => bail!("node error during bulk negotiation: {msg}"),
         _ => bail!("expected BulkReply from {}", node.hostname),
+    }
+}
+
+struct DeferredBulkHeaderWriter<'a, 'b> {
+    ctl: &'a mut TcpStream,
+    hdr: Option<(String, u64)>,
+    bw: crate::net::bulk::BulkWriter<'b>,
+}
+
+impl<'a, 'b> DeferredBulkHeaderWriter<'a, 'b> {
+    fn send_hdr_if_pending(&mut self) -> std::io::Result<()> {
+        if let Some((hash, size)) = self.hdr.take() {
+            send_msg(self.ctl, &Msg::BlobHeader { hash, size })
+                .map_err(|e| std::io::Error::other(format!("send BlobHeader: {e:#}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, 'b> Write for DeferredBulkHeaderWriter<'a, 'b> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !buf.is_empty() {
+            self.send_hdr_if_pending()?;
+        }
+        self.bw.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send_hdr_if_pending()?;
+        self.bw.flush()
     }
 }
 
@@ -129,12 +161,23 @@ pub(super) fn head_ship(node: &NodeInfo, node_rank: i32, offer: Offer, model_dir
     let prog = Progress::new(format!("shipping the model to {} (rank {node_rank})", node.hostname), total, Unit::Bytes);
     for h in &missing {
         let a = by_hash.get(h.as_str()).context("node asked for unknown hash")?;
-        send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
         if let Some(b) = bulk.as_mut() {
-            let mut bw = b.writer();
-            send_artifact(&mut Counted { inner: &mut bw, prog: &prog }, model_dir, a, srcs)?;
-            bw.flush()?;
+            if a.size == 0 {
+                send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
+                let mut bw = b.writer();
+                send_artifact(&mut Counted { inner: &mut bw, prog: &prog }, model_dir, a, srcs)?;
+                bw.flush()?;
+            } else {
+                let mut dw = DeferredBulkHeaderWriter {
+                    ctl: &mut s,
+                    hdr: Some((a.hash.clone(), a.size)),
+                    bw: b.writer(),
+                };
+                send_artifact(&mut Counted { inner: &mut dw, prog: &prog }, model_dir, a, srcs)?;
+                dw.flush()?;
+            }
         } else {
+            send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
             send_artifact(&mut Counted { inner: &mut s, prog: &prog }, model_dir, a, srcs)?;
         }
     }
@@ -183,12 +226,23 @@ pub(super) fn head_ship(node: &NodeInfo, node_rank: i32, offer: Offer, model_dir
                     let dprog = Progress::new(format!("shipping the drafter to {}", node.hostname), dtotal, Unit::Bytes);
                     for h in &dmissing {
                         let a = dby_hash.get(h.as_str()).context("node asked for unknown draft hash")?;
-                        send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
                         if let Some(b) = dbulk.as_mut() {
-                            let mut bw = b.writer();
-                            send_blob(&mut Counted { inner: &mut bw, prog: &dprog }, &src_dir.join(&a.logical))?;
-                            bw.flush()?;
+                            if a.size == 0 {
+                                send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
+                                let mut bw = b.writer();
+                                send_blob(&mut Counted { inner: &mut bw, prog: &dprog }, &src_dir.join(&a.logical))?;
+                                bw.flush()?;
+                            } else {
+                                let mut dw = DeferredBulkHeaderWriter {
+                                    ctl: &mut s,
+                                    hdr: Some((a.hash.clone(), a.size)),
+                                    bw: b.writer(),
+                                };
+                                send_blob(&mut Counted { inner: &mut dw, prog: &dprog }, &src_dir.join(&a.logical))?;
+                                dw.flush()?;
+                            }
                         } else {
+                            send_msg(&mut s, &Msg::BlobHeader { hash: a.hash.clone(), size: a.size })?;
                             send_blob(&mut Counted { inner: &mut s, prog: &dprog }, &src_dir.join(&a.logical))?;
                         }
                     }

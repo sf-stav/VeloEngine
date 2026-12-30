@@ -4,11 +4,11 @@
 use anyhow::{ensure, Result};
 use cudarc::driver::sys;
 
-/// Graph key: `(m_rows, split_k, is_verify_with_snap, is_tree, want_taps, state_tag)`
-pub type Glm53GraphKey = (usize, usize, bool, bool, bool, u64);
+/// Graph key: `(m_rows, split_k, is_verify_with_snap, is_tree, want_taps, use_mcta, state_tag)`
+pub type Glm53GraphKey = (usize, usize, bool, bool, bool, bool, u64);
 
-/// Multi-slot batch graph key: `(per_slot: Vec<(state_tag, r_s, split_k_s, use_snap)>, want_taps)`
-pub type Glm53BatchGraphKey = (Vec<(u64, usize, usize, bool)>, bool);
+/// Multi-slot batch graph key: `(per_slot: Vec<(state_tag, r_s, split_k_s, use_snap, use_mcta)>, want_taps)`
+pub type Glm53BatchGraphKey = (Vec<(u64, usize, usize, bool, bool)>, bool);
 
 pub struct Glm53Graphs {
     pub cache: crate::cuda_graph::GraphCache<Glm53GraphKey>,
@@ -53,6 +53,50 @@ impl Glm53Graphs {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.batch_cache.clear();
+    }
+
+    pub fn pin_all(&mut self) {
+        self.cache.pin_all();
+        self.batch_cache.pin_all();
+    }
+}
+
+fn audit_graph_edges(graph: sys::CUgraph, key_desc: &str) {
+    if !crate::opts::on(crate::opt!("glm53-graph-audit")) {
+        return;
+    }
+    type GetEdgesV2 = unsafe extern "C" fn(
+        sys::CUgraph,
+        *mut sys::CUgraphNode,
+        *mut sys::CUgraphNode,
+        *mut std::ffi::c_void,
+        *mut usize,
+    ) -> sys::CUresult;
+    static GET_EDGES_V2: std::sync::OnceLock<Option<GetEdgesV2>> = std::sync::OnceLock::new();
+    let get_edges_v2 = *GET_EDGES_V2.get_or_init(|| {
+        let sym = b"cuGraphGetEdges_v2\0";
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr() as *const libc::c_char) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, GetEdgesV2>(p) })
+        }
+    });
+    let mut n: usize = 0;
+    let mut e: usize = 0;
+    let ok_n = unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut n) }
+        == sys::CUresult::CUDA_SUCCESS;
+    let ok_e = if let Some(f) = get_edges_v2 {
+        (unsafe { f(graph, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut e) })
+            == sys::CUresult::CUDA_SUCCESS
+    } else {
+        (unsafe { sys::cuGraphGetEdges(graph, std::ptr::null_mut(), std::ptr::null_mut(), &mut e) })
+            == sys::CUresult::CUDA_SUCCESS
+    };
+    if ok_n && ok_e {
+        crate::dprintln!("[glm53-graph-audit] {key_desc}: nodes={n} edges={e}");
+    } else {
+        crate::dprintln!("[glm53-graph-audit] {key_desc}: query failed (ok_n={ok_n} ok_e={ok_e})");
     }
 }
 
@@ -106,6 +150,7 @@ where
         r1 == sys::CUresult::CUDA_SUCCESS && !graph.is_null(),
         "glm53 cuStreamEndCapture({key:?}): {r1:?}"
     );
+    audit_graph_edges(graph, &format!("{key:?}"));
     let mut exec: sys::CUgraphExec = std::ptr::null_mut();
     let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
     unsafe {

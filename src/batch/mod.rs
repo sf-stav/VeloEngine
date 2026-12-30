@@ -22,7 +22,7 @@ mod copy_span;
 mod decode;
 mod df2;
 mod dspark;
-mod gaad;
+pub mod gaad;
 mod helpers;
 mod kv_pool;
 mod lifecycle;

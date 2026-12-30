@@ -14,10 +14,12 @@ use self::scratch::{
 };
 use self::state::{Glm53SequenceState, KdaLayerState, KvMode, LayerState, MlaCache};
 use crate::glm53::gpu::weights::{
-    DenseMlpWeights, Glm53Weights, KdaWeights, LayerAttnWeights, LayerMlpWeights, LinearWeight,
-    MlaWeights, MoeExperts, MoeMlpWeights,
+    DenseMlpWeights, Glm53Weights, KdaWeights, LayerAttnWeights, LayerMlpWeights, LayerWeights,
+    LinearWeight, MlaWeights, MoeExperts, MoeMlpWeights,
 };
-use crate::glm53::gpu::{dp, Glm53Kernels, Glm53L2PacedArgs, KArgs, MAX_TREE_GLM53, MAX_VERIFY_GLM53};
+use crate::glm53::gpu::{
+    dp, Glm53KdaBatchSlot, Glm53Kernels, Glm53L2PacedArgs, KArgs, MAX_TREE_GLM53, MAX_VERIFY_GLM53,
+};
 use crate::glm53::tp::xport::Glm53Xport;
 use anyhow::{ensure, Result};
 use cudarc::driver::{sys, CudaDevice, CudaSlice, DeviceSlice};
@@ -129,6 +131,16 @@ impl Glm53Engine {
         enable_graphs: bool,
     ) -> Result<Self> {
         let kernels = Glm53Kernels::global(dev)?;
+        Self::new_with_kernels(dev, kernels, weights, xport, enable_graphs)
+    }
+
+    pub(crate) fn new_with_kernels(
+        dev: &Arc<CudaDevice>,
+        kernels: &'static Glm53Kernels,
+        weights: Glm53Weights,
+        xport: Glm53Xport,
+        enable_graphs: bool,
+    ) -> Result<Self> {
         let mut ape_ptrs_h = Vec::new();
         for lw in &weights.layers {
             if let LayerAttnWeights::Mla(mw) = &lw.attn {
@@ -220,6 +232,137 @@ impl Glm53Engine {
         run_ar()
     }
 
+    fn reduce_bf16_maybe_sp(
+        &self,
+        buf_ptr: u64,
+        sc: &Glm53Scratch,
+        m_rows: usize,
+        row_len: usize,
+        dpdl_slices: usize,
+        l2_pf: Option<&Glm53L2PacedArgs>,
+        sp_blocks: Option<&[(usize, usize)]>,
+    ) -> Result<()> {
+        if let Some(blocks) = sp_blocks {
+            if let Some(pf) = l2_pf {
+                if pf.n > 0 {
+                    let k = self.kernels;
+                    k.fork_aux()?;
+                    k.launch_l2_paced(pf, k.aux_stream)?;
+                    let ok = self.xport.sp_reduce_scatter_bf16(
+                        &self.dev, k.stream, buf_ptr, row_len, blocks,
+                    )?;
+                    k.join_aux()?;
+                    if ok {
+                        return Ok(());
+                    }
+                    anyhow::bail!("glm53 sp_reduce_scatter_bf16 failed for m={m_rows} row_len={row_len}");
+                }
+            }
+            if self.xport.sp_reduce_scatter_bf16(
+                &self.dev,
+                self.kernels.stream,
+                buf_ptr,
+                row_len,
+                blocks,
+            )? {
+                return Ok(());
+            }
+            anyhow::bail!("glm53 sp_reduce_scatter_bf16 failed for m={m_rows} row_len={row_len}");
+        }
+        self.all_reduce_bf16_paced_dpdl(buf_ptr, sc, m_rows * row_len, dpdl_slices, l2_pf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_mhc_l2_post_and_pre(
+        &self,
+        sc: &Glm53Scratch,
+        range: std::ops::Range<usize>,
+        block_out_ptr: u64,
+        add_base: u64,
+        tap_match: Option<(u64, i32, i32)>,
+        next_mhc: &crate::glm53::gpu::weights::MhcWeights,
+        next_norm: &CudaSlice<u16>,
+        sp_blocks: Option<&[(usize, usize)]>,
+    ) -> Result<()> {
+        const MHC_STRIP_M: usize = 256;
+        let k = self.kernels;
+        let cfg = &self.weights.cfg;
+        let h = cfg.hidden_size;
+        let (tap_base, tap_idx, n_taps) = tap_match.unwrap_or((0u64, -1i32, 0i32));
+        let mut off = range.start;
+        while off < range.end {
+            let sub = (range.end - off).min(MHC_STRIP_M);
+            let h_off = (off * h * 2) as u64;
+            let s_off = (off * 4 * h * 2) as u64;
+            let add_ptr = if add_base != 0 { add_base + h_off } else { 0u64 };
+            let tap_ptr = if tap_base != 0 {
+                tap_base + (off * (n_taps as usize) * h * 2) as u64
+            } else {
+                0u64
+            };
+            k.launch(
+                "glm53_mhc_post_mix_sq",
+                (sub as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.streams) + s_off)
+                    .v(block_out_ptr + h_off)
+                    .v(add_ptr)
+                    .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
+                    .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
+                    .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
+                    .v(tap_ptr)
+                    .v(sub as i32)
+                    .v(h as i32)
+                    .v(tap_idx)
+                    .v(n_taps),
+            )?;
+            k.cublas_bf16_gemm_f32_out_on(
+                k.stream,
+                dp(&sc.streams) + s_off,
+                dp(&next_mhc.fn_w),
+                dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64,
+                sub,
+                24,
+                4 * h,
+                24,
+            )?;
+            k.launch(
+                "glm53_mhc_pre_sinkhorn_from_lin_sq",
+                (sub as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.streams) + s_off)
+                    .v(dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64)
+                    .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
+                    .v(dp(&next_mhc.base_b))
+                    .v(dp(&next_mhc.scale_s))
+                    .v(dp(next_norm))
+                    .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
+                    .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
+                    .v(dp(&sc.h_norm) + h_off)
+                    .v(sub as i32)
+                    .v(h as i32)
+                    .v(cfg.hc_sinkhorn_iters as i32)
+                    .v(cfg.rms_norm_eps)
+                    .v(cfg.hc_eps),
+            )?;
+            off += sub;
+        }
+        if let Some(blocks) = sp_blocks {
+            let ok = self.xport.sp_all_gather_multi(
+                &self.dev,
+                k.stream,
+                &[(dp(&sc.h_norm), h * 2)],
+                blocks,
+            )?;
+            ensure!(ok, "glm53 sp_all_gather_multi(h_norm) failed");
+        }
+        Ok(())
+    }
+
     /// Materialize KDA rank-1 journal entries `[j_start .. j_start + n_steps)` into `state`'s `rec_s`
     /// across all `n_kda` layers in a single 0-ULP FP32 kernel launch.
     pub fn commit_kda_journal_range(
@@ -260,6 +403,90 @@ impl Glm53Engine {
     }
 
     #[inline]
+    fn uses_mcta_for_rows(&self, max_kv_len: usize, rows: usize) -> bool {
+        if rows == 0 || rows > 4 {
+            return false;
+        }
+        let has_kpool = self
+            .weights
+            .layers
+            .iter()
+            .any(|l| matches!(&l.attn, LayerAttnWeights::Mla(mw) if mw.kpool == 4));
+        max_kv_len >= if has_kpool { 32_768 } else { 8_192 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dsa_select_topk(
+        &self,
+        sc: &Glm53Scratch,
+        kvl_ptr: u64,
+        dst_idx: u64,
+        dst_cnt: u64,
+        rows: usize,
+        cand_upper: usize,
+        kpool_div: usize,
+        topk: usize,
+    ) -> Result<()> {
+        let k = self.kernels;
+        if rows <= 4 && cand_upper >= 8192 {
+            let select_k = if kpool_div == 4 { topk >> 2 } else { topk };
+            k.launch(
+                "glm53_dsa_select_mcta_stage1",
+                (16, rows as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.idx_scores))
+                    .v(kvl_ptr)
+                    .v(dp(&sc.idx_mcta_vals))
+                    .v(dp(&sc.idx_mcta_ids))
+                    .v(rows as i32)
+                    .v(sc.score_stride as i32)
+                    .v(kpool_div as i32)
+                    .v(select_k as i32),
+            )?;
+            k.launch(
+                "glm53_dsa_select_mcta_merge",
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.idx_mcta_vals))
+                    .v(dp(&sc.idx_mcta_ids))
+                    .v(kvl_ptr)
+                    .v(dst_idx)
+                    .v(dst_cnt)
+                    .v(rows as i32)
+                    .v(SEL_STRIDE as i32)
+                    .v(kpool_div as i32)
+                    .v(select_k as i32)
+                    .v(topk as i32),
+            )
+        } else {
+            let kname = if kpool_div == 4 {
+                "glm53_dsa_select_topk_kpool"
+            } else {
+                "glm53_dsa_select_topk_tokens"
+            };
+            k.launch(
+                kname,
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.idx_scores))
+                    .v(kvl_ptr)
+                    .v(dst_idx)
+                    .v(dst_cnt)
+                    .v(rows as i32)
+                    .v(sc.score_stride as i32)
+                    .v(SEL_STRIDE as i32)
+                    .v(topk as i32),
+            )
+        }
+    }
+
+    #[inline]
     fn choose_split_k(max_kv_len: usize, m: usize) -> usize {
         if m > MAX_VERIFY_GLM53 || max_kv_len < 256 {
             1
@@ -273,6 +500,7 @@ impl Glm53Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_kda_attn(
         &self,
         kw: &KdaWeights,
@@ -285,6 +513,7 @@ impl Glm53Engine {
         record_snap: bool,
         tree_mode: bool,
         l2_pf: Option<&Glm53L2PacedArgs>,
+        sp_blocks: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         let h = self.weights.cfg.hidden_size;
         // Wave 5A/6A: KDA dense buffers are sized to `MAX_M = 4096` (chunked inside `run_kda_attn_sub`
@@ -312,7 +541,7 @@ impl Glm53Engine {
         } else {
             self.run_kda_attn_sub(kw, st, kda_ord, x_in_ptr, y_out_ptr, sc, m, record_snap, tree_mode)?;
         }
-        self.all_reduce_bf16_paced(y_out_ptr, sc, m * h, l2_pf)
+        self.reduce_bf16_maybe_sp(y_out_ptr, sc, m, h, 0, l2_pf, sp_blocks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,10 +849,9 @@ impl Glm53Engine {
         }
 
         if !record_snap && m >= 64 && cfg.linear_gate_lower_bound < 0.0 && cfg.linear_gate_lower_bound >= -5.5 {
-            // Wave 6A: Single-Launch Fused Chunk-16 BF16 Tensor-Core WY KDA Prefill!
-            // Eliminates 18.2 GB/4K intermediate WY DRAM traffic across 34 KDA layers by keeping
-            // FP32 S^T[128,128] 100% in registers across all chunks and fusing Conv1d+SiLU+L2+WY16+RMSNorm.
-            if nkda_loc >= 48 {
+            // Wave 6A + Wave C: Single-Launch Fused Chunk-16 BF16 Tensor-Core WY KDA Prefill (`nkda_loc >= 16`
+            // covers TP1=64, TP2=32, AND TP4=16 -> removes 2 extra DRAM launches on TP2/TP4 too!).
+            if nkda_loc >= 16 {
                 k.launch(
                     "glm53_kda_prep_wy16_out",
                     (nkda_loc as u32, 1, 1),
@@ -817,6 +1045,59 @@ impl Glm53Engine {
                     .v(m as u32)
                     .v(c_loc as u32),
             )?;
+        } else if nkda_loc >= 24 {
+            // Wave B2: 3-in-1 single-launch fused `conv1d_silu_qkv` + `recurrent[_journal]` + `o_norm_sigmoid`
+            let use_j = record_snap && m > 1;
+            let (snap_q_ptr, snap_k_ptr, snap_v_ptr, j_sk_ptr, j_sg_ptr, j_d_ptr) = if use_j {
+                let s_off = (kda_ord * MAX_VERIFY_GLM53 * 3 * c_loc * 2) as u64;
+                let j_off = (kda_ord * KDA_JOURNAL_CAP * c_loc * 4) as u64;
+                (
+                    dp(&sc.snap_q_slab) + s_off,
+                    dp(&sc.snap_k_slab) + s_off,
+                    dp(&sc.snap_v_slab) + s_off,
+                    dp(&sc.j_sk_slab) + j_off,
+                    dp(&sc.j_sg_slab) + j_off,
+                    dp(&sc.j_delta_slab) + j_off,
+                )
+            } else {
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            };
+            k.launch(
+                "glm53_kda_conv_rec_fused",
+                (nkda_loc as u32, 1, 1),
+                (512, 1, 1),
+                65_536,
+                KArgs::new()
+                    .v(dp(&sc.kda_xq))
+                    .v(dp(&sc.kda_xk))
+                    .v(dp(&sc.kda_xv))
+                    .v(dp(&sc.kda_fb))
+                    .v(dp(&sc.kda_gb))
+                    .v(dp(&sc.kda_beta))
+                    .v(dp(&kw.q_conv1d))
+                    .v(dp(&kw.k_conv1d))
+                    .v(dp(&kw.v_conv1d))
+                    .v(dp(&kw.a_log))
+                    .v(dp(&kw.dt_bias))
+                    .v(dp(&kw.o_norm))
+                    .v(dp(&st.q_conv))
+                    .v(dp(&st.k_conv))
+                    .v(dp(&st.v_conv))
+                    .v(dp(&st.rec_s))
+                    .v(dp(&sc.kda_out))
+                    .v(snap_q_ptr)
+                    .v(snap_k_ptr)
+                    .v(snap_v_ptr)
+                    .v(j_sk_ptr)
+                    .v(j_sg_ptr)
+                    .v(j_d_ptr)
+                    .v(dp(&sc.kda_j_len_dev))
+                    .v(m as i32)
+                    .v(nkda_loc as i32)
+                    .v(cfg.linear_gate_lower_bound)
+                    .v(cfg.rms_norm_eps)
+                    .v(i32::from(use_j)),
+            )?;
         } else {
             let (snap_q_ptr, snap_k_ptr, snap_v_ptr) = if record_snap && m > 1 {
                 let off_bytes = (kda_ord * MAX_VERIFY_GLM53 * 3 * c_loc * 2) as u64;
@@ -942,6 +1223,8 @@ impl Glm53Engine {
         capturing: bool,
         tree_mode: bool,
         l2_pf: Option<&Glm53L2PacedArgs>,
+        sp_blocks: Option<&[(usize, usize)]>,
+        row_meta_off: usize,
     ) -> Result<()> {
         let k = self.kernels;
         let cfg = &self.weights.cfg;
@@ -950,9 +1233,9 @@ impl Glm53Engine {
         let nh_loc = shard.n_heads_local();
         let q_lora = cfg.q_lora_rank;
         let kv_a_stride = mw.kv_a_proj.n_out();
-        let cpos_ptr = dp(&sc.cache_pos_dev);
-        let rpos_ptr = if tree_mode { dp(&sc.rope_pos_dev) } else { cpos_ptr };
-        let kvl_ptr = dp(&sc.kv_lens_dev);
+        let cpos_ptr = dp(&sc.cache_pos_dev) + (row_meta_off * 4) as u64;
+        let rpos_ptr = if tree_mode { dp(&sc.rope_pos_dev) + (row_meta_off * 4) as u64 } else { cpos_ptr };
+        let kvl_ptr = dp(&sc.kv_lens_dev) + (row_meta_off * 4) as u64;
 
         // 1. Wave 6B Hoisted Front Projections (run ONCE across all `m` rows -> 4x fewer BF12 sweeps on TP=1!)
         k.linear_pair2_on(
@@ -1084,6 +1367,11 @@ impl Glm53Engine {
                         "glm53_dsa_wproj",
                         "glm53_dsa_kpool_gate",
                     )?;
+                    let ring_mask = mc
+                        .idx_k_cache
+                        .as_ref()
+                        .map(|b| (b.len() / 128).saturating_sub(1) as i32)
+                        .unwrap_or(i32::MAX);
                     k.launch(
                         "glm53_dsa_idx_prep_kpool_tok",
                         (m as u32, 1, 1),
@@ -1100,7 +1388,8 @@ impl Glm53Engine {
                             .v(gate_cache_ptr)
                             .v(cpos_ptr)
                             .v(m as i32)
-                            .v(1e-6f32),
+                            .v(1e-6f32)
+                            .v(ring_mask),
                     )?;
                     if !tree_mode {
                         let max_touched_pools = (m + 7) / 4 + 1;
@@ -1115,7 +1404,8 @@ impl Glm53Engine {
                                 .v(dp(ape))
                                 .v(pool_cache_ptr)
                                 .v(cpos_ptr)
-                                .v(m as i32),
+                                .v(m as i32)
+                                .v(ring_mask),
                         )?;
                     }
                 } else {
@@ -1298,6 +1588,11 @@ impl Glm53Engine {
                                 .v(sc.score_stride as i32)
                                 .v(4i32),
                         )?;
+                        let ring_mask = mc
+                            .idx_k_cache
+                            .as_ref()
+                            .map(|b| (b.len() / 128).saturating_sub(1) as i32)
+                            .unwrap_or(i32::MAX);
                         k.launch(
                             "glm53_dsa_select_topk_kpool_tree",
                             (sub as u32, 1, 1),
@@ -1318,7 +1613,8 @@ impl Glm53Engine {
                                 .v(sub as i32)
                                 .v(sc.score_stride as i32)
                                 .v(SEL_STRIDE as i32)
-                                .v(cfg.index_topk as i32),
+                                .v(cfg.index_topk as i32)
+                                .v(ring_mask),
                         )?;
                         if record_hidraft && row_off == 0 && sub <= MAX_VERIFY_GLM53 {
                             k.launch(
@@ -1353,20 +1649,15 @@ impl Glm53Engine {
                                 .v(sc.score_stride as i32)
                                 .v(4i32),
                         )?;
-                        k.launch(
-                            "glm53_dsa_select_topk_kpool",
-                            (sub as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            KArgs::new()
-                                .v(dp(&sc.idx_scores))
-                                .v(sub_kvl_ptr)
-                                .v(dst_idx)
-                                .v(dst_cnt)
-                                .v(sub as i32)
-                                .v(sc.score_stride as i32)
-                                .v(SEL_STRIDE as i32)
-                                .v(cfg.index_topk as i32),
+                        self.launch_dsa_select_topk(
+                            sc,
+                            sub_kvl_ptr,
+                            dst_idx,
+                            dst_cnt,
+                            sub,
+                            n_pools_upper,
+                            4,
+                            cfg.index_topk,
                         )?;
                         if record_hidraft && row_off == 0 && sub <= MAX_VERIFY_GLM53 {
                             k.launch(
@@ -1461,20 +1752,15 @@ impl Glm53Engine {
                                     .v(cfg.index_topk as i32),
                             )?;
                         } else {
-                            k.launch(
-                                "glm53_dsa_select_topk_tokens",
-                                (sub as u32, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                KArgs::new()
-                                    .v(dp(&sc.idx_scores))
-                                    .v(sub_kvl_ptr)
-                                    .v(dp(&sc.sel_indices))
-                                    .v(dp(&sc.sel_counts))
-                                    .v(sub as i32)
-                                    .v(sc.score_stride as i32)
-                                    .v(SEL_STRIDE as i32)
-                                    .v(cfg.index_topk as i32),
+                            self.launch_dsa_select_topk(
+                                sc,
+                                sub_kvl_ptr,
+                                dp(&sc.sel_indices),
+                                dp(&sc.sel_counts),
+                                sub,
+                                cand_upper,
+                                1,
+                                cfg.index_topk,
                             )?;
                         }
                         if record_hidraft && row_off == 0 && sub <= MAX_VERIFY_GLM53 {
@@ -1850,7 +2136,7 @@ impl Glm53Engine {
 
         // 5. Hoisted O_proj (ONCE across all `m` rows -> 4x fewer BF12 sweeps on TP=1!)
         k.linear_forward(&mw.o_proj, dp(&sc.mla_v_out), y_out_ptr, dp(&sc.a_h128), dp(&sc.c_raw), m, "glm53_mla_o")?;
-        self.all_reduce_bf16_paced(y_out_ptr, sc, m * h, l2_pf)
+        self.reduce_bf16_maybe_sp(y_out_ptr, sc, m, h, 0, l2_pf, sp_blocks)
     }
 
     fn run_dense_mlp(
@@ -1918,6 +2204,99 @@ impl Glm53Engine {
         k.linear_forward_on(on_stream, &dw.down_proj, dp(&sc.dense_swi), y_out_ptr, a_ptr, c_ptr, m, "glm53_mlp_down")
     }
 
+    /// Pre-attention async lookahead prefetch for tiered MoE (`moe_tier.lookahead_enabled()`):
+    /// predicts layer `l`'s active experts from the pre-attention residual (`post_attn_norm` +
+    /// `router_gate` + `glm53_moe_router_topk`) into `sc.block_out` (dead until attention writes
+    /// it), letting host/NVMe prefetch overlap cleanly with KDA/MLA attention inside CUDA graphs!
+    fn maybe_launch_tier_lookahead(
+        &self,
+        lw: &LayerWeights,
+        sc: &Glm53Scratch,
+        x_resid_ptr: u64,
+        m: usize,
+    ) -> Result<()> {
+        if m == 0 || m > MAX_VERIFY_GLM53 {
+            return Ok(());
+        }
+        let LayerMlpWeights::Moe(mw) = &lw.mlp else {
+            return Ok(());
+        };
+        let MoeExperts::Tfq5 {
+            tier_layer: Some(tier_pos),
+            e0,
+            e1,
+            ..
+        } = &mw.bank
+        else {
+            return Ok(());
+        };
+        let Some(mgr) = self.weights.moe_tier.as_ref() else {
+            return Ok(());
+        };
+        if !mgr.uses_doorbell() || !mgr.lookahead_enabled() {
+            return Ok(());
+        }
+        let e_local = (*e1 - *e0).max(0) as u32;
+        if e_local == 0 {
+            return Ok(());
+        }
+        let k = self.kernels;
+        let cfg = &self.weights.cfg;
+        let h = cfg.hidden_size;
+        let topk = cfg.num_experts_per_tok;
+        k.launch(
+            "glm53_rmsnorm_bf16",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(x_resid_ptr)
+                .v(dp(&lw.post_attn_norm))
+                .v(dp(&sc.block_out))
+                .v(m as i32)
+                .v(h as i32)
+                .v(cfg.rms_norm_eps),
+        )?;
+        k.linear_forward(
+            &mw.router_gate,
+            dp(&sc.block_out),
+            dp(&sc.router_logits),
+            dp(&sc.a_h128),
+            dp(&sc.c_raw),
+            m,
+            "glm53_lookahead_router",
+        )?;
+        k.launch(
+            "glm53_moe_router_topk",
+            (m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&sc.router_logits))
+                .v(dp(&mw.router_bias))
+                .v(0u64)
+                .v(dp(&sc.topk_ids))
+                .v(dp(&sc.topk_w))
+                .v(m as i32)
+                .v(cfg.n_routed_experts as i32)
+                .v(topk as i32)
+                .v(cfg.routed_scaling_factor),
+        )?;
+        k.launch(
+            "glm53_tfq5_tier_prefetch",
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(mgr.doorbell_dev_ptr())
+                .v(dp(&sc.topk_ids))
+                .v((m * topk) as i32)
+                .v(*tier_pos as u32)
+                .v(*e0 as i32)
+                .v(e_local),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_moe_mlp(
         &self,
@@ -1928,6 +2307,7 @@ impl Glm53Engine {
         m: usize,
         defer_shared_add: bool,
         l2_pf: Option<&Glm53L2PacedArgs>,
+        sp_blocks: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         let k = self.kernels;
         let cfg = &self.weights.cfg;
@@ -2008,7 +2388,10 @@ impl Glm53Engine {
                 let e1_eff = *e1 as i32;
                 let tier_ctx = tier_layer.and_then(|tp| self.weights.moe_tier.as_ref().map(|mgr| (tp, mgr)));
 
-                if m <= MAX_VERIFY_GLM53 || crate::numerics::numerics_bitwise() {
+                if m <= MAX_VERIFY_GLM53
+                    || crate::numerics::numerics_bitwise()
+                    || crate::tfq5::tfq5_prefill_mode() == crate::tfq5::Tfq5PrefillMode::Fp16
+                {
                     let (w1_ptr, w3_ptr, w2_ptr) = if let Some((_, mgr)) = tier_ctx {
                         let base = mgr.l1_base_ptr();
                         (base, base, base)
@@ -2031,16 +2414,23 @@ impl Glm53Engine {
                         } else {
                             dp(&sc.shared_out) + (r0 * h * 2) as u64
                         };
-                        let grid_tiles_prep = max_t_c.min(if cm <= 2 { 16 } else { 48 });
+                        let sm = k.sm_count;
+                        let grid_tiles_prep = max_t_c.min(if cm <= 2 { 16.min(sm) } else { sm });
                         let grid_tiles_w13 = max_t_c.min(if cm <= 2 {
-                            16
+                            16.min(sm)
                         } else if cm <= 8 {
-                            48
+                            sm
                         } else {
-                            64
+                            sm * 2
                         });
-                        let grid_tiles_swi = max_t_c.min(if cm <= 2 { 16 } else { 64 });
-                        let grid_tiles_w2 = max_t_c.min(if cm <= 2 { 8 } else { 16 });
+                        let grid_tiles_swi = max_t_c.min(if cm <= 2 { 16.min(sm) } else { sm * 2 });
+                        let grid_tiles_w2 = max_t_c.min(if cm <= 2 {
+                            8.min(sm)
+                        } else if cm <= 8 {
+                            16.min(sm)
+                        } else {
+                            sm
+                        });
 
                         k.launch(
                             "glm53_tfq5_moe_plan_dec",
@@ -2701,6 +3091,9 @@ impl Glm53Engine {
                 }
             }
             MoeExperts::Exl3 {
+                i_local,
+                e0,
+                e1,
                 expert_bits,
                 expert_cb,
                 w1_tr_ptrs,
@@ -2714,6 +3107,9 @@ impl Glm53Engine {
                 svh2_ptrs,
                 ..
             } => {
+                let i_loc = *i_local;
+                let e_lo = *e0;
+                let e_hi = *e1;
                 let cb = expert_cb.kernel_id();
                 k.launch(
                     "glm53_exl3_moe_prep_w13",
@@ -2730,14 +3126,14 @@ impl Glm53Engine {
                         .v(m as i32)
                         .v(topk as i32)
                         .v(h as i32)
-                        .v(shard.e0 as i32)
-                        .v(shard.e1 as i32),
+                        .v(e_lo as i32)
+                        .v(e_hi as i32),
                 )?;
 
                 if m == 1 {
                     k.launch(
                         "glm53_exl3_moe_w13_proj",
-                        ((i_moe / 16) as u32, total_pairs as u32, 2),
+                        ((i_loc / 16) as u32, total_pairs as u32, 2),
                         (128, 1, 1),
                         0,
                         KArgs::new()
@@ -2749,16 +3145,16 @@ impl Glm53Engine {
                             .v(dp(&sc.moe_g_raw))
                             .v(dp(&sc.moe_u_raw))
                             .v(total_pairs as i32)
-                            .v(i_moe as i32)
+                            .v(i_loc as i32)
                             .v(h as i32)
-                            .v(shard.e0 as i32)
-                            .v(shard.e1 as i32)
+                            .v(e_lo as i32)
+                            .v(e_hi as i32)
                             .v(*expert_bits as i32)
                             .v(cb),
                     )?;
                     k.launch(
                         "glm53_exl3_moe_swiglu_prep_w2",
-                        ((i_moe / 128) as u32, total_pairs as u32, 1),
+                        ((i_loc / 128) as u32, total_pairs as u32, 1),
                         (32, 1, 1),
                         0,
                         KArgs::new()
@@ -2770,9 +3166,9 @@ impl Glm53Engine {
                             .v(dp(suh2_ptrs))
                             .v(dp(&sc.moe_mid_h128))
                             .v(total_pairs as i32)
-                            .v(i_moe as i32)
-                            .v(shard.e0 as i32)
-                            .v(shard.e1 as i32)
+                            .v(i_loc as i32)
+                            .v(e_lo as i32)
+                            .v(e_hi as i32)
                             .v(cfg.swiglu_limit),
                     )?;
                     k.launch(
@@ -2787,9 +3183,9 @@ impl Glm53Engine {
                             .v(dp(&sc.moe_w2_raw))
                             .v(total_pairs as i32)
                             .v(h as i32)
-                            .v(i_moe as i32)
-                            .v(shard.e0 as i32)
-                            .v(shard.e1 as i32)
+                            .v(i_loc as i32)
+                            .v(e_lo as i32)
+                            .v(e_hi as i32)
                             .v(*expert_bits as i32)
                             .v(cb),
                     )?;
@@ -2808,14 +3204,14 @@ impl Glm53Engine {
                             .v(dp(&sc.moe_tile_len))
                             .v(dp(&sc.moe_ntiles))
                             .v(total_pairs as i32)
-                            .v(shard.e0 as i32)
-                            .v(shard.e1 as i32)
+                            .v(e_lo as i32)
+                            .v(e_hi as i32)
                             .v(max_tiles as i32),
                     )?;
-                    if *expert_bits == 4 && i_moe % 128 == 0 && h % 128 == 0 {
+                    if matches!(*expert_bits, 2 | 3 | 4 | 6) && i_loc % 128 == 0 && h % 128 == 0 {
                         k.launch(
-                            "glm53_exl3_moe_w13_grouped_k4",
-                            ((i_moe / 128) as u32, max_tiles as u32, 2),
+                            "glm53_exl3_moe_w13_grouped_fast",
+                            ((i_loc / 128) as u32, max_tiles as u32, 2),
                             (256, 1, 1),
                             0,
                             KArgs::new()
@@ -2830,14 +3226,15 @@ impl Glm53Engine {
                                 .v(dp(&sc.moe_a3))
                                 .v(dp(&sc.moe_g_raw))
                                 .v(dp(&sc.moe_u_raw))
-                                .v(i_moe as i32)
+                                .v(i_loc as i32)
                                 .v(h as i32)
+                                .v(*expert_bits as i32)
                                 .v(cb),
                         )?;
                     } else {
                         k.launch(
                             "glm53_exl3_moe_w13_grouped",
-                            ((i_moe / 16) as u32, max_tiles as u32, 2),
+                            ((i_loc / 16) as u32, max_tiles as u32, 2),
                             (128, 1, 1),
                             0,
                             KArgs::new()
@@ -2852,7 +3249,7 @@ impl Glm53Engine {
                                 .v(dp(&sc.moe_a3))
                                 .v(dp(&sc.moe_g_raw))
                                 .v(dp(&sc.moe_u_raw))
-                                .v(i_moe as i32)
+                                .v(i_loc as i32)
                                 .v(h as i32)
                                 .v(*expert_bits as i32)
                                 .v(cb),
@@ -2860,7 +3257,7 @@ impl Glm53Engine {
                     }
                     k.launch(
                         "glm53_exl3_moe_swiglu_prep_w2",
-                        ((i_moe / 128) as u32, total_pairs as u32, 1),
+                        ((i_loc / 128) as u32, total_pairs as u32, 1),
                         (32, 1, 1),
                         0,
                         KArgs::new()
@@ -2872,14 +3269,14 @@ impl Glm53Engine {
                             .v(dp(suh2_ptrs))
                             .v(dp(&sc.moe_mid_h128))
                             .v(total_pairs as i32)
-                            .v(i_moe as i32)
-                            .v(shard.e0 as i32)
-                            .v(shard.e1 as i32)
+                            .v(i_loc as i32)
+                            .v(e_lo as i32)
+                            .v(e_hi as i32)
                             .v(cfg.swiglu_limit),
                     )?;
-                    if *expert_bits == 4 && i_moe % 128 == 0 && h % 128 == 0 {
+                    if matches!(*expert_bits, 2 | 3 | 4 | 6) && i_loc % 128 == 0 && h % 128 == 0 {
                         k.launch(
-                            "glm53_exl3_moe_w2_grouped_k4",
+                            "glm53_exl3_moe_w2_grouped_fast",
                             ((h / 128) as u32, max_tiles as u32, 1),
                             (256, 1, 1),
                             0,
@@ -2893,7 +3290,8 @@ impl Glm53Engine {
                                 .v(dp(&sc.moe_mid_h128))
                                 .v(dp(&sc.moe_w2_raw))
                                 .v(h as i32)
-                                .v(i_moe as i32)
+                                .v(i_loc as i32)
+                                .v(*expert_bits as i32)
                                 .v(cb),
                         )?;
                     } else {
@@ -2912,7 +3310,7 @@ impl Glm53Engine {
                                 .v(dp(&sc.moe_mid_h128))
                                 .v(dp(&sc.moe_w2_raw))
                                 .v(h as i32)
-                                .v(i_moe as i32)
+                                .v(i_loc as i32)
                                 .v(*expert_bits as i32)
                                 .v(cb),
                         )?;
@@ -2935,13 +3333,126 @@ impl Glm53Engine {
                         .v(m as i32)
                         .v(topk as i32)
                         .v(h as i32)
-                        .v(shard.e0 as i32)
-                        .v(shard.e1 as i32),
+                        .v(e_lo as i32)
+                        .v(e_hi as i32),
+                )?;
+            }
+            MoeExperts::Fp8B32 {
+                i_local,
+                e0,
+                e1,
+                w1_ptrs,
+                sc1_ptrs,
+                w3_ptrs,
+                sc3_ptrs,
+                w2_ptrs,
+                sc2_ptrs,
+                ..
+            } => {
+                let i_loc = *i_local;
+                let e_lo = *e0;
+                let e_hi = *e1;
+                let max_tiles = total_pairs;
+                k.launch(
+                    "glm53_exl3_moe_plan",
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.topk_ids))
+                        .v(dp(&sc.moe_sorted_pairs))
+                        .v(dp(&sc.moe_tile_loc))
+                        .v(dp(&sc.moe_tile_start))
+                        .v(dp(&sc.moe_tile_len))
+                        .v(dp(&sc.moe_ntiles))
+                        .v(total_pairs as i32)
+                        .v(e_lo as i32)
+                        .v(e_hi as i32)
+                        .v(max_tiles as i32),
+                )?;
+                let nt_w13 = (i_loc + 15) / 16;
+                k.launch(
+                    "glm53_fp8_b32_moe_w13_grouped",
+                    (nt_w13 as u32, max_tiles as u32, 2),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(w1_ptrs))
+                        .v(dp(sc1_ptrs))
+                        .v(dp(w3_ptrs))
+                        .v(dp(sc3_ptrs))
+                        .v(dp(&sc.moe_sorted_pairs))
+                        .v(dp(&sc.moe_tile_loc))
+                        .v(dp(&sc.moe_tile_start))
+                        .v(dp(&sc.moe_tile_len))
+                        .v(dp(&sc.moe_ntiles))
+                        .v(x_in_ptr)
+                        .v(dp(&sc.moe_g_raw))
+                        .v(dp(&sc.moe_u_raw))
+                        .v(topk as i32)
+                        .v(i_loc as i32)
+                        .v(h as i32)
+                        .v(nt_w13 as i32),
+                )?;
+                k.launch(
+                    "glm53_fp8_b32_moe_swiglu",
+                    (((i_loc + 255) / 256) as u32, total_pairs as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.moe_g_raw))
+                        .v(dp(&sc.moe_u_raw))
+                        .v(dp(&sc.moe_mid_h128))
+                        .v(total_pairs as i32)
+                        .v(i_loc as i32)
+                        .v(cfg.swiglu_limit),
+                )?;
+                let nt_w2 = (h + 15) / 16;
+                k.launch(
+                    "glm53_fp8_b32_moe_w2_grouped",
+                    (nt_w2 as u32, max_tiles as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(w2_ptrs))
+                        .v(dp(sc2_ptrs))
+                        .v(dp(&sc.moe_sorted_pairs))
+                        .v(dp(&sc.moe_tile_loc))
+                        .v(dp(&sc.moe_tile_start))
+                        .v(dp(&sc.moe_tile_len))
+                        .v(dp(&sc.moe_ntiles))
+                        .v(dp(&sc.moe_mid_h128))
+                        .v(dp(&sc.moe_w2_raw))
+                        .v(h as i32)
+                        .v(i_loc as i32)
+                        .v(nt_w2 as i32),
+                )?;
+                k.join_aux()?;
+                k.launch(
+                    "glm53_fp8_b32_moe_post_reduce_bf16",
+                    (((h + 255) / 256) as u32, m as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.moe_w2_raw))
+                        .v(dp(&sc.topk_ids))
+                        .v(dp(&sc.topk_w))
+                        .v(dp(&sc.shared_out))
+                        .v(y_out_ptr)
+                        .v(m as i32)
+                        .v(topk as i32)
+                        .v(h as i32)
+                        .v(e_lo as i32)
+                        .v(e_hi as i32),
                 )?;
             }
         }
-        // One single combined all-reduce across BOTH TP-sharded shared_experts AND routed experts!
-        self.all_reduce_bf16_paced_dpdl(y_out_ptr, sc, m * h, moe_dpdl_slices, l2_pf)
+        // One single combined reduction across BOTH TP-sharded shared_experts AND routed experts!
+        if sp_blocks.is_some() {
+            self.reduce_bf16_maybe_sp(y_out_ptr, sc, m, h, 0, l2_pf, sp_blocks)
+        } else {
+            self.all_reduce_bf16_paced_dpdl(y_out_ptr, sc, m * h, moe_dpdl_slices, l2_pf)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2964,6 +3475,35 @@ impl Glm53Engine {
         let h = cfg.hidden_size;
         let use_mhc_l2_strips = cfg.mhc && m > MAX_VERIFY_GLM53 && (h & 7) == 0 && h <= 4096;
         const MHC_STRIP_M: usize = 256; // 256 rows x 32 KiB streams = 8 MiB << 24 MiB GB10 L2!
+        let world = self.weights.shard.world;
+        let sp_enabled = !matches!(
+            crate::opts::lookup("tp-seq-parallel")
+                .and_then(crate::opts::get)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("off" | "0" | "false" | "no")
+        );
+        let sp_blocks_vec: Vec<(usize, usize)> = if sp_enabled
+            && use_mhc_l2_strips
+            && !capturing
+            && world >= 2
+            && m >= 64 * world
+            && (world >= 3 || m % world == 0)
+            && self.xport.supports_sp()
+        {
+            (0..world)
+                .map(|r| crate::glm53::tp::shard::balanced_range(m, world, r))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sp_blocks = (!sp_blocks_vec.is_empty()).then_some(sp_blocks_vec.as_slice());
+        let sp_range = if let Some(b) = sp_blocks {
+            let r = self.weights.shard.rank;
+            b[r].0..b[r].1
+        } else {
+            0..m
+        };
 
         let last_mla_layer = cfg
             .attn_kinds
@@ -3184,11 +3724,13 @@ impl Glm53Engine {
 
             if let Some(t0) = t_s0 { t_mhc += sync_ms(k, t0)?; }
             let t_s1 = if pf_prof { Some(std::time::Instant::now()) } else { None };
+            let x_resid_ptr = if cfg.mhc { dp(&sc.mhc_collapsed) } else { dp(&sc.h_cur) };
+            self.maybe_launch_tier_lookahead(lw, sc, x_resid_ptr, m)?;
             let save_for_mtp = !tree_mode && cfg.index_share_for_mtp_iteration && Some(l) == last_mla_layer;
             let record_hidraft = crate::hidraft::enabled() && Some(l) == mid_mla_layer && m <= MAX_VERIFY_GLM53;
             match (&lw.attn, &state.layers[l]) {
                 (LayerAttnWeights::Kda(kw), LayerState::Kda { kda_ord, st }) => {
-                    self.run_kda_attn(kw, st, *kda_ord, dp(&sc.h_norm), dp(&sc.block_out), sc, m, record_snap, tree_mode, attn_pf.as_ref())?;
+                    self.run_kda_attn(kw, st, *kda_ord, dp(&sc.h_norm), dp(&sc.block_out), sc, m, record_snap, tree_mode, attn_pf.as_ref(), sp_blocks)?;
                     if let Some(t0) = t_s1 { t_kda += sync_ms(k, t0)?; }
                 }
                 (LayerAttnWeights::Mla(mw), LayerState::Mla(mc)) => {
@@ -3207,6 +3749,8 @@ impl Glm53Engine {
                         capturing,
                         tree_mode,
                         attn_pf.as_ref(),
+                        sp_blocks,
+                        0,
                     )?;
                     if let Some(t0) = t_s1 { t_mla += sync_ms(k, t0)?; }
                 }
@@ -3216,62 +3760,16 @@ impl Glm53Engine {
             let t_s2 = if pf_prof { Some(std::time::Instant::now()) } else { None };
             if use_mhc_l2_strips {
                 let mf = lw.mhc_ffn.as_ref().expect("mhc_ffn");
-                let mut off = 0usize;
-                while off < m {
-                    let sub = (m - off).min(MHC_STRIP_M);
-                    let h_off = (off * h * 2) as u64;
-                    let s_off = (off * 4 * h * 2) as u64;
-                    k.launch(
-                        "glm53_mhc_post_mix_sq",
-                        (sub as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&sc.streams) + s_off)
-                            .v(dp(&sc.block_out) + h_off)
-                            .v(0u64)
-                            .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
-                            .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
-                            .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
-                            .v(0u64)
-                            .v(sub as i32)
-                            .v(h as i32)
-                            .v(-1i32)
-                            .v(0i32),
-                    )?;
-                    k.cublas_bf16_gemm_f32_out_on(
-                        k.stream,
-                        dp(&sc.streams) + s_off,
-                        dp(&mf.fn_w),
-                        dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64,
-                        sub,
-                        24,
-                        4 * h,
-                        24,
-                    )?;
-                    k.launch(
-                        "glm53_mhc_pre_sinkhorn_from_lin_sq",
-                        (sub as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&sc.streams) + s_off)
-                            .v(dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64)
-                            .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
-                            .v(dp(&mf.base_b))
-                            .v(dp(&mf.scale_s))
-                            .v(dp(&lw.post_attn_norm))
-                            .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
-                            .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
-                            .v(dp(&sc.h_norm) + h_off)
-                            .v(sub as i32)
-                            .v(h as i32)
-                            .v(cfg.hc_sinkhorn_iters as i32)
-                            .v(cfg.rms_norm_eps)
-                            .v(cfg.hc_eps),
-                    )?;
-                    off += sub;
-                }
+                self.run_mhc_l2_post_and_pre(
+                    sc,
+                    sp_range.clone(),
+                    dp(&sc.block_out),
+                    0,
+                    None,
+                    mf,
+                    &lw.post_attn_norm,
+                    sp_blocks,
+                )?;
             } else if cfg.mhc {
                 let pm_tot = if (h & 7) == 0 { m * (h >> 3) } else { m * h };
                 k.launch(
@@ -3366,11 +3864,11 @@ impl Glm53Engine {
             match &lw.mlp {
                 LayerMlpWeights::Dense(dw) => {
                     self.run_dense_mlp(dw, dp(&sc.h_norm), dp(&sc.block_out), sc, m, k.stream)?;
-                    self.all_reduce_bf16_paced(dp(&sc.block_out), sc, m * h, mlp_pf.as_ref())?;
+                    self.reduce_bf16_maybe_sp(dp(&sc.block_out), sc, m, h, 0, mlp_pf.as_ref(), sp_blocks)?;
                     if let Some(t0) = t_s3 { t_dmlp += sync_ms(k, t0)?; }
                 }
                 LayerMlpWeights::Moe(mw) => {
-                    self.run_moe_mlp(mw, dp(&sc.h_norm), dp(&sc.block_out), sc, m, defer_shared_add, mlp_pf.as_ref())?;
+                    self.run_moe_mlp(mw, dp(&sc.h_norm), dp(&sc.block_out), sc, m, defer_shared_add, mlp_pf.as_ref(), sp_blocks)?;
                     if let Some(t0) = t_s3 { t_moe += sync_ms(k, t0)?; }
                 }
             }
@@ -3384,87 +3882,45 @@ impl Glm53Engine {
             });
             if use_mhc_l2_strips {
                 let add_base = if defer_shared_add { dp(&sc.shared_out) } else { 0u64 };
-                let (tap_base, tap_idx, n_taps) = tap_match.unwrap_or((0u64, -1i32, 0i32));
                 if l + 1 < n_layers {
                     let nl = &self.weights.layers[l + 1];
                     let ma_next = nl.mhc_attn.as_ref().expect("mhc_attn");
-                    let mut off = 0usize;
-                    while off < m {
-                        let sub = (m - off).min(MHC_STRIP_M);
-                        let h_off = (off * h * 2) as u64;
-                        let s_off = (off * 4 * h * 2) as u64;
-                        let add_ptr = if add_base != 0 { add_base + h_off } else { 0u64 };
-                        let tap_ptr = if tap_base != 0 {
-                            tap_base + (off * (n_taps as usize) * h * 2) as u64
-                        } else {
-                            0u64
-                        };
-                        k.launch(
-                            "glm53_mhc_post_mix_sq",
-                            (sub as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            KArgs::new()
-                                .v(dp(&sc.streams) + s_off)
-                                .v(dp(&sc.block_out) + h_off)
-                                .v(add_ptr)
-                                .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
-                                .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
-                                .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
-                                .v(tap_ptr)
-                                .v(sub as i32)
-                                .v(h as i32)
-                                .v(tap_idx)
-                                .v(n_taps),
-                        )?;
-                        k.cublas_bf16_gemm_f32_out_on(
-                            k.stream,
-                            dp(&sc.streams) + s_off,
-                            dp(&ma_next.fn_w),
-                            dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64,
-                            sub,
-                            24,
-                            4 * h,
-                            24,
-                        )?;
-                        k.launch(
-                            "glm53_mhc_pre_sinkhorn_from_lin_sq",
-                            (sub as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            KArgs::new()
-                                .v(dp(&sc.streams) + s_off)
-                                .v(dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64)
-                                .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
-                                .v(dp(&ma_next.base_b))
-                                .v(dp(&ma_next.scale_s))
-                                .v(dp(&nl.input_norm))
-                                .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
-                                .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
-                                .v(dp(&sc.h_norm) + h_off)
-                                .v(sub as i32)
-                                .v(h as i32)
-                                .v(cfg.hc_sinkhorn_iters as i32)
-                                .v(cfg.rms_norm_eps)
-                                .v(cfg.hc_eps),
-                        )?;
-                        off += sub;
-                    }
+                    self.run_mhc_l2_post_and_pre(
+                        sc,
+                        sp_range.clone(),
+                        dp(&sc.block_out),
+                        add_base,
+                        tap_match,
+                        ma_next,
+                        &nl.input_norm,
+                        sp_blocks,
+                    )?;
                 } else {
+                    let (tap_base, tap_idx, n_taps) = tap_match.unwrap_or((0u64, -1i32, 0i32));
+                    let sp_m = sp_range.end - sp_range.start;
+                    let r0 = sp_range.start;
+                    let s_off = (r0 * 4 * h * 2) as u64;
+                    let h_off = (r0 * h * 2) as u64;
+                    let add_ptr = if add_base != 0 { add_base + h_off } else { 0u64 };
+                    let tap_ptr = if tap_base != 0 {
+                        tap_base + (r0 * (n_taps as usize) * h * 2) as u64
+                    } else {
+                        0u64
+                    };
                     k.launch(
                         "glm53_mhc_post_mix_sq",
-                        (m as u32, 1, 1),
+                        (sp_m as u32, 1, 1),
                         (256, 1, 1),
                         0,
                         KArgs::new()
-                            .v(dp(&sc.streams))
-                            .v(dp(&sc.block_out))
-                            .v(add_base)
-                            .v(dp(&sc.mhc_post))
-                            .v(dp(&sc.mhc_comb))
+                            .v(dp(&sc.streams) + s_off)
+                            .v(dp(&sc.block_out) + h_off)
+                            .v(add_ptr)
+                            .v(dp(&sc.mhc_post) + (r0 * 4 * 4) as u64)
+                            .v(dp(&sc.mhc_comb) + (r0 * 16 * 4) as u64)
                             .v(0u64)
-                            .v(tap_base)
-                            .v(m as i32)
+                            .v(tap_ptr)
+                            .v(sp_m as i32)
                             .v(h as i32)
                             .v(tap_idx)
                             .v(n_taps),
@@ -3539,9 +3995,26 @@ impl Glm53Engine {
         // Wave 6B (`fill_nologits`): skip final collapse + RMSNorm on non-final prefill chunks,
         // and collapse/norm ONLY the final row (`m - 1`) on final prefill chunks!
         if !compute_final_norm {
+            if let Some(blocks) = sp_blocks {
+                if let Some(tr) = taps {
+                    let ok = self.xport.sp_all_gather_multi(
+                        &self.dev,
+                        k.stream,
+                        &[(tr.dst_ptr, tr.layer_ids.len() * h * 2)],
+                        blocks,
+                    )?;
+                    ensure!(ok, "glm53 sp_all_gather_multi(taps) failed");
+                }
+            }
             return Ok(());
         }
-        let (fn_off, fn_m) = if final_norm_last_row_only && m > 1 { (m - 1, 1usize) } else { (0usize, m) };
+        let (fn_off, fn_m) = if let Some(_) = sp_blocks {
+            (sp_range.start, sp_range.end - sp_range.start)
+        } else if final_norm_last_row_only && m > 1 {
+            (m - 1, 1usize)
+        } else {
+            (0usize, m)
+        };
         if cfg.mhc {
             let tot = fn_m * h;
             k.launch(
@@ -3570,7 +4043,16 @@ impl Glm53Engine {
                 .v(fn_m as i32)
                 .v(h as i32)
                 .v(cfg.rms_norm_eps),
-        )
+        )?;
+        if let Some(blocks) = sp_blocks {
+            let mut gbufs = vec![(dp(&sc.h_prev), h * 2)];
+            if let Some(tr) = taps {
+                gbufs.push((tr.dst_ptr, tr.layer_ids.len() * h * 2));
+            }
+            let ok = self.xport.sp_all_gather_multi(&self.dev, k.stream, &gbufs, blocks)?;
+            ensure!(ok, "glm53 sp_all_gather_multi(final) failed");
+        }
+        Ok(())
     }
 
     /// Run one prefill chunk (`1 <= m <= MAX_M`, up to 64 rows), optionally splicing rank-0 vision
@@ -3585,11 +4067,13 @@ impl Glm53Engine {
         vis_pos_map: Option<&[i32]>,
         compute_last_logits: bool,
         taps: Option<TapRequest<'_>>,
+        prime_mtp: bool,
     ) -> Result<()> {
         let m = tok_ids.len();
         ensure!(m > 0 && m <= MAX_M, "prefill_chunk m={m} out of 1..={MAX_M}");
         ensure!(state.seq_len + m <= state.max_seq_len, "prefill exceeds max_seq_len {}", state.max_seq_len);
         self.xport.check("prefill_chunk:pre")?;
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, false);
         self.flush_kda_journal(state, sc)?;
         // Sync before mutating mapped `tok_ids/cache_pos/kv_lens` across back-to-back prefill chunks!
         self.kernels.sync()?;
@@ -3666,7 +4150,21 @@ impl Glm53Engine {
         }
         self.all_reduce_bf16(dp(&sc.h_cur), sc, m * h)?;
 
-        self.run_backbone(state, sc, m, p0 + m, 1, false, false, false, taps, compute_last_logits, true)?;
+        let do_prime_mtp = prime_mtp && self.weights.mtp.is_some() && state.mtp_mla.is_some();
+        let need_final_norm = compute_last_logits || do_prime_mtp;
+        self.run_backbone(
+            state,
+            sc,
+            m,
+            p0 + m,
+            1,
+            false,
+            false,
+            false,
+            taps,
+            need_final_norm,
+            !do_prime_mtp,
+        )?;
         if compute_last_logits {
             let last_h_ptr = dp(&sc.h_prev) + ((m - 1) * h * 2) as u64;
             k.linear_forward(
@@ -3678,14 +4176,796 @@ impl Glm53Engine {
                 1,
                 "glm53_lm_head",
             )?;
-            // Place the last prompt row's post-norm hidden state into row 0 of `sc.h_prev` so
-            // head and all TP workers read the exact same `dp(&sc.h_prev)` pointer for MTP warmup!
-            if m > 1 {
+            if !do_prime_mtp && m > 1 {
+                // Place the last prompt row's post-norm hidden state into row 0 of `sc.h_prev` so
+                // head and all TP workers read the exact same `dp(&sc.h_prev)` pointer for MTP warmup!
                 k.dtod_async(dp(&sc.h_prev), last_h_ptr, h * 2)?;
             }
         }
+        if do_prime_mtp {
+            self.prime_mtp_from_prefill(state, sc, p0, tok_ids)?;
+        }
         self.xport.check("prefill_chunk:post")?;
         state.seq_len += m;
+        Ok(())
+    }
+
+    /// Packed multi-prompt prefill (`ST-PF-018`/`026`, `TP=1`, text-only, `sum_m <= MAX_M`, `k <= MAX_VERIFY_GLM53`):
+    /// shares embedding gather, mHC linear/Sinkhorn transforms, Dense/MoE TFQ5 weight sweeps, and final
+    /// `lm_head` projection across multiple prompts while keeping each segment's KDA state and MLA KV isolated.
+    pub fn prefill_packed_segs(
+        &mut self,
+        segs: &mut [(&mut Glm53SequenceState, &[u32])],
+        sc: &mut Glm53Scratch,
+    ) -> Result<()> {
+        let k_segs = segs.len();
+        ensure!(self.xport.world == 1, "prefill_packed_segs requires TP=1");
+        ensure!(k_segs > 0 && k_segs <= MAX_VERIFY_GLM53, "prefill_packed_segs k={k_segs}");
+        let mut offsets = Vec::with_capacity(k_segs);
+        let mut m_tot = 0usize;
+        for (st, toks) in segs.iter() {
+            ensure!(!toks.is_empty(), "empty packed segment");
+            ensure!(st.seq_len + toks.len() <= st.max_seq_len, "packed prefill exceeds max_seq_len");
+            offsets.push(m_tot);
+            m_tot += toks.len();
+        }
+        ensure!(m_tot <= MAX_M, "prefill_packed_segs m_tot={m_tot} > {MAX_M}");
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, false);
+        for (st, _) in segs.iter_mut() {
+            self.flush_kda_journal(st, sc)?;
+        }
+        self.kernels.sync()?;
+
+        {
+            let tid_s = sc.tok_ids_dev.as_mut_slice();
+            let cpos_s = sc.cache_pos_dev.as_mut_slice();
+            let kvl_s = sc.kv_lens_dev.as_mut_slice();
+            let mut row = 0usize;
+            for (st, toks) in segs.iter() {
+                let p0 = st.seq_len;
+                for (i, &t) in toks.iter().enumerate() {
+                    tid_s[row] = t as i32;
+                    cpos_s[row] = (p0 + i) as i32;
+                    kvl_s[row] = (p0 + i + 1) as i32;
+                    row += 1;
+                }
+            }
+        }
+        fence(Ordering::Release);
+
+        let k = self.kernels;
+        let cfg = &self.weights.cfg;
+        let h = cfg.hidden_size;
+        let shard = &self.weights.shard;
+        k.launch(
+            "glm53_embed_gather_bf16",
+            (m_tot as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&self.weights.embed_tokens))
+                .v(dp(&sc.tok_ids_dev))
+                .v(dp(&sc.h_cur))
+                .v(m_tot as i32)
+                .v(h as i32)
+                .v(shard.v0 as i32)
+                .v(shard.v1 as i32),
+        )?;
+
+        const MHC_STRIP_M: usize = 256;
+        let use_mhc_l2_strips = cfg.mhc && m_tot > MAX_VERIFY_GLM53 && (h & 7) == 0 && h <= 4096;
+        if use_mhc_l2_strips {
+            let l0 = &self.weights.layers[0];
+            let ma = l0.mhc_attn.as_ref().expect("mhc_attn");
+            let mut off = 0usize;
+            while off < m_tot {
+                let sub = (m_tot - off).min(MHC_STRIP_M);
+                let h_off = (off * h * 2) as u64;
+                let s_off = (off * 4 * h * 2) as u64;
+                k.launch(
+                    "glm53_mhc_expand_sq_bf16",
+                    (sub as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.h_cur) + h_off)
+                        .v(dp(&sc.streams) + s_off)
+                        .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
+                        .v(sub as i32)
+                        .v(h as i32),
+                )?;
+                k.cublas_bf16_gemm_f32_out_on(
+                    k.stream,
+                    dp(&sc.streams) + s_off,
+                    dp(&ma.fn_w),
+                    dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64,
+                    sub,
+                    24,
+                    4 * h,
+                    24,
+                )?;
+                k.launch(
+                    "glm53_mhc_pre_sinkhorn_from_lin_sq",
+                    (sub as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams) + s_off)
+                        .v(dp(&sc.mhc_lin_f32) + (off * 24 * 4) as u64)
+                        .v(dp(&sc.mhc_row_sq) + (off * 4) as u64)
+                        .v(dp(&ma.base_b))
+                        .v(dp(&ma.scale_s))
+                        .v(dp(&l0.input_norm))
+                        .v(dp(&sc.mhc_post) + (off * 4 * 4) as u64)
+                        .v(dp(&sc.mhc_comb) + (off * 16 * 4) as u64)
+                        .v(dp(&sc.h_norm) + h_off)
+                        .v(sub as i32)
+                        .v(h as i32)
+                        .v(cfg.hc_sinkhorn_iters as i32)
+                        .v(cfg.rms_norm_eps)
+                        .v(cfg.hc_eps),
+                )?;
+                off += sub;
+            }
+        } else if cfg.mhc {
+            let tot = m_tot * h;
+            k.launch(
+                "glm53_mhc_expand_bf16",
+                (((tot + 255) / 256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.h_cur))
+                    .v(dp(&sc.streams))
+                    .v(m_tot as i32)
+                    .v(h as i32),
+            )?;
+        }
+
+        let n_layers = self.weights.layers.len();
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            if l > 0 && l % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                crate::thermal::pace_pass(false, || k.sync())?;
+            }
+            if !use_mhc_l2_strips && cfg.mhc {
+                let ma = lw.mhc_attn.as_ref().expect("mhc_attn");
+                if m_tot > MAX_VERIFY_GLM53 {
+                    k.cublas_bf16_gemm_f32_out_on(
+                        k.stream,
+                        dp(&sc.streams),
+                        dp(&ma.fn_w),
+                        dp(&sc.mhc_lin_f32),
+                        m_tot,
+                        24,
+                        4 * h,
+                        24,
+                    )?;
+                } else {
+                    k.launch(
+                        "glm53_mhc_pre_lin_bf16",
+                        (24, m_tot.div_ceil(16) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&sc.streams))
+                            .v(dp(&ma.fn_w))
+                            .v(dp(&sc.mhc_lin_f32))
+                            .v(m_tot as i32)
+                            .v((4 * h) as i32),
+                    )?;
+                }
+                k.launch(
+                    "glm53_mhc_pre_sinkhorn_from_lin",
+                    (m_tot as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams))
+                        .v(dp(&sc.mhc_lin_f32))
+                        .v(dp(&ma.base_b))
+                        .v(dp(&ma.scale_s))
+                        .v(dp(&lw.input_norm))
+                        .v(dp(&sc.mhc_post))
+                        .v(dp(&sc.mhc_comb))
+                        .v(dp(&sc.mhc_collapsed))
+                        .v(dp(&sc.h_norm))
+                        .v(m_tot as i32)
+                        .v(h as i32)
+                        .v(cfg.hc_sinkhorn_iters as i32)
+                        .v(cfg.rms_norm_eps)
+                        .v(cfg.hc_eps),
+                )?;
+            } else if !use_mhc_l2_strips {
+                k.launch(
+                    "glm53_rmsnorm_bf16",
+                    (m_tot as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.h_cur))
+                        .v(dp(&lw.input_norm))
+                        .v(dp(&sc.h_norm))
+                        .v(m_tot as i32)
+                        .v(h as i32)
+                        .v(cfg.rms_norm_eps),
+                )?;
+            }
+
+            // Per-segment attention keeps KDA state and MLA KV isolated per sequence
+            for (si, (st, toks)) in segs.iter().enumerate() {
+                let off = offsets[si];
+                let sm = toks.len();
+                let x_seg = dp(&sc.h_norm) + (off * h * 2) as u64;
+                let y_seg = dp(&sc.block_out) + (off * h * 2) as u64;
+                match (&lw.attn, &st.layers[l]) {
+                    (LayerAttnWeights::Kda(kw), LayerState::Kda { kda_ord, st: kst }) => {
+                        self.run_kda_attn(kw, kst, *kda_ord, x_seg, y_seg, sc, sm, false, false, None, None)?;
+                    }
+                    (LayerAttnWeights::Mla(mw), LayerState::Mla(mc)) => {
+                        self.run_mla_attn(
+                            mw,
+                            mc,
+                            x_seg,
+                            y_seg,
+                            sc,
+                            sm,
+                            st.seq_len + sm,
+                            1,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                            None,
+                            off,
+                        )?;
+                    }
+                    _ => unreachable!("mismatched attn weights/state at layer {l}"),
+                }
+            }
+
+            if use_mhc_l2_strips {
+                let mf = lw.mhc_ffn.as_ref().expect("mhc_ffn");
+                self.run_mhc_l2_post_and_pre(
+                    sc,
+                    0..m_tot,
+                    dp(&sc.block_out),
+                    0,
+                    None,
+                    mf,
+                    &lw.post_attn_norm,
+                    None,
+                )?;
+            } else if cfg.mhc {
+                let pm_tot = if (h & 7) == 0 { m_tot * (h >> 3) } else { m_tot * h };
+                k.launch(
+                    "glm53_mhc_post_mix",
+                    (((pm_tot + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams))
+                        .v(dp(&sc.block_out))
+                        .v(dp(&sc.mhc_post))
+                        .v(dp(&sc.mhc_comb))
+                        .v(m_tot as i32)
+                        .v(h as i32),
+                )?;
+                let mf = lw.mhc_ffn.as_ref().expect("mhc_ffn");
+                if m_tot > MAX_VERIFY_GLM53 {
+                    k.cublas_bf16_gemm_f32_out_on(
+                        k.stream,
+                        dp(&sc.streams),
+                        dp(&mf.fn_w),
+                        dp(&sc.mhc_lin_f32),
+                        m_tot,
+                        24,
+                        4 * h,
+                        24,
+                    )?;
+                } else {
+                    k.launch(
+                        "glm53_mhc_pre_lin_bf16",
+                        (24, m_tot.div_ceil(16) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&sc.streams))
+                            .v(dp(&mf.fn_w))
+                            .v(dp(&sc.mhc_lin_f32))
+                            .v(m_tot as i32)
+                            .v((4 * h) as i32),
+                    )?;
+                }
+                k.launch(
+                    "glm53_mhc_pre_sinkhorn_from_lin",
+                    (m_tot as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams))
+                        .v(dp(&sc.mhc_lin_f32))
+                        .v(dp(&mf.base_b))
+                        .v(dp(&mf.scale_s))
+                        .v(dp(&lw.post_attn_norm))
+                        .v(dp(&sc.mhc_post))
+                        .v(dp(&sc.mhc_comb))
+                        .v(dp(&sc.mhc_collapsed))
+                        .v(dp(&sc.h_norm))
+                        .v(m_tot as i32)
+                        .v(h as i32)
+                        .v(cfg.hc_sinkhorn_iters as i32)
+                        .v(cfg.rms_norm_eps)
+                        .v(cfg.hc_eps),
+                )?;
+            } else {
+                k.launch(
+                    "glm53_bf16_add_inplace",
+                    (((m_tot * h + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new().v(dp(&sc.h_cur)).v(dp(&sc.block_out)).v((m_tot * h) as i32),
+                )?;
+                k.launch(
+                    "glm53_rmsnorm_bf16",
+                    (m_tot as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.h_cur))
+                        .v(dp(&lw.post_attn_norm))
+                        .v(dp(&sc.h_norm))
+                        .v(m_tot as i32)
+                        .v(h as i32)
+                        .v(cfg.rms_norm_eps),
+                )?;
+            }
+
+            let defer_shared_add = use_mhc_l2_strips
+                && matches!(&lw.mlp, LayerMlpWeights::Moe(mw) if matches!(&mw.bank, MoeExperts::Tfq5 { .. }));
+            match &lw.mlp {
+                LayerMlpWeights::Dense(dw) => {
+                    self.run_dense_mlp(dw, dp(&sc.h_norm), dp(&sc.block_out), sc, m_tot, k.stream)?;
+                }
+                LayerMlpWeights::Moe(mw) => {
+                    self.run_moe_mlp(mw, dp(&sc.h_norm), dp(&sc.block_out), sc, m_tot, defer_shared_add, None, None)?;
+                }
+            }
+
+            let add_base = if defer_shared_add { dp(&sc.shared_out) } else { 0u64 };
+            if use_mhc_l2_strips {
+                if l + 1 < n_layers {
+                    let nl = &self.weights.layers[l + 1];
+                    let ma_next = nl.mhc_attn.as_ref().expect("mhc_attn");
+                    self.run_mhc_l2_post_and_pre(
+                        sc,
+                        0..m_tot,
+                        dp(&sc.block_out),
+                        add_base,
+                        None,
+                        ma_next,
+                        &nl.input_norm,
+                        None,
+                    )?;
+                } else {
+                    k.launch(
+                        "glm53_mhc_post_mix_sq",
+                        (m_tot as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        KArgs::new()
+                            .v(dp(&sc.streams))
+                            .v(dp(&sc.block_out))
+                            .v(add_base)
+                            .v(dp(&sc.mhc_post))
+                            .v(dp(&sc.mhc_comb))
+                            .v(0u64)
+                            .v(0u64)
+                            .v(m_tot as i32)
+                            .v(h as i32)
+                            .v(-1i32)
+                            .v(0i32),
+                    )?;
+                }
+            } else if cfg.mhc {
+                let pm_tot = if (h & 7) == 0 { m_tot * (h >> 3) } else { m_tot * h };
+                k.launch(
+                    "glm53_mhc_post_mix",
+                    (((pm_tot + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams))
+                        .v(dp(&sc.block_out))
+                        .v(dp(&sc.mhc_post))
+                        .v(dp(&sc.mhc_comb))
+                        .v(m_tot as i32)
+                        .v(h as i32),
+                )?;
+            } else {
+                k.launch(
+                    "glm53_bf16_add_inplace",
+                    (((m_tot * h + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new().v(dp(&sc.h_cur)).v(dp(&sc.block_out)).v((m_tot * h) as i32),
+                )?;
+            }
+        }
+
+        // Collapse & RMSNorm only the last row of each segment into `sc.h_prev[0..k_segs]`
+        for (si, (_, toks)) in segs.iter().enumerate() {
+            let last_r = offsets[si] + toks.len() - 1;
+            let dst_h = dp(&sc.h_cur) + (last_r * h * 2) as u64;
+            if cfg.mhc {
+                k.launch(
+                    "glm53_mhc_collapse_mean_bf16",
+                    (((h + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.streams) + (last_r * 4 * h * 2) as u64)
+                        .v(dst_h)
+                        .v(1i32)
+                        .v(h as i32)
+                        .v(-1i32)
+                        .v(0i32),
+                )?;
+            }
+            k.launch(
+                "glm53_rmsnorm_bf16",
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dst_h)
+                    .v(dp(&self.weights.final_norm))
+                    .v(dp(&sc.h_prev) + (si * h * 2) as u64)
+                    .v(1i32)
+                    .v(h as i32)
+                    .v(cfg.rms_norm_eps),
+            )?;
+        }
+        k.linear_forward(
+            &self.weights.lm_head,
+            dp(&sc.h_prev),
+            dp(&sc.logits_local),
+            dp(&sc.a_h128),
+            dp(&sc.c_raw),
+            k_segs,
+            "glm53_lm_head_packed",
+        )?;
+        for (st, toks) in segs.iter_mut() {
+            st.seq_len += toks.len();
+        }
+        Ok(())
+    }
+
+    /// Populate bundled MTP KV cache (KV-store + DSA indexer K-cache only; skips Q/MLA/O/MoE/LM-head)
+    /// across prefilled rows `[0..m-1)` + cross-chunk boundary `(p0 - 1)`, preserving `sc.h_prev[0..h]`
+    /// as the last token's post-norm hidden state (`ST-SPEC-025`).
+    fn prime_mtp_from_prefill(
+        &mut self,
+        state: &mut Glm53SequenceState,
+        sc: &mut Glm53Scratch,
+        p0: usize,
+        tok_ids: &[u32],
+    ) -> Result<()> {
+        let m = tok_ids.len();
+        if m == 0 || self.weights.mtp.is_none() || state.mtp_mla.is_none() {
+            return Ok(());
+        }
+        let k = self.kernels;
+        let h = self.weights.cfg.hidden_size;
+        let lh_ptr = match &state.mtp_last_h {
+            Some(lh) => dp(lh),
+            None => return Ok(()),
+        };
+        let bridge = p0 > 0 && state.mtp_seq_len + 1 == p0;
+        if bridge {
+            if m > 1 {
+                k.dtod_async(dp(&sc.block_out) + (h * 2) as u64, dp(&sc.h_prev), (m - 1) * h * 2)?;
+            }
+            k.dtod_async(dp(&sc.block_out), lh_ptr, h * 2)?;
+            k.dtod_async(lh_ptr, dp(&sc.h_prev) + ((m - 1) * h * 2) as u64, h * 2)?;
+            self.run_mtp_kv_prime(state, sc, p0 - 1, tok_ids, dp(&sc.block_out))?;
+        } else {
+            k.dtod_async(lh_ptr, dp(&sc.h_prev) + ((m - 1) * h * 2) as u64, h * 2)?;
+            if m > 1 {
+                self.run_mtp_kv_prime(state, sc, p0, &tok_ids[1..], dp(&sc.h_prev))?;
+            }
+        }
+        k.dtod_async(dp(&sc.h_prev), lh_ptr, h * 2)?;
+        Ok(())
+    }
+
+    /// Prime the single boundary MTP KV entry `(state.seq_len - 2, tok_id)` after `split_last_tok`
+    /// executes via CUDA-graphed `forward_decode_or_verify`, keeping `sc.h_prev[0..h]` untouched.
+    pub fn prime_mtp_bridge_tok(
+        &mut self,
+        state: &mut Glm53SequenceState,
+        sc: &mut Glm53Scratch,
+        tok_id: u32,
+    ) -> Result<()> {
+        if self.weights.mtp.is_none() || state.mtp_mla.is_none() {
+            return Ok(());
+        }
+        let h = self.weights.cfg.hidden_size;
+        let lh_ptr = match &state.mtp_last_h {
+            Some(lh) => dp(lh),
+            None => return Ok(()),
+        };
+        if state.seq_len >= 2 && state.mtp_seq_len + 2 == state.seq_len {
+            let pos_start = state.seq_len - 2;
+            self.run_mtp_kv_prime(state, sc, pos_start, &[tok_id], lh_ptr)?;
+            self.kernels.dtod_async(lh_ptr, dp(&sc.h_prev), h * 2)?;
+        } else if state.seq_len > 0 {
+            self.kernels.dtod_async(lh_ptr, dp(&sc.h_prev), h * 2)?;
+        }
+        Ok(())
+    }
+
+    fn run_mtp_kv_prime(
+        &self,
+        state: &mut Glm53SequenceState,
+        sc: &mut Glm53Scratch,
+        pos_start: usize,
+        prime_tokens: &[u32],
+        prime_h_ptr: u64,
+    ) -> Result<()> {
+        let Some(mtp) = &self.weights.mtp else {
+            return Ok(());
+        };
+        let Some(mtp_mc) = &state.mtp_mla else {
+            return Ok(());
+        };
+        let n = prime_tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        ensure!(n <= MAX_M, "run_mtp_kv_prime n={n} > MAX_M");
+        let k = self.kernels;
+        let cfg = &self.weights.cfg;
+        let shard = &self.weights.shard;
+        let h = cfg.hidden_size;
+
+        k.sync()?;
+        {
+            let tid_s = sc.tok_ids_dev.as_mut_slice();
+            let cpos_s = sc.cache_pos_dev.as_mut_slice();
+            let kvl_s = sc.kv_lens_dev.as_mut_slice();
+            for i in 0..n {
+                tid_s[i] = prime_tokens[i] as i32;
+                cpos_s[i] = (pos_start + i) as i32;
+                kvl_s[i] = (pos_start + i + 1) as i32;
+            }
+        }
+        fence(Ordering::Release);
+
+        k.launch(
+            "glm53_embed_gather_bf16",
+            (n as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&self.weights.embed_tokens))
+                .v(dp(&sc.tok_ids_dev))
+                .v(dp(&sc.h_cur))
+                .v(n as i32)
+                .v(h as i32)
+                .v(shard.v0 as i32)
+                .v(shard.v1 as i32),
+        )?;
+        self.all_reduce_bf16(dp(&sc.h_cur), sc, n * h)?;
+
+        k.launch(
+            "glm53_mtp_concat_norm_bf16",
+            (n as u32, 2, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&sc.h_cur))
+                .v(prime_h_ptr)
+                .v(dp(&mtp.enorm))
+                .v(dp(&mtp.hnorm))
+                .v(dp(&sc.mtp_concat))
+                .v(n as i32)
+                .v(h as i32)
+                .v(cfg.rms_norm_eps),
+        )?;
+        k.linear_forward(
+            &mtp.eh_proj,
+            dp(&sc.mtp_concat),
+            dp(&sc.h_cur),
+            dp(&sc.a_h128),
+            dp(&sc.c_raw),
+            n,
+            "glm53_mtp_eh_prime",
+        )?;
+        k.launch(
+            "glm53_rmsnorm_bf16",
+            (n as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&sc.h_cur))
+                .v(dp(&mtp.input_norm))
+                .v(dp(&sc.h_norm))
+                .v(n as i32)
+                .v(h as i32)
+                .v(cfg.rms_norm_eps),
+        )?;
+
+        let mw = &mtp.attn;
+        let kv_a_stride = mw.kv_a_proj.n_out();
+        let cpos_ptr = dp(&sc.cache_pos_dev);
+        k.linear_forward(
+            &mw.kv_a_proj,
+            dp(&sc.h_norm),
+            dp(&sc.kv_a_raw),
+            dp(&sc.a_h128),
+            dp(&sc.c_raw),
+            n,
+            "glm53_mtp_kva_prime",
+        )?;
+        if mtp_mc.is_nvfp4() {
+            k.launch(
+                "glm53_mla_prep_kv_nvfp4",
+                (n as u32, 1, 1),
+                (512, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.kv_a_raw))
+                    .v(dp(&mw.kv_a_norm))
+                    .v(mtp_mc.kv_nvfp4_ptr())
+                    .v(mtp_mc.kv_rope_bf16_ptr())
+                    .v(cpos_ptr)
+                    .v(cpos_ptr)
+                    .v(n as i32)
+                    .v(kv_a_stride as i32)
+                    .v(if mw.has_rope { 64i32 } else { 0i32 })
+                    .v(cfg.rope_theta)
+                    .v(cfg.rms_norm_eps),
+            )?;
+        } else if mtp_mc.is_fp8() {
+            k.launch(
+                "glm53_mla_prep_kv_fp8",
+                (n as u32, 1, 1),
+                (512, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.kv_a_raw))
+                    .v(dp(&mw.kv_a_norm))
+                    .v(mtp_mc.kv_fp8_u32_ptr())
+                    .v(mtp_mc.kv_fp8_sc_ptr())
+                    .v(mtp_mc.kv_rope_bf16_ptr())
+                    .v(cpos_ptr)
+                    .v(cpos_ptr)
+                    .v(n as i32)
+                    .v(kv_a_stride as i32)
+                    .v(if mw.has_rope { 64i32 } else { 0i32 })
+                    .v(cfg.rope_theta)
+                    .v(cfg.rms_norm_eps),
+            )?;
+        } else {
+            k.launch(
+                "glm53_mla_prep_kv",
+                (n as u32, 1, 1),
+                (512, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&sc.kv_a_raw))
+                    .v(dp(&mw.kv_a_norm))
+                    .v(mtp_mc.kv_bf16_ptr())
+                    .v(mtp_mc.kv_bf12_ptr())
+                    .v(cpos_ptr)
+                    .v(cpos_ptr)
+                    .v(n as i32)
+                    .v(kv_a_stride as i32)
+                    .v(if mw.has_rope { 64i32 } else { 0i32 })
+                    .v(cfg.rope_theta)
+                    .v(cfg.rms_norm_eps),
+            )?;
+        }
+        if let Some(ix) = &mw.indexer {
+            let idx_k_ptr = dp(mtp_mc.idx_k_cache.as_ref().expect("mtp full_indexer idx_k_cache"));
+            if mw.kpool == 4 {
+                let gate_w = ix.kpool_gate.as_ref().expect("mtp kpool_gate");
+                let ape = ix.kpool_ape.as_ref().expect("mtp kpool_ape");
+                let gate_cache_ptr = dp(mtp_mc.idx_gate_cache.as_ref().expect("mtp idx_gate_cache"));
+                let pool_cache_ptr = dp(mtp_mc.idx_pool_cache.as_ref().expect("mtp idx_pool_cache"));
+                k.linear_triple3_on(
+                    k.stream,
+                    &ix.wk,
+                    dp(&sc.idx_wk),
+                    &ix.weights_proj,
+                    dp(&sc.idx_hw_bf16),
+                    gate_w,
+                    dp(&sc.idx_gate),
+                    dp(&sc.h_norm),
+                    dp(&sc.a_h128),
+                    dp(&sc.c_raw),
+                    n,
+                    "glm53_mtp_dsa_wk",
+                    "glm53_mtp_dsa_wproj",
+                    "glm53_mtp_dsa_kpool_gate",
+                )?;
+                let ring_mask = mtp_mc
+                    .idx_k_cache
+                    .as_ref()
+                    .map(|b| (b.len() / 128).saturating_sub(1) as i32)
+                    .unwrap_or(i32::MAX);
+                k.launch(
+                    "glm53_dsa_idx_prep_kpool_tok",
+                    (n as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.idx_wk))
+                        .v(dp(&sc.idx_gate))
+                        .v(dp(&ix.k_norm_w))
+                        .v(dp(&ix.k_norm_b))
+                        .v(dp(&sc.idx_hw_bf16))
+                        .v(dp(&sc.idx_hw_f32))
+                        .v(idx_k_ptr)
+                        .v(gate_cache_ptr)
+                        .v(cpos_ptr)
+                        .v(n as i32)
+                        .v(1e-6f32)
+                        .v(ring_mask),
+                )?;
+                let max_touched_pools = (n + 7) / 4 + 1;
+                k.launch(
+                    "glm53_dsa_idx_build_kpool",
+                    (max_touched_pools as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(idx_k_ptr)
+                        .v(gate_cache_ptr)
+                        .v(dp(ape))
+                        .v(pool_cache_ptr)
+                        .v(cpos_ptr)
+                        .v(n as i32)
+                        .v(ring_mask),
+                )?;
+            } else {
+                k.linear_pair2_on(
+                    k.stream,
+                    &ix.wk,
+                    dp(&sc.idx_wk),
+                    &ix.weights_proj,
+                    dp(&sc.idx_hw_bf16),
+                    dp(&sc.h_norm),
+                    dp(&sc.a_h128),
+                    dp(&sc.c_raw),
+                    n,
+                    "glm53_mtp_dsa_wk",
+                    "glm53_mtp_dsa_wproj",
+                )?;
+                k.launch(
+                    "glm53_dsa_idx_prep_moe",
+                    (n as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&sc.idx_wk))
+                        .v(dp(&ix.k_norm_w))
+                        .v(dp(&ix.k_norm_b))
+                        .v(dp(&sc.idx_q))
+                        .v(dp(&sc.idx_hw_bf16))
+                        .v(dp(&sc.idx_hw_f32))
+                        .v(idx_k_ptr)
+                        .v(cpos_ptr)
+                        .v(cpos_ptr)
+                        .v(n as i32)
+                        .v(cfg.rope_theta)
+                        .v(1e-6f32),
+                )?;
+            }
+        }
+        state.mtp_seq_len = pos_start + n;
         Ok(())
     }
 
@@ -3701,6 +4981,7 @@ impl Glm53Engine {
         taps: Option<TapRequest<'_>>,
     ) -> Result<bool> {
         self.xport.check("forward_decode_or_verify")?;
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, true);
         let m = tok_ids.len();
         ensure!(m > 0 && m <= MAX_VERIFY_GLM53, "decode_or_verify m={m} out of 1..={MAX_VERIFY_GLM53}");
         ensure!(state.seq_len + m <= state.max_seq_len, "decode exceeds max_seq_len {}", state.max_seq_len);
@@ -3729,8 +5010,9 @@ impl Glm53Engine {
         let stream = self.kernels.stream;
         let saved_en = self.graphs.enabled;
         // Persistent grid-stride `glm53_dsa_idx_score` keeps CUDA graphs active across ALL context lengths (1..262144+)!
-        self.graphs.enabled = saved_en && use_graph;
-        let gkey = (m, split_k, record_snap && m > 1, false, taps.is_some(), state.state_tag());
+        self.graphs.enabled = saved_en && use_graph && self.xport.is_graph_safe();
+        let use_mcta = self.uses_mcta_for_rows(max_kv_len, m);
+        let gkey = (m, split_k, record_snap && m > 1, false, taps.is_some(), use_mcta, state.state_tag());
 
         let eng_ptr: *const Self = self;
         let replayed = self.graphs.run_or_capture(stream, gkey, || {
@@ -3777,6 +5059,7 @@ impl Glm53Engine {
                 "glm53_lm_head",
             )
         })?;
+        self.kernels.mark_dirty();
         self.graphs.enabled = saved_en;
         state.seq_len += m;
         Ok(replayed)
@@ -3794,6 +5077,7 @@ impl Glm53Engine {
         taps: Option<TapRequest<'_>>,
     ) -> Result<bool> {
         self.xport.check("forward_tree_verify")?;
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, true);
         let m = tree.len();
         ensure!(tree.validate(), "forward_tree_verify: invalid Glm53SpecTree");
         ensure!(m > 0 && m <= MAX_TREE_GLM53, "forward_tree_verify m={m} out of 1..={MAX_TREE_GLM53}");
@@ -3830,8 +5114,9 @@ impl Glm53Engine {
 
         let stream = self.kernels.stream;
         let saved_en = self.graphs.enabled;
-        self.graphs.enabled = saved_en && use_graph;
-        let gkey = (m, split_k, true, true, taps.is_some(), state.state_tag());
+        self.graphs.enabled = saved_en && use_graph && self.xport.is_graph_safe();
+        let use_mcta = self.uses_mcta_for_rows(max_kv_len, m);
+        let gkey = (m, split_k, true, true, taps.is_some(), use_mcta, state.state_tag());
 
         let eng_ptr: *const Self = self;
         let replayed = self.graphs.run_or_capture(stream, gkey, || {
@@ -3877,6 +5162,7 @@ impl Glm53Engine {
                 "glm53_lm_head",
             )
         })?;
+        self.kernels.mark_dirty();
         self.graphs.enabled = saved_en;
         state.seq_len += m;
         Ok(replayed)
@@ -3951,6 +5237,11 @@ impl Glm53Engine {
 
         // 2. MLA KV + DSA indexer cache compaction across all `n_mla` layers
         if state.n_mla > 0 {
+            let idx_ring_mask = if state.mla_has_kpool4 {
+                state::idx_kpool_ring_mask(state.max_seq_len)
+            } else {
+                i32::MAX
+            };
             if non_identity {
                 let kv_row_bytes: usize = match state.kv_mode {
                     KvMode::Bf16 => 576 * 2,
@@ -3969,7 +5260,8 @@ impl Glm53Engine {
                         .v(plen as i32)
                         .v(verify_start as i32)
                         .v(kv_row_bytes as i32)
-                        .v(state.n_mla as i32),
+                        .v(state.n_mla as i32)
+                        .v(i32::MAX),
                 )?;
                 if state.kv_mode == KvMode::Fp8 {
                     self.kernels.launch(
@@ -3983,7 +5275,8 @@ impl Glm53Engine {
                             .v(plen as i32)
                             .v(verify_start as i32)
                             .v(4i32)
-                            .v(state.n_mla as i32),
+                            .v(state.n_mla as i32)
+                            .v(i32::MAX),
                     )?;
                 }
                 if matches!(state.kv_mode, KvMode::Fp8 | KvMode::Nvfp4) && state.mla_has_rope {
@@ -3998,7 +5291,8 @@ impl Glm53Engine {
                             .v(plen as i32)
                             .v(verify_start as i32)
                             .v((64 * 2) as i32)
-                            .v(state.n_mla as i32),
+                            .v(state.n_mla as i32)
+                            .v(i32::MAX),
                     )?;
                 }
                 self.kernels.launch(
@@ -4012,7 +5306,8 @@ impl Glm53Engine {
                         .v(plen as i32)
                         .v(verify_start as i32)
                         .v((128 * 2) as i32)
-                        .v(state.n_mla as i32),
+                        .v(state.n_mla as i32)
+                        .v(idx_ring_mask),
                 )?;
                 if state.mla_has_kpool4 {
                     self.kernels.launch(
@@ -4026,7 +5321,8 @@ impl Glm53Engine {
                             .v(plen as i32)
                             .v(verify_start as i32)
                             .v((128 * 2) as i32)
-                            .v(state.n_mla as i32),
+                            .v(state.n_mla as i32)
+                            .v(idx_ring_mask),
                     )?;
                 }
             }
@@ -4047,7 +5343,8 @@ impl Glm53Engine {
                             .v(dp(&state.mla_idx_pool_ptrs))
                             .v(verify_start as i32)
                             .v(plen as i32)
-                            .v(state.n_mla as i32),
+                            .v(state.n_mla as i32)
+                            .v(idx_ring_mask),
                     )?;
                 }
             }
@@ -4091,6 +5388,7 @@ impl Glm53Engine {
         let kept = accepted_drafts + 1; // anchor + accepted_drafts
         ensure!(kept <= verify_m, "kept {kept} > verify_m {verify_m}");
         state.seq_len = verify_start + kept;
+        state.mtp_seq_len = state.mtp_seq_len.min(state.seq_len);
         if state.n_kda > 0 {
             if kept < verify_m {
                 // Wave 7A-2: Only restore tiny conv1d state (~1.6 MB = ~15 us); `rec_s` stays untouched!
@@ -4143,114 +5441,32 @@ impl Glm53Engine {
         let shard = &self.weights.shard;
         let h = cfg.hidden_size;
         let nkda_loc = shard.n_kda_heads_local();
-        let c_loc = shard.kda_channels_local();
 
         self.run_kda_front_projs(kw, x_in_ptr, sc, m_tot)?;
 
-        for &(slot_idx, row_off, r_s, _, use_snap) in spans {
-            let (kda_ord, st) = match &slots[slot_idx].layers[layer_idx] {
-                LayerState::Kda { kda_ord, st } => (*kda_ord, st),
-                _ => unreachable!("mismatched kda state at layer {layer_idx}"),
-            };
-            let rc_b = (row_off * c_loc * 2) as u64;
-            let rb_b = (row_off * nkda_loc * 2) as u64;
-            let (snap_q_ptr, snap_k_ptr, snap_v_ptr) = if use_snap {
-                let off_b = ((kda_ord * MAX_VERIFY_GLM53 + row_off) * 3 * c_loc * 2) as u64;
-                (
-                    dp(&sc.snap_q_slab) + off_b,
-                    dp(&sc.snap_k_slab) + off_b,
-                    dp(&sc.snap_v_slab) + off_b,
-                )
-            } else {
-                (0u64, 0u64, 0u64)
-            };
-            k.launch(
-                "glm53_kda_conv1d_silu_qkv",
-                (((c_loc + 255) / 256) as u32, 3, 1),
-                (256, 1, 1),
-                0,
-                KArgs::new()
-                    .v(dp(&sc.kda_xq) + rc_b)
-                    .v(dp(&sc.kda_xk) + rc_b)
-                    .v(dp(&sc.kda_xv) + rc_b)
-                    .v(dp(&kw.q_conv1d))
-                    .v(dp(&kw.k_conv1d))
-                    .v(dp(&kw.v_conv1d))
-                    .v(dp(&st.q_conv))
-                    .v(dp(&st.k_conv))
-                    .v(dp(&st.v_conv))
-                    .v(dp(&sc.kda_oq) + rc_b)
-                    .v(dp(&sc.kda_ok) + rc_b)
-                    .v(dp(&sc.kda_ov) + rc_b)
-                    .v(snap_q_ptr)
-                    .v(snap_k_ptr)
-                    .v(snap_v_ptr)
-                    .v(r_s as i32)
-                    .v(c_loc as i32),
-            )?;
-            if use_snap {
-                let j_b = ((kda_ord * KDA_JOURNAL_CAP + row_off) * c_loc * 4) as u64;
-                k.launch(
-                    "glm53_kda_recurrent_journal",
-                    ((nkda_loc * 4) as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&sc.kda_oq) + rc_b)
-                        .v(dp(&sc.kda_ok) + rc_b)
-                        .v(dp(&sc.kda_ov) + rc_b)
-                        .v(dp(&sc.kda_fb) + rc_b)
-                        .v(dp(&sc.kda_beta) + rb_b)
-                        .v(dp(&kw.a_log))
-                        .v(dp(&kw.dt_bias))
-                        .v(dp(&st.rec_s))
-                        .v(dp(&sc.kda_out) + rc_b)
-                        .v(dp(&sc.j_sk_slab) + j_b)
-                        .v(dp(&sc.j_sg_slab) + j_b)
-                        .v(dp(&sc.j_delta_slab) + j_b)
-                        .v(dp(&sc.kda_j_len_dev))
-                        .v(r_s as i32)
-                        .v(nkda_loc as i32)
-                        .v(cfg.linear_gate_lower_bound),
-                )?;
-            } else {
-                k.launch(
-                    "glm53_kda_recurrent",
-                    ((nkda_loc * 4) as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    KArgs::new()
-                        .v(dp(&sc.kda_oq) + rc_b)
-                        .v(dp(&sc.kda_ok) + rc_b)
-                        .v(dp(&sc.kda_ov) + rc_b)
-                        .v(dp(&sc.kda_fb) + rc_b)
-                        .v(dp(&sc.kda_beta) + rb_b)
-                        .v(dp(&kw.a_log))
-                        .v(dp(&kw.dt_bias))
-                        .v(dp(&st.rec_s))
-                        .v(dp(&sc.kda_out) + rc_b)
-                        .v(0u64)
-                        .v(0u64)
-                        .v(0u64)
-                        .v(0u64)
-                        .v(r_s as i32)
-                        .v(nkda_loc as i32)
-                        .v(cfg.linear_gate_lower_bound),
-                )?;
-            }
-        }
-
+        let kda_ord0 = match &slots[spans[0].0].layers[layer_idx] {
+            LayerState::Kda { kda_ord, .. } => *kda_ord,
+            _ => unreachable!("mismatched kda state at layer {layer_idx}"),
+        };
+        let slot_table_ptr = dp(&sc.kda_batch_slots)
+            + (kda_ord0 * MAX_VERIFY_GLM53 * std::mem::size_of::<Glm53KdaBatchSlot>()) as u64;
         k.launch(
-            "glm53_kda_o_norm_sigmoid",
-            (nkda_loc as u32, m_tot as u32, 1),
-            (128, 1, 1),
-            0,
+            "glm53_kda_batch_fused",
+            (nkda_loc as u32, spans.len() as u32, 1),
+            (512, 1, 1),
+            65_536,
             KArgs::new()
-                .v(dp(&sc.kda_out))
-                .v(dp(&sc.kda_gb))
+                .v(slot_table_ptr)
+                .v(dp(&kw.q_conv1d))
+                .v(dp(&kw.k_conv1d))
+                .v(dp(&kw.v_conv1d))
+                .v(dp(&kw.a_log))
+                .v(dp(&kw.dt_bias))
                 .v(dp(&kw.o_norm))
-                .v(m_tot as i32)
+                .v(dp(&sc.kda_j_len_dev))
+                .v(spans.len() as i32)
                 .v(nkda_loc as i32)
+                .v(cfg.linear_gate_lower_bound)
                 .v(cfg.rms_norm_eps),
         )?;
         k.linear_forward(&kw.o_proj, dp(&sc.kda_out), y_out_ptr, dp(&sc.a_h128), dp(&sc.c_raw), m_tot, "glm53_kda_o")?;
@@ -4475,6 +5691,11 @@ impl Glm53Engine {
                     let ape = ix.kpool_ape.as_ref().expect("kpool_ape");
                     let gate_cache_ptr = dp(mc.idx_gate_cache.as_ref().expect("idx_gate_cache"));
                     let pool_cache_ptr = dp(mc.idx_pool_cache.as_ref().expect("idx_pool_cache"));
+                    let ring_mask = mc
+                        .idx_k_cache
+                        .as_ref()
+                        .map(|b| (b.len() / 128).saturating_sub(1) as i32)
+                        .unwrap_or(i32::MAX);
                     k.launch(
                         "glm53_dsa_idx_prep_kpool_tok",
                         (r_s as u32, 1, 1),
@@ -4491,7 +5712,8 @@ impl Glm53Engine {
                             .v(gate_cache_ptr)
                             .v(cpos_sub)
                             .v(r_s as i32)
-                            .v(1e-6f32),
+                            .v(1e-6f32)
+                            .v(ring_mask),
                     )?;
                     let max_touched_pools = (r_s + 7) / 4 + 1;
                     k.launch(
@@ -4505,7 +5727,8 @@ impl Glm53Engine {
                             .v(dp(ape))
                             .v(pool_cache_ptr)
                             .v(cpos_sub)
-                            .v(r_s as i32),
+                            .v(r_s as i32)
+                            .v(ring_mask),
                     )?;
                     let n_pools_upper = (max_kv_s / 4).max(1);
                     let score_gx = if capturing { 128u32 } else { ((n_pools_upper + 31) / 32).clamp(1, 128) as u32 };
@@ -4524,20 +5747,15 @@ impl Glm53Engine {
                             .v(sc.score_stride as i32)
                             .v(4i32),
                     )?;
-                    k.launch(
-                        "glm53_dsa_select_topk_kpool",
-                        (r_s as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&sc.idx_scores))
-                            .v(kvl_sub)
-                            .v(sel_idx_sub)
-                            .v(sel_cnt_sub)
-                            .v(r_s as i32)
-                            .v(sc.score_stride as i32)
-                            .v(SEL_STRIDE as i32)
-                            .v(cfg.index_topk as i32),
+                    self.launch_dsa_select_topk(
+                        sc,
+                        kvl_sub,
+                        sel_idx_sub,
+                        sel_cnt_sub,
+                        r_s,
+                        n_pools_upper,
+                        4,
+                        cfg.index_topk,
                     )?;
                 } else {
                     k.launch(
@@ -4575,20 +5793,15 @@ impl Glm53Engine {
                             .v(sc.score_stride as i32)
                             .v(1i32),
                     )?;
-                    k.launch(
-                        "glm53_dsa_select_topk_tokens",
-                        (r_s as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        KArgs::new()
-                            .v(dp(&sc.idx_scores))
-                            .v(kvl_sub)
-                            .v(sel_idx_sub)
-                            .v(sel_cnt_sub)
-                            .v(r_s as i32)
-                            .v(sc.score_stride as i32)
-                            .v(SEL_STRIDE as i32)
-                            .v(cfg.index_topk as i32),
+                    self.launch_dsa_select_topk(
+                        sc,
+                        kvl_sub,
+                        sel_idx_sub,
+                        sel_cnt_sub,
+                        r_s,
+                        max_kv_s,
+                        1,
+                        cfg.index_topk,
                     )?;
                 }
             }
@@ -4721,6 +5934,7 @@ impl Glm53Engine {
     ) -> Result<(Vec<(usize, usize)>, bool)> {
         ensure!(!steps.is_empty(), "forward_decode_batch: empty steps");
         self.xport.check("forward_decode_batch")?;
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, true);
         let mut m_tot = 0usize;
         for (i, s) in steps.iter().enumerate() {
             ensure!(s.slot_idx < slots.len(), "batch slot_idx {} >= {}", s.slot_idx, slots.len());
@@ -4747,8 +5961,8 @@ impl Glm53Engine {
                 self.flush_kda_journal(&mut slots[s.slot_idx], sc)?;
             }
         }
-        // Sync before mutating zero-copy `MappedBuf` inputs (0-overhead after gather_topk64, protects Sarathi chunks!)
-        self.kernels.sync()?;
+        // Sync before mutating zero-copy `MappedBuf` inputs (skipped when already synced by logits readback!)
+        self.kernels.sync_if_dirty()?;
 
         let mut spans: Vec<(usize, usize, usize, usize, bool)> = Vec::with_capacity(steps.len());
         let mut row_ranges: Vec<(usize, usize)> = Vec::with_capacity(steps.len());
@@ -4771,6 +5985,73 @@ impl Glm53Engine {
             }
             sc.kda_j_len_dev.as_mut_slice()[0] = 0;
         }
+        // Populate CUDA-graph-safe per-layer KDA batch descriptor table while stream is idle.
+        if sc.n_kda > 0 {
+            let c_loc = self.weights.shard.kda_channels_local();
+            let nkda_loc = self.weights.shard.n_kda_heads_local();
+            let xq_base = dp(&sc.kda_xq);
+            let xk_base = dp(&sc.kda_xk);
+            let xv_base = dp(&sc.kda_xv);
+            let fb_base = dp(&sc.kda_fb);
+            let gb_base = dp(&sc.kda_gb);
+            let beta_base = dp(&sc.kda_beta);
+            let out_base = dp(&sc.kda_out);
+            let sq_slab = dp(&sc.snap_q_slab);
+            let sk_slab = dp(&sc.snap_k_slab);
+            let sv_slab = dp(&sc.snap_v_slab);
+            let jsk_slab = dp(&sc.j_sk_slab);
+            let jsg_slab = dp(&sc.j_sg_slab);
+            let jdel_slab = dp(&sc.j_delta_slab);
+            let batch_tbl = sc.kda_batch_slots.as_mut_slice();
+            for (l, lw) in self.weights.layers.iter().enumerate() {
+                if !matches!(lw.attn, LayerAttnWeights::Kda(_)) {
+                    continue;
+                }
+                for (bi, &(slot_idx, row_off, r_s, _, use_snap)) in spans.iter().enumerate() {
+                    let (kda_ord, st) = match &slots[slot_idx].layers[l] {
+                        LayerState::Kda { kda_ord, st } => (*kda_ord, st),
+                        _ => unreachable!("mismatched kda state at layer {l}"),
+                    };
+                    let rc_b = (row_off * c_loc * 2) as u64;
+                    let rb_b = (row_off * nkda_loc * 2) as u64;
+                    let (snap_q, snap_k, snap_v, j_sk, j_sg, j_delta) = if use_snap {
+                        let s_off = ((kda_ord * MAX_VERIFY_GLM53 + row_off) * 3 * c_loc * 2) as u64;
+                        let j_off = ((kda_ord * KDA_JOURNAL_CAP + row_off) * c_loc * 4) as u64;
+                        (
+                            sq_slab + s_off,
+                            sk_slab + s_off,
+                            sv_slab + s_off,
+                            jsk_slab + j_off,
+                            jsg_slab + j_off,
+                            jdel_slab + j_off,
+                        )
+                    } else {
+                        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    };
+                    batch_tbl[kda_ord * MAX_VERIFY_GLM53 + bi] = Glm53KdaBatchSlot {
+                        xq: xq_base + rc_b,
+                        xk: xk_base + rc_b,
+                        xv: xv_base + rc_b,
+                        fb: fb_base + rc_b,
+                        gb: gb_base + rc_b,
+                        beta: beta_base + rb_b,
+                        sq_st: dp(&st.q_conv),
+                        sk_st: dp(&st.k_conv),
+                        sv_st: dp(&st.v_conv),
+                        rec_s: dp(&st.rec_s),
+                        out: out_base + rc_b,
+                        snap_q,
+                        snap_k,
+                        snap_v,
+                        j_sk,
+                        j_sg,
+                        j_delta,
+                        m_rows: r_s as i32,
+                        use_journal: i32::from(use_snap),
+                    };
+                }
+            }
+        }
         fence(Ordering::Release);
 
         let stream = self.kernels.stream;
@@ -4784,6 +6065,7 @@ impl Glm53Engine {
                         r_s,
                         Self::choose_split_k(p0_s + r_s, r_s),
                         use_snap,
+                        self.uses_mcta_for_rows(p0_s + r_s, r_s),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -4934,6 +6216,13 @@ impl Glm53Engine {
                     None
                 };
 
+                let x_resid_ptr = if cfg.mhc {
+                    dp(&sc_ref.mhc_collapsed)
+                } else {
+                    dp(&sc_ref.h_cur)
+                };
+                me.maybe_launch_tier_lookahead(lw, sc_ref, x_resid_ptr, m_tot)?;
+
                 match &lw.attn {
                     LayerAttnWeights::Kda(kw) => {
                         me.run_kda_attn_batch(
@@ -5042,7 +6331,7 @@ impl Glm53Engine {
                         me.all_reduce_bf16_paced(dp(&sc_ref.block_out), sc_ref, m_tot * h, mlp_pf.as_ref())?;
                     }
                     LayerMlpWeights::Moe(mw) => {
-                        me.run_moe_mlp(mw, dp(&sc_ref.h_norm), dp(&sc_ref.block_out), sc_ref, m_tot, false, mlp_pf.as_ref())?;
+                        me.run_moe_mlp(mw, dp(&sc_ref.h_norm), dp(&sc_ref.block_out), sc_ref, m_tot, false, mlp_pf.as_ref(), None)?;
                     }
                 }
 
@@ -5149,6 +6438,7 @@ impl Glm53Engine {
                 "glm53_lm_head",
             )
         })?;
+        self.kernels.mark_dirty();
 
         for &(slot_idx, _, r_s, _, _) in &spans {
             slots[slot_idx].seq_len += r_s;
@@ -5217,6 +6507,7 @@ impl Glm53Engine {
         };
         let m = next_tokens.len();
         ensure!(m > 0 && m <= MAX_VERIFY_GLM53, "forward_mtp m={m}");
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, true);
         let k = self.kernels;
         let cfg = &self.weights.cfg;
         let shard = &self.weights.shard;
@@ -5298,6 +6589,8 @@ impl Glm53Engine {
             false,
             false,
             None,
+            None,
+            0,
         )?;
         k.launch(
             "glm53_bf16_add_inplace",
@@ -5320,7 +6613,7 @@ impl Glm53Engine {
                 .v(h as i32)
                 .v(cfg.rms_norm_eps),
         )?;
-        self.run_moe_mlp(&mtp.mlp, dp(&sc.h_norm), dp(&sc.block_out), sc, m, false, None)?;
+        self.run_moe_mlp(&mtp.mlp, dp(&sc.h_norm), dp(&sc.block_out), sc, m, false, None, None)?;
         k.launch(
             "glm53_bf16_add_inplace",
             (((m * h + 255) / 256) as u32, 1, 1),
@@ -5359,6 +6652,47 @@ impl Glm53Engine {
             k.dtod_async(dp(&sc.h_prev), last_h_ptr, h * 2)?;
         }
         state.mtp_seq_len = pos_start + m;
+        Ok(())
+    }
+
+    /// Boot-time CUDA Graph precapture (`ST-GRAPH-001`) on `state`: captures common single-stream
+    /// decode/verify shapes (`m = 1..=6` plain & speculative, with optional drafter taps) and warms
+    /// MTP + cuBLAS plans before pinning cache entries and resetting `state` to empty.
+    pub fn precapture_decode_graphs(
+        &mut self,
+        state: &mut Glm53SequenceState,
+        sc: &mut Glm53Scratch,
+        mtp_on: bool,
+        taps: Option<TapRequest<'_>>,
+    ) -> Result<()> {
+        state.reset(self.kernels, &self.weights.shard)?;
+        if !self.graphs.enabled || !self.xport.is_graph_safe() {
+            crate::l2_pin::set_persisting_l2_phase(&self.dev, false);
+            return Ok(());
+        }
+        let dummy = [1u32, 2, 3, 4, 5, 6];
+        state.seq_len = 0;
+        let _ = self.forward_decode_or_verify(state, sc, &dummy[..1], false, true, None)?;
+        for m in 2usize..=6usize {
+            state.seq_len = 0;
+            let _ = self.forward_decode_or_verify(state, sc, &dummy[..m], true, true, None)?;
+        }
+        if let Some(ts) = taps {
+            state.seq_len = 0;
+            let _ = self.forward_decode_or_verify(state, sc, &dummy[..1], false, true, Some(ts))?;
+            for m in 2usize..=6usize {
+                state.seq_len = 0;
+                let _ = self.forward_decode_or_verify(state, sc, &dummy[..m], true, true, Some(ts))?;
+            }
+        }
+        if mtp_on && self.weights.mtp.is_some() && state.mtp_mla.is_some() {
+            state.mtp_seq_len = 0;
+            let _ = self.forward_mtp(state, sc, 0, &dummy[..1], dp(&sc.h_prev), false)?;
+        }
+        self.graphs.pin_all();
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, false);
+        state.reset(self.kernels, &self.weights.shard)?;
+        self.kernels.sync()?;
         Ok(())
     }
 
@@ -5693,5 +7027,1742 @@ impl Glm53Engine {
             lse,
             top_n,
         )
+    }
+
+    /// Mask specific `(row, global_tok_id)` pairs to `-inf` on GPU (`P7.2` in-kernel EOS / token ban).
+    pub fn ban_tokens_rows(
+        &self,
+        sc: &mut Glm53Scratch,
+        logits_ptr: u64,
+        rows: &[i32],
+        tok_ids: &[u32],
+    ) -> Result<()> {
+        ensure!(rows.len() == tok_ids.len());
+        let shard = &self.weights.shard;
+        let v0 = shard.v0;
+        let v1 = v0 + shard.vocab_local();
+        let cap = sc.ban_rows_dev.as_slice().len();
+        let br = sc.ban_rows_dev.as_mut_slice();
+        let bt = sc.ban_tok_dev.as_mut_slice();
+        let mut n_bans = 0usize;
+        for (&r, &tid) in rows.iter().zip(tok_ids.iter()) {
+            let t = tid as usize;
+            if t >= v0 && t < v1 && n_bans < cap {
+                br[n_bans] = r;
+                bt[n_bans] = (t - v0) as i32;
+                n_bans += 1;
+            }
+        }
+        if n_bans == 0 {
+            return Ok(());
+        }
+        fence(Ordering::Release);
+        self.kernels.launch(
+            "glm53_ban_tokens_rows",
+            (((n_bans + 255) / 256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits_ptr)
+                .v(dp(&sc.ban_rows_dev))
+                .v(dp(&sc.ban_tok_dev))
+                .v(shard.vocab_local() as i32)
+                .v(n_bans as i32),
+        )
+    }
+
+    /// Gather temperature-scaled exact FP64 partition `(gmax_raw, sum_exp_at_T, probe_logit_raw)` per
+    /// selected row across all TP ranks (`ST-SAMP-020`).
+    pub fn gather_log_softmax_stats_temp(
+        &self,
+        sc: &mut Glm53Scratch,
+        logits_ptr: u64,
+        row_ids: &[i32],
+        probe_ids: &[i32],
+        inv_temps: &[f32],
+    ) -> Result<Vec<(f32, f64, Option<f32>)>> {
+        let m_sel = row_ids.len();
+        ensure!(m_sel >= 1 && m_sel <= MAX_VERIFY_GLM53);
+        ensure!(probe_ids.len() == m_sel && inv_temps.len() == m_sel);
+        let k = self.kernels;
+        let shard = &self.weights.shard;
+        let vn = shard.vocab_local();
+
+        sc.nuc_rows_dev.as_mut_slice()[..m_sel].copy_from_slice(row_ids);
+        sc.nuc_probe_dev.as_mut_slice()[..m_sel].copy_from_slice(probe_ids);
+        sc.nuc_invt_dev.as_mut_slice()[..m_sel].copy_from_slice(inv_temps);
+        fence(Ordering::Release);
+
+        let raw: Vec<f32> = if shard.world == 1 {
+            k.launch(
+                "glm53_log_softmax_stats_temp_bf16",
+                (m_sel as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(logits_ptr)
+                    .v(dp(&sc.nuc_rows_dev))
+                    .v(dp(&sc.nuc_probe_dev))
+                    .v(dp(&sc.nuc_invt_dev))
+                    .v(dp(&sc.topk64_val))
+                    .v(m_sel as i32)
+                    .v(vn as i32)
+                    .v(shard.v0 as i32)
+                    .v(0i32),
+            )?;
+            k.sync()?;
+            fence(Ordering::Acquire);
+            sc.topk64_val.as_slice()[..m_sel * 4].to_vec()
+        } else {
+            let total_f32 = shard.world * m_sel * 4;
+            k.memset_zero(dp(&sc.sample_gather), total_f32 * 4)?;
+            k.launch(
+                "glm53_log_softmax_stats_temp_bf16",
+                (m_sel as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(logits_ptr)
+                    .v(dp(&sc.nuc_rows_dev))
+                    .v(dp(&sc.nuc_probe_dev))
+                    .v(dp(&sc.nuc_invt_dev))
+                    .v(dp(&sc.sample_gather))
+                    .v(m_sel as i32)
+                    .v(vn as i32)
+                    .v(shard.v0 as i32)
+                    .v(shard.rank as i32),
+            )?;
+            self.xport.all_reduce(&self.dev, k.stream, dp(&sc.sample_gather), total_f32)?;
+            k.sync()?;
+            self.xport.check("gather_log_softmax_stats_temp")?;
+            if shard.rank != 0 {
+                return Ok(vec![(f32::NEG_INFINITY, 0.0, None); m_sel]);
+            }
+            crate::glm53::gpu::dtoh_subslice(&self.dev, &sc.sample_gather, total_f32)?
+        };
+
+        let mut out = Vec::with_capacity(m_sel);
+        for r in 0..m_sel {
+            let mut gmax = f64::NEG_INFINITY;
+            let mut probe_logit = None;
+            for rk in 0..shard.world {
+                let b = (rk * m_sel + r) * 4;
+                let m = raw[b];
+                let s = raw[b + 1];
+                if m.is_finite() && m > -1.0e29 && s.is_finite() && s > 0.0 && (m as f64) > gmax {
+                    gmax = m as f64;
+                }
+                if raw[b + 3] > 0.5 && raw[b + 2].is_finite() && raw[b + 2] > -1.0e29 {
+                    probe_logit = Some(raw[b + 2]);
+                }
+            }
+            let mut gsum = 0.0f64;
+            if gmax.is_finite() {
+                let inv_t = inv_temps[r] as f64;
+                for rk in 0..shard.world {
+                    let b = (rk * m_sel + r) * 4;
+                    let m = raw[b];
+                    let s = raw[b + 1];
+                    if m.is_finite() && m > -1.0e29 && s.is_finite() && s > 0.0 {
+                        gsum += (s as f64) * (((m as f64) - gmax) * inv_t).exp();
+                    }
+                }
+            }
+            out.push((
+                if gmax.is_finite() { gmax as f32 } else { f32::NEG_INFINITY },
+                gsum,
+                probe_logit,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Compute global 256-bin log-histogram across `[0, 16)` in `(gmax - logit) * inv_temp` (`ST-SAMP-020`).
+    pub fn compute_nucleus_bins_rows(
+        &self,
+        sc: &mut Glm53Scratch,
+        logits_ptr: u64,
+        row_ids: &[i32],
+        gmax: &[f32],
+        inv_temps: &[f32],
+    ) -> Result<Vec<f32>> {
+        let m_sel = row_ids.len();
+        ensure!(m_sel >= 1 && m_sel <= MAX_VERIFY_GLM53);
+        ensure!(gmax.len() == m_sel && inv_temps.len() == m_sel);
+        let k = self.kernels;
+        let shard = &self.weights.shard;
+        let total_bins = m_sel * 256;
+
+        sc.nuc_rows_dev.as_mut_slice()[..m_sel].copy_from_slice(row_ids);
+        sc.nuc_gmax_dev.as_mut_slice()[..m_sel].copy_from_slice(gmax);
+        sc.nuc_invt_dev.as_mut_slice()[..m_sel].copy_from_slice(inv_temps);
+        fence(Ordering::Release);
+
+        k.memset_zero(dp(&sc.nuc_bins_dev), total_bins * 4)?;
+        k.launch(
+            "glm53_nucleus_bins_bf16",
+            (m_sel as u32, 8, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits_ptr)
+                .v(dp(&sc.nuc_rows_dev))
+                .v(dp(&sc.nuc_gmax_dev))
+                .v(dp(&sc.nuc_invt_dev))
+                .v(dp(&sc.nuc_bins_dev))
+                .v(m_sel as i32)
+                .v(shard.vocab_local() as i32),
+        )?;
+        if shard.world > 1 {
+            self.xport.all_reduce(&self.dev, k.stream, dp(&sc.nuc_bins_dev), total_bins)?;
+        }
+        k.sync()?;
+        if shard.world > 1 {
+            self.xport.check("compute_nucleus_bins_rows")?;
+            if shard.rank != 0 {
+                return Ok(Vec::new());
+            }
+        }
+        crate::glm53::gpu::dtoh_subslice(&self.dev, &sc.nuc_bins_dev, total_bins)
+    }
+
+    /// Collect all local `(logit, global_id)` candidates with `logit >= thresh[r]` (up to `2048`/row).
+    pub fn collect_nucleus_above_thresh_local(
+        &self,
+        sc: &mut Glm53Scratch,
+        logits_ptr: u64,
+        row_ids: &[i32],
+        thresh: &[f32],
+    ) -> Result<Vec<Vec<(f32, u32)>>> {
+        let m_sel = row_ids.len();
+        ensure!(m_sel >= 1 && m_sel <= MAX_VERIFY_GLM53 && thresh.len() == m_sel);
+        const CAP: usize = 2048;
+        let k = self.kernels;
+        let shard = &self.weights.shard;
+
+        sc.nuc_rows_dev.as_mut_slice()[..m_sel].copy_from_slice(row_ids);
+        sc.nuc_thresh_dev.as_mut_slice()[..m_sel].copy_from_slice(thresh);
+        sc.nuc_cnt_dev.as_mut_slice()[..m_sel].fill(0);
+        fence(Ordering::Release);
+
+        k.launch(
+            "glm53_collect_above_thresh_bf16",
+            (m_sel as u32, 8, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(logits_ptr)
+                .v(dp(&sc.nuc_rows_dev))
+                .v(dp(&sc.nuc_thresh_dev))
+                .v(dp(&sc.nuc_cnt_dev))
+                .v(dp(&sc.nuc_vals_dev))
+                .v(dp(&sc.nuc_ids_dev))
+                .v(m_sel as i32)
+                .v(shard.vocab_local() as i32)
+                .v(shard.v0 as i32)
+                .v(CAP as i32),
+        )?;
+        k.sync()?;
+        fence(Ordering::Acquire);
+
+        let counts = sc.nuc_cnt_dev.as_slice()[..m_sel].to_vec();
+        let max_kept = counts.iter().map(|&c| (c.max(0) as usize).min(CAP)).max().unwrap_or(0);
+        if max_kept == 0 {
+            return Ok(vec![Vec::new(); m_sel]);
+        }
+        let all_v = crate::glm53::gpu::dtoh_subslice(&self.dev, &sc.nuc_vals_dev, m_sel * CAP)?;
+        let all_i = crate::glm53::gpu::dtoh_subslice(&self.dev, &sc.nuc_ids_dev, m_sel * CAP)?;
+        let mut out = vec![Vec::new(); m_sel];
+        for r in 0..m_sel {
+            let n_kept = (counts[r].max(0) as usize).min(CAP);
+            let mut row = Vec::with_capacity(n_kept);
+            for j in 0..n_kept {
+                let idx = r * CAP + j;
+                let id = all_i[idx];
+                let v = all_v[idx];
+                if id >= 0 && v.is_finite() && v > -1.0e29 {
+                    row.push((v, id as u32));
+                }
+            }
+            if shard.world == 1 {
+                row.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+            }
+            out[r] = row;
+        }
+        Ok(out)
+    }
+
+    /// Derive a conservative logit threshold from global 256-bin log-histogram covering `top_p`/`min_p`.
+    pub fn nucleus_thresh_from_bins(
+        bins: &[f32],
+        gmax: f32,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        has_penalties: bool,
+    ) -> f32 {
+        if !gmax.is_finite() || gmax <= -1.0e29 || inv_temp <= 0.0 {
+            return f32::NEG_INFINITY;
+        }
+        let mut th = f32::NEG_INFINITY;
+        if top_p > 0.0 && top_p < 1.0 && bins.len() >= 256 {
+            let tot: f64 = bins[..256].iter().map(|&b| b.max(0.0) as f64).sum();
+            let target = (top_p as f64) * tot;
+            let mut acc = 0.0f64;
+            let mut cut_b = 255usize;
+            for (b, &bv) in bins[..256].iter().enumerate() {
+                acc += bv.max(0.0) as f64;
+                if acc >= target {
+                    cut_b = b;
+                    break;
+                }
+            }
+            let max_d = ((cut_b + 1) as f32) * 0.0625 + if has_penalties { 0.25 } else { 0.0 };
+            th = gmax - max_d / inv_temp - 1e-4;
+        }
+        if min_p > 0.0 && min_p < 1.0 && !has_penalties {
+            let th_minp = gmax + min_p.ln() / inv_temp - 1e-4;
+            th = if th.is_finite() { th.max(th_minp) } else { th_minp };
+        }
+        if th.is_finite() {
+            th
+        } else {
+            gmax - 16.0 / inv_temp - 1e-4
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Glm53Engine;
+    use crate::glm53::gpu::{dp, Glm53Kernels, KArgs, MappedBuf};
+    use crate::glm53::model::SEL_STRIDE;
+    use anyhow::Result;
+    use cudarc::driver::CudaDevice;
+    use std::sync::atomic::{fence, Ordering};
+
+    #[test]
+    fn glm53_nucleus_thresh_from_bins_sanity() {
+        let mut bins = [0.0f32; 256];
+        // Mass 0.50 in bin 0, 0.30 in bin 4, 0.15 in bin 10, 0.05 in bin 40 -> top_p=0.95 stops at bin 10
+        bins[0] = 0.50;
+        bins[4] = 0.30;
+        bins[10] = 0.15;
+        bins[40] = 0.05;
+        let th = Glm53Engine::nucleus_thresh_from_bins(&bins, 12.0, 1.0, 0.95, 0.0, false);
+        let expect = 12.0 - 11.0 * 0.0625 - 1e-4;
+        assert!((th - expect).abs() < 1e-5, "th={th} expect={expect}");
+        // min_p = 0.60 -> ln(0.60) = -0.5108, overrides looser top_p threshold (-0.6875)
+        let th_mp = Glm53Engine::nucleus_thresh_from_bins(&bins, 12.0, 1.0, 0.95, 0.60, false);
+        let expect_mp = 12.0 + 0.60f32.ln() - 1e-4;
+        assert!((th_mp - expect_mp).abs() < 1e-5);
+    }
+
+    #[test]
+    fn glm53_ban_temp_softmax_and_nucleus_collect_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+        let m = 2usize;
+        let v_loc = 4096usize;
+        let v_offset = 1000usize;
+
+        // Build BF16 logits for 2 rows:
+        //   Row 0: 400 tokens at ~[9.5..10.0], rest at -5.0 -> top_p=0.95 overflows top-64!
+        //   Row 1: sharp peak 12.0 at tok=42 + EOS=100 at 15.0 (which we ban with glm53_ban_tokens_rows!).
+        let mut h_bf16 = vec![half::bf16::from_f32(-5.0).to_bits(); m * v_loc];
+        for i in 0..400 {
+            let val = 10.0 - (i as f32) * 0.0012;
+            h_bf16[i] = half::bf16::from_f32(val).to_bits();
+        }
+        h_bf16[v_loc + 42] = half::bf16::from_f32(12.0).to_bits();
+        h_bf16[v_loc + 100] = half::bf16::from_f32(15.0).to_bits();
+
+        let logits_dev = dev.htod_sync_copy(&h_bf16)?;
+
+        // 1. Test glm53_ban_tokens_rows: ban row=1, local_tok=100 (originally max 15.0)
+        let mut ban_rows: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 4)?;
+        let mut ban_toks: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 4)?;
+        ban_rows.as_mut_slice()[0] = 1;
+        ban_toks.as_mut_slice()[0] = 100;
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_ban_tokens_rows",
+            (1u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&logits_dev))
+                .v(dp(&ban_rows))
+                .v(dp(&ban_toks))
+                .v(v_loc as i32)
+                .v(1i32),
+        )?;
+
+        // 2. Test glm53_log_softmax_stats_temp_bf16 on [row 0 @ T=1.0, row 1 @ T=0.5]
+        let mut row_ids: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 2)?;
+        let mut probe_ids: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 2)?;
+        let mut inv_temps: MappedBuf<f32> = MappedBuf::alloc_zeros(&dev, 2)?;
+        let out_stats: MappedBuf<f32> = MappedBuf::alloc_zeros(&dev, 8)?;
+        row_ids.as_mut_slice()[..2].copy_from_slice(&[0, 1]);
+        probe_ids.as_mut_slice()[..2].copy_from_slice(&[(v_offset + 5) as i32, (v_offset + 42) as i32]);
+        inv_temps.as_mut_slice()[..2].copy_from_slice(&[1.0f32, 2.0f32]);
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_log_softmax_stats_temp_bf16",
+            (2u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&logits_dev))
+                .v(dp(&row_ids))
+                .v(dp(&probe_ids))
+                .v(dp(&inv_temps))
+                .v(dp(&out_stats))
+                .v(2i32)
+                .v(v_loc as i32)
+                .v(v_offset as i32)
+                .v(0i32),
+        )?;
+        k.sync()?;
+        fence(Ordering::Acquire);
+        let st = out_stats.as_slice();
+        // Verify row 0 gmax == 10.0 and row 1 gmax == 12.0 (15.0 banned!) + exact FP64 sum_exp
+        assert!((st[0] - 10.0).abs() < 1e-3, "row0 max={}", st[0]);
+        assert!((st[4] - 12.0).abs() < 1e-3, "row1 max={} (ban failed!)", st[4]);
+        let mut ref_sum0 = 0.0f64;
+        for i in 0..v_loc {
+            let v = half::bf16::from_bits(h_bf16[i]).to_f32() as f64;
+            ref_sum0 += (v - st[0] as f64).exp();
+        }
+        assert!(
+            ((st[1] as f64) - ref_sum0).abs() / ref_sum0 < 1e-5,
+            "row0 sum_exp={} ref={ref_sum0}",
+            st[1]
+        );
+        assert!(st[7] > 0.5 && (st[6] - 12.0).abs() < 1e-3);
+
+        // 3. Test glm53_nucleus_bins_bf16 + glm53_collect_above_thresh_bf16 on row 0
+        let mut nuc_rows: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        let mut nuc_gmax: MappedBuf<f32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        let mut nuc_invt: MappedBuf<f32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        let mut nuc_thresh: MappedBuf<f32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        let nuc_bins = dev.alloc_zeros::<f32>(256)?;
+        let nuc_cnt: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        let nuc_vals = dev.alloc_zeros::<f32>(2048)?;
+        let nuc_ids = dev.alloc_zeros::<i32>(2048)?;
+        nuc_rows.as_mut_slice()[0] = 0;
+        nuc_gmax.as_mut_slice()[0] = st[0];
+        nuc_invt.as_mut_slice()[0] = 1.0;
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_nucleus_bins_bf16",
+            (1u32, 8, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&logits_dev))
+                .v(dp(&nuc_rows))
+                .v(dp(&nuc_gmax))
+                .v(dp(&nuc_invt))
+                .v(dp(&nuc_bins))
+                .v(1i32)
+                .v(v_loc as i32),
+        )?;
+        k.sync()?;
+        let bins = dev.dtoh_sync_copy(&nuc_bins)?;
+        let th = Glm53Engine::nucleus_thresh_from_bins(&bins, st[0], 1.0, 0.95, 0.0, false);
+        nuc_thresh.as_mut_slice()[0] = th;
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_collect_above_thresh_bf16",
+            (1u32, 8, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&logits_dev))
+                .v(dp(&nuc_rows))
+                .v(dp(&nuc_thresh))
+                .v(dp(&nuc_cnt))
+                .v(dp(&nuc_vals))
+                .v(dp(&nuc_ids))
+                .v(1i32)
+                .v(v_loc as i32)
+                .v(v_offset as i32)
+                .v(2048i32),
+        )?;
+        k.sync()?;
+        fence(Ordering::Acquire);
+        let cnt = nuc_cnt.as_slice()[0] as usize;
+        assert!(cnt >= 380 && cnt <= 400, "expected full 380..400 tail collected, got {cnt} (th={th})");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_kda_conv_rec_fused_and_batch_0ulp_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+        let h_loc = 8usize;
+        let c = h_loc * 128;
+        let m_tot = 13usize; // 4 slots: m=[1, 4, 3, 5], mixed journal & non-journal
+        let j_cap = 32usize;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f = |scale: f32| -> f32 {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            let u = ((seed.wrapping_mul(0x2545_f491_4f6c_dd1d)) >> 40) as f32 / ((1u32 << 24) as f32);
+            (u - 0.5) * 2.0 * scale
+        };
+        let to_bf16 = |xs: &[f32]| -> Vec<u16> {
+            xs.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect()
+        };
+
+        let xq_h = to_bf16(&(0..m_tot * c).map(|_| next_f(0.8)).collect::<Vec<_>>());
+        let xk_h = to_bf16(&(0..m_tot * c).map(|_| next_f(0.8)).collect::<Vec<_>>());
+        let xv_h = to_bf16(&(0..m_tot * c).map(|_| next_f(0.8)).collect::<Vec<_>>());
+        let fb_h = to_bf16(&(0..m_tot * c).map(|_| next_f(1.2)).collect::<Vec<_>>());
+        let gb_h = to_bf16(&(0..m_tot * c).map(|_| next_f(1.2)).collect::<Vec<_>>());
+        let beta_h = to_bf16(&(0..m_tot * h_loc).map(|_| next_f(1.0)).collect::<Vec<_>>());
+        let wq_h: Vec<f32> = (0..c * 4).map(|_| next_f(0.4)).collect();
+        let wk_h: Vec<f32> = (0..c * 4).map(|_| next_f(0.4)).collect();
+        let wv_h: Vec<f32> = (0..c * 4).map(|_| next_f(0.4)).collect();
+        let a_log_h: Vec<f32> = (0..h_loc).map(|_| next_f(0.3)).collect();
+        let dt_b_h: Vec<f32> = (0..c).map(|_| next_f(0.2)).collect();
+        let onw_h: Vec<f32> = (0..128).map(|_| 0.8 + next_f(0.2)).collect();
+
+        let d_xq = dev.htod_sync_copy(&xq_h)?;
+        let d_xk = dev.htod_sync_copy(&xk_h)?;
+        let d_xv = dev.htod_sync_copy(&xv_h)?;
+        let d_fb = dev.htod_sync_copy(&fb_h)?;
+        let d_gb = dev.htod_sync_copy(&gb_h)?;
+        let d_beta = dev.htod_sync_copy(&beta_h)?;
+        let d_wq = dev.htod_sync_copy(&wq_h)?;
+        let d_wk = dev.htod_sync_copy(&wk_h)?;
+        let d_wv = dev.htod_sync_copy(&wv_h)?;
+        let d_alog = dev.htod_sync_copy(&a_log_h)?;
+        let d_dtb = dev.htod_sync_copy(&dt_b_h)?;
+        let d_onw = dev.htod_sync_copy(&onw_h)?;
+
+        let spans = [(0usize, 1usize, false), (1, 4, true), (5, 3, false), (8, 5, true)];
+        let init_q = (0..4)
+            .map(|_| to_bf16(&(0..3 * c).map(|_| next_f(0.5)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let init_k = (0..4)
+            .map(|_| to_bf16(&(0..3 * c).map(|_| next_f(0.5)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let init_v = (0..4)
+            .map(|_| to_bf16(&(0..3 * c).map(|_| next_f(0.5)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let init_s = (0..4)
+            .map(|_| (0..h_loc * 16384).map(|_| next_f(0.2)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+
+        // Reference path per slot using separate conv1d_silu_qkv + recurrent[_journal] + o_norm_sigmoid
+        let d_oq = dev.alloc_zeros::<u16>(m_tot * c)?;
+        let d_ok = dev.alloc_zeros::<u16>(m_tot * c)?;
+        let d_ov = dev.alloc_zeros::<u16>(m_tot * c)?;
+        let ref_out = dev.alloc_zeros::<u16>(m_tot * c)?;
+        let ref_snap_q = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let ref_snap_k = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let ref_snap_v = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let ref_j_sk = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let ref_j_sg = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let ref_j_dl = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let mut j_len_zero: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 1)?;
+        j_len_zero.as_mut_slice()[0] = 0;
+
+        let mut ref_sq = Vec::new();
+        let mut ref_sk = Vec::new();
+        let mut ref_sv = Vec::new();
+        let mut ref_rs = Vec::new();
+        for s in 0..4 {
+            let sq = dev.htod_sync_copy(&init_q[s])?;
+            let sk = dev.htod_sync_copy(&init_k[s])?;
+            let sv = dev.htod_sync_copy(&init_v[s])?;
+            let rs = dev.htod_sync_copy(&init_s[s])?;
+            let (row_off, r_s, use_j) = spans[s];
+            let rc_b = (row_off * c * 2) as u64;
+            let rb_b = (row_off * h_loc * 2) as u64;
+            let (spq, spk, spv) = if use_j {
+                let off = (row_off * 3 * c * 2) as u64;
+                (dp(&ref_snap_q) + off, dp(&ref_snap_k) + off, dp(&ref_snap_v) + off)
+            } else {
+                (0, 0, 0)
+            };
+            k.launch(
+                "glm53_kda_conv1d_silu_qkv",
+                (((c + 255) / 256) as u32, 3, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_xq) + rc_b).v(dp(&d_xk) + rc_b).v(dp(&d_xv) + rc_b)
+                    .v(dp(&d_wq)).v(dp(&d_wk)).v(dp(&d_wv))
+                    .v(dp(&sq)).v(dp(&sk)).v(dp(&sv))
+                    .v(dp(&d_oq) + rc_b).v(dp(&d_ok) + rc_b).v(dp(&d_ov) + rc_b)
+                    .v(spq).v(spk).v(spv)
+                    .v(r_s as i32).v(c as i32),
+            )?;
+            if use_j {
+                let j_b = (row_off * c * 4) as u64;
+                k.launch(
+                    "glm53_kda_recurrent_journal",
+                    ((h_loc * 4) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&d_oq) + rc_b).v(dp(&d_ok) + rc_b).v(dp(&d_ov) + rc_b)
+                        .v(dp(&d_fb) + rc_b).v(dp(&d_beta) + rb_b)
+                        .v(dp(&d_alog)).v(dp(&d_dtb)).v(dp(&rs))
+                        .v(dp(&ref_out) + rc_b)
+                        .v(dp(&ref_j_sk) + j_b).v(dp(&ref_j_sg) + j_b).v(dp(&ref_j_dl) + j_b)
+                        .v(dp(&j_len_zero)).v(r_s as i32).v(h_loc as i32).v(-5.0f32),
+                )?;
+            } else {
+                k.launch(
+                    "glm53_kda_recurrent",
+                    ((h_loc * 4) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(dp(&d_oq) + rc_b).v(dp(&d_ok) + rc_b).v(dp(&d_ov) + rc_b)
+                        .v(dp(&d_fb) + rc_b).v(dp(&d_beta) + rb_b)
+                        .v(dp(&d_alog)).v(dp(&d_dtb)).v(dp(&rs))
+                        .v(dp(&ref_out) + rc_b)
+                        .v(0u64).v(0u64).v(0u64).v(0u64)
+                        .v(r_s as i32).v(h_loc as i32).v(-5.0f32),
+                )?;
+            }
+            ref_sq.push(sq);
+            ref_sk.push(sk);
+            ref_sv.push(sv);
+            ref_rs.push(rs);
+        }
+        k.launch(
+            "glm53_kda_o_norm_sigmoid",
+            (h_loc as u32, m_tot as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&ref_out)).v(dp(&d_gb)).v(dp(&d_onw))
+                .v(m_tot as i32).v(h_loc as i32).v(1e-6f32),
+        )?;
+        k.sync()?;
+
+        // Solo fused test on slot 1 (journal m=4 with pre-populated j_len=2 replay!)
+        let solo_sq = dev.htod_sync_copy(&init_q[1])?;
+        let solo_sk = dev.htod_sync_copy(&init_k[1])?;
+        let solo_sv = dev.htod_sync_copy(&init_v[1])?;
+        let solo_rs = dev.htod_sync_copy(&init_s[1])?;
+        let solo_out = dev.alloc_zeros::<u16>(4 * c)?;
+        let solo_spq = dev.alloc_zeros::<u16>(4 * 3 * c)?;
+        let solo_spk = dev.alloc_zeros::<u16>(4 * 3 * c)?;
+        let solo_spv = dev.alloc_zeros::<u16>(4 * 3 * c)?;
+        let solo_jsk = dev.alloc_zeros::<f32>(4 * c)?;
+        let solo_jsg = dev.alloc_zeros::<f32>(4 * c)?;
+        let solo_jdl = dev.alloc_zeros::<f32>(4 * c)?;
+        k.launch(
+            "glm53_kda_conv_rec_fused",
+            (h_loc as u32, 1, 1),
+            (512, 1, 1),
+            65_536,
+            KArgs::new()
+                .v(dp(&d_xq) + (c * 2) as u64)
+                .v(dp(&d_xk) + (c * 2) as u64)
+                .v(dp(&d_xv) + (c * 2) as u64)
+                .v(dp(&d_fb) + (c * 2) as u64)
+                .v(dp(&d_gb) + (c * 2) as u64)
+                .v(dp(&d_beta) + (h_loc * 2) as u64)
+                .v(dp(&d_wq)).v(dp(&d_wk)).v(dp(&d_wv))
+                .v(dp(&d_alog)).v(dp(&d_dtb)).v(dp(&d_onw))
+                .v(dp(&solo_sq)).v(dp(&solo_sk)).v(dp(&solo_sv)).v(dp(&solo_rs))
+                .v(dp(&solo_out))
+                .v(dp(&solo_spq)).v(dp(&solo_spk)).v(dp(&solo_spv))
+                .v(dp(&solo_jsk)).v(dp(&solo_jsg)).v(dp(&solo_jdl))
+                .v(dp(&j_len_zero)).v(4i32).v(h_loc as i32).v(-5.0f32).v(1e-6f32).v(1i32),
+        )?;
+
+        // Batch fused path (`glm53_kda_batch_fused`)
+        let bf_out = dev.alloc_zeros::<u16>(m_tot * c)?;
+        let bf_snap_q = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let bf_snap_k = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let bf_snap_v = dev.alloc_zeros::<u16>(m_tot * 3 * c)?;
+        let bf_j_sk = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let bf_j_sg = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let bf_j_dl = dev.alloc_zeros::<f32>(j_cap * c)?;
+        let mut bf_sq = Vec::new();
+        let mut bf_sk = Vec::new();
+        let mut bf_sv = Vec::new();
+        let mut bf_rs = Vec::new();
+        let mut batch_slots: MappedBuf<crate::glm53::gpu::Glm53KdaBatchSlot> = MappedBuf::alloc_zeros(&dev, 4)?;
+        for s in 0..4 {
+            bf_sq.push(dev.htod_sync_copy(&init_q[s])?);
+            bf_sk.push(dev.htod_sync_copy(&init_k[s])?);
+            bf_sv.push(dev.htod_sync_copy(&init_v[s])?);
+            bf_rs.push(dev.htod_sync_copy(&init_s[s])?);
+            let (row_off, r_s, use_j) = spans[s];
+            let rc_b = (row_off * c * 2) as u64;
+            let rb_b = (row_off * h_loc * 2) as u64;
+            let s_off = (row_off * 3 * c * 2) as u64;
+            let j_off = (row_off * c * 4) as u64;
+            batch_slots.as_mut_slice()[s] = crate::glm53::gpu::Glm53KdaBatchSlot {
+                xq: dp(&d_xq) + rc_b,
+                xk: dp(&d_xk) + rc_b,
+                xv: dp(&d_xv) + rc_b,
+                fb: dp(&d_fb) + rc_b,
+                gb: dp(&d_gb) + rc_b,
+                beta: dp(&d_beta) + rb_b,
+                sq_st: dp(&bf_sq[s]),
+                sk_st: dp(&bf_sk[s]),
+                sv_st: dp(&bf_sv[s]),
+                rec_s: dp(&bf_rs[s]),
+                out: dp(&bf_out) + rc_b,
+                snap_q: if use_j { dp(&bf_snap_q) + s_off } else { 0 },
+                snap_k: if use_j { dp(&bf_snap_k) + s_off } else { 0 },
+                snap_v: if use_j { dp(&bf_snap_v) + s_off } else { 0 },
+                j_sk: if use_j { dp(&bf_j_sk) + j_off } else { 0 },
+                j_sg: if use_j { dp(&bf_j_sg) + j_off } else { 0 },
+                j_delta: if use_j { dp(&bf_j_dl) + j_off } else { 0 },
+                m_rows: r_s as i32,
+                use_journal: i32::from(use_j),
+            };
+        }
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_kda_batch_fused",
+            (h_loc as u32, 4u32, 1),
+            (512, 1, 1),
+            65_536,
+            KArgs::new()
+                .v(dp(&batch_slots))
+                .v(dp(&d_wq)).v(dp(&d_wk)).v(dp(&d_wv))
+                .v(dp(&d_alog)).v(dp(&d_dtb)).v(dp(&d_onw))
+                .v(dp(&j_len_zero)).v(4i32).v(h_loc as i32).v(-5.0f32).v(1e-6f32),
+        )?;
+        k.sync()?;
+
+        let ref_o_h = dev.dtoh_sync_copy(&ref_out)?;
+        assert_eq!(ref_o_h, dev.dtoh_sync_copy(&bf_out)?, "batch fused out mismatch");
+        assert_eq!(ref_o_h[c..5 * c], dev.dtoh_sync_copy(&solo_out)?[..], "solo fused out mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&ref_snap_q)?, dev.dtoh_sync_copy(&bf_snap_q)?, "snap_q mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&ref_j_sk)?, dev.dtoh_sync_copy(&bf_j_sk)?, "j_sk mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&ref_j_dl)?, dev.dtoh_sync_copy(&bf_j_dl)?, "j_delta mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&solo_sq)?, dev.dtoh_sync_copy(&ref_sq[1])?, "solo sq mismatch");
+        for s in 0..4 {
+            assert_eq!(dev.dtoh_sync_copy(&ref_rs[s])?, dev.dtoh_sync_copy(&bf_rs[s])?, "rec_s[{s}] mismatch");
+            assert_eq!(dev.dtoh_sync_copy(&ref_sq[s])?, dev.dtoh_sync_copy(&bf_sq[s])?, "sq[{s}] mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_m32_gemm_kernels_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+        let m = 25usize;
+        let n = 64usize;
+        let kk = 256usize;
+        let x_h: Vec<u16> = (0..m * kk)
+            .map(|i| half::bf16::from_f32(((i % 19) as f32 - 9.0) * 0.1).to_bits())
+            .collect();
+        let d_x = dev.htod_sync_copy(&x_h)?;
+
+        // 1. BF16 m32
+        let w_bf16_h: Vec<u16> = (0..n * kk)
+            .map(|i| half::bf16::from_f32(((i % 23) as f32 - 11.0) * 0.08).to_bits())
+            .collect();
+        let d_w_bf16 = dev.htod_sync_copy(&w_bf16_h)?;
+        let y_ref = dev.alloc_zeros::<u16>(m * n)?;
+        let y_m32 = dev.alloc_zeros::<u16>(m * n)?;
+        k.launch(
+            "glm53_bf16_gemm",
+            (((n + 3) / 4) as u32, m as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_x)).v(dp(&d_w_bf16)).v(dp(&y_ref)).v(m as i32).v(n as i32).v(kk as i32),
+        )?;
+        k.launch(
+            "glm53_bf16_gemm_m32",
+            (((n + 3) / 4) as u32, ((m + 31) / 32) as u32, 1),
+            (128, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_x)).v(dp(&d_w_bf16)).v(dp(&y_m32)).v(m as i32).v(n as i32).v(kk as i32),
+        )?;
+
+        // 2. FP8 B32 ks8_m32
+        let nt = (n + 15) / 16;
+        let g_cnt = kk / 32;
+        let w8_h: Vec<u8> = (0..nt * g_cnt * 512).map(|i| ((i * 37 + 11) % 60) as u8).collect();
+        let sc8_h: Vec<f32> = (0..n).map(|i| 0.05 + (i % 7) as f32 * 0.02).collect();
+        let d_w8 = dev.htod_sync_copy(&w8_h)?;
+        let d_sc8 = dev.htod_sync_copy(&sc8_h)?;
+        let y_fp8_ref = dev.alloc_zeros::<u16>(m * n)?;
+        let y_fp8_m32 = dev.alloc_zeros::<u16>(m * n)?;
+        k.launch(
+            "glm53_fp8_b32_dec_ks8",
+            (nt as u32, ((m + 15) / 16) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_w8)).v(dp(&d_sc8)).v(dp(&d_x)).v(dp(&y_fp8_ref)).v(m as i32).v(kk as i32).v(nt as i32).v(n as i32),
+        )?;
+        k.launch(
+            "glm53_fp8_b32_dec_ks8_m32",
+            (nt as u32, ((m + 31) / 32) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_w8)).v(dp(&d_sc8)).v(dp(&d_x)).v(dp(&y_fp8_m32)).v(m as i32).v(kk as i32).v(nt as i32).v(n as i32),
+        )?;
+
+        // 3. BF12 ks8_m32 (zero escapes)
+        let w12_h: Vec<u8> = (0..nt * g_cnt * 768).map(|i| ((i * 19 + 3) % 100) as u8).collect();
+        let esc_off_h = vec![0i32; nt + 1];
+        let esc_kv_h = vec![0u64; 1];
+        let d_w12 = dev.htod_sync_copy(&w12_h)?;
+        let d_eo = dev.htod_sync_copy(&esc_off_h)?;
+        let d_ek = dev.htod_sync_copy(&esc_kv_h)?;
+        let y_bf12_ref = dev.alloc_zeros::<u16>(m * n)?;
+        let y_bf12_m32 = dev.alloc_zeros::<u16>(m * n)?;
+        k.launch(
+            "glm53_bf12_gemm_ks8",
+            (nt as u32, ((m + 15) / 16) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_w12)).v(dp(&d_eo)).v(dp(&d_ek)).v(4u32).v(dp(&d_x)).v(dp(&y_bf12_ref)).v(m as i32).v(kk as i32).v(n as i32).v(kk as i32),
+        )?;
+        k.launch(
+            "glm53_bf12_gemm_ks8_m32",
+            (nt as u32, ((m + 31) / 32) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_w12)).v(dp(&d_eo)).v(dp(&d_ek)).v(4u32).v(dp(&d_x)).v(dp(&y_bf12_m32)).v(m as i32).v(kk as i32).v(n as i32).v(kk as i32),
+        )?;
+
+        // 4. NVFP4 ks8_m32
+        let kb = kk / 128;
+        let wn_h: Vec<u8> = (0..nt * kb * 1024).map(|i| ((i * 17 + 5) & 0x77) as u8).collect();
+        let sn_h: Vec<u8> = vec![0x38u8; nt * kb * 128];
+        let d_wn = dev.htod_sync_copy(&wn_h)?;
+        let d_sn = dev.htod_sync_copy(&sn_h)?;
+        let y_nv4_ref = dev.alloc_zeros::<u16>(m * n)?;
+        let y_nv4_m32 = dev.alloc_zeros::<u16>(m * n)?;
+        k.launch(
+            "glm53_nv4_gemm_ks8",
+            (nt as u32, ((m + 15) / 16) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_wn)).v(dp(&d_sn)).v(1.0f32).v(dp(&d_x)).v(dp(&y_nv4_ref)).v(m as i32).v(kk as i32).v(n as i32),
+        )?;
+        k.launch(
+            "glm53_nv4_gemm_ks8_m32",
+            (nt as u32, ((m + 31) / 32) as u32, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_wn)).v(dp(&d_sn)).v(1.0f32).v(dp(&d_x)).v(dp(&y_nv4_m32)).v(m as i32).v(kk as i32).v(n as i32),
+        )?;
+
+        k.sync()?;
+        assert_eq!(dev.dtoh_sync_copy(&y_ref)?, dev.dtoh_sync_copy(&y_m32)?, "m32 bf16 mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&y_fp8_ref)?, dev.dtoh_sync_copy(&y_fp8_m32)?, "m32 fp8 mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&y_bf12_ref)?, dev.dtoh_sync_copy(&y_bf12_m32)?, "m32 bf12 mismatch");
+        assert_eq!(dev.dtoh_sync_copy(&y_nv4_ref)?, dev.dtoh_sync_copy(&y_nv4_m32)?, "m32 nv4 mismatch");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_mcta_topk_vector_mla_and_oov_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+
+        // 1. Multi-CTA Radix Top-K parity against 1-CTA reference (kv_len=36003, both kpool=4 & tokens=1)
+        let m = 2usize;
+        let kv_len = 36003usize;
+        let topk = 2048usize;
+        let stride = kv_len;
+        let mut sc_h = vec![0.0f32; m * stride];
+        for r in 0..m {
+            for j in 0..kv_len {
+                let x = ((j.wrapping_mul(2654435761) ^ (r * 999983)) % 1000003) as f32;
+                sc_h[r * stride + j] = x * 1e-6;
+            }
+        }
+        let d_sc = dev.htod_sync_copy(&sc_h)?;
+        let mut d_kvl: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, m)?;
+        d_kvl.as_mut_slice().copy_from_slice(&[kv_len as i32, kv_len as i32]);
+        fence(Ordering::Release);
+        let tmp_vals = dev.alloc_zeros::<f32>(4 * 16 * 2048)?;
+        let tmp_ids = dev.alloc_zeros::<i32>(4 * 16 * 2048)?;
+        let ref_idx = dev.alloc_zeros::<i32>(m * SEL_STRIDE)?;
+        let ref_cnt = dev.alloc_zeros::<i32>(m)?;
+        let mcta_idx = dev.alloc_zeros::<i32>(m * SEL_STRIDE)?;
+        let mcta_cnt = dev.alloc_zeros::<i32>(m)?;
+
+        for &(kdiv, ref_name) in &[(4usize, "glm53_dsa_select_topk_kpool"), (1usize, "glm53_dsa_select_topk_tokens")] {
+            let select_k = if kdiv == 4 { topk >> 2 } else { topk };
+            k.launch(
+                ref_name,
+                (m as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_sc)).v(dp(&d_kvl)).v(dp(&ref_idx)).v(dp(&ref_cnt))
+                    .v(m as i32).v(stride as i32).v(SEL_STRIDE as i32).v(topk as i32),
+            )?;
+            k.launch(
+                "glm53_dsa_select_mcta_stage1",
+                (16, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_sc)).v(dp(&d_kvl)).v(dp(&tmp_vals)).v(dp(&tmp_ids))
+                    .v(m as i32).v(stride as i32).v(kdiv as i32).v(select_k as i32),
+            )?;
+            k.launch(
+                "glm53_dsa_select_mcta_merge",
+                (m as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&tmp_vals)).v(dp(&tmp_ids)).v(dp(&d_kvl)).v(dp(&mcta_idx)).v(dp(&mcta_cnt))
+                    .v(m as i32).v(SEL_STRIDE as i32).v(kdiv as i32).v(select_k as i32).v(topk as i32),
+            )?;
+            k.sync()?;
+            let rc = dev.dtoh_sync_copy(&ref_cnt)?;
+            let mc = dev.dtoh_sync_copy(&mcta_cnt)?;
+            assert_eq!(rc, mc, "mcta count mismatch kdiv={kdiv}");
+            let ri = dev.dtoh_sync_copy(&ref_idx)?;
+            let mi = dev.dtoh_sync_copy(&mcta_idx)?;
+            for r in 0..m {
+                let c = rc[r] as usize;
+                let mut a = ri[r * SEL_STRIDE..r * SEL_STRIDE + c].to_vec();
+                let mut b = mi[r * SEL_STRIDE..r * SEL_STRIDE + c].to_vec();
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "mcta selected index set mismatch row={r} kdiv={kdiv}");
+            }
+        }
+
+        // 2. Vectorized BF12/BF16 Sparse MLA (`tc_split` with has_rope in {0, 1}) vs `mh8_split`
+        let nh_loc = 16usize;
+        let max_kv = 16384usize;
+        let split_k = 4usize;
+        let sel_k = 2048usize;
+        let scale = 1.0f32 / 16.0f32;
+        let q_h: Vec<f32> = (0..m * nh_loc * 576)
+            .map(|i| (((i * 13 + 5) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let kv_raw_h: Vec<u16> = (0..max_kv * 576)
+            .map(|i| half::bf16::from_f32((((i * 29 + 7) % 89) as f32 - 44.0) * 0.025).to_bits())
+            .collect();
+        let mut bf12_h = vec![0u8; max_kv * 864];
+        for r in 0..max_kv {
+            let dst = &mut bf12_h[r * 864..(r + 1) * 864];
+            for j in 0..576 {
+                let b = kv_raw_h[r * 576 + j];
+                let q12 = (b >> 4) & 0x0FFF;
+                dst[j] = ((q12 >> 4) & 0xFF) as u8;
+                let nib = (q12 & 0xF) as u8;
+                dst[576 + (j >> 1)] |= nib << ((j & 1) * 4);
+            }
+        }
+        let d_q = dev.htod_sync_copy(&q_h)?;
+        let d_kv16 = dev.htod_sync_copy(&kv_raw_h)?;
+        let d_kv12 = dev.htod_sync_copy(&bf12_h)?;
+        let sel_h: Vec<i32> = (0..m * SEL_STRIDE).map(|i| ((i % SEL_STRIDE) * 7) as i32 % max_kv as i32).collect();
+        let d_sel = dev.htod_sync_copy(&sel_h)?;
+        let d_selc = dev.htod_sync_copy(&vec![sel_k as i32; m])?;
+        let d_so = dev.alloc_zeros::<f32>(m * split_k * nh_loc * 512)?;
+        let d_sm = dev.alloc_zeros::<f32>(m * split_k * nh_loc * 2)?;
+        let o_mh8 = dev.alloc_zeros::<f32>(m * nh_loc * 512)?;
+        let o_tc = dev.alloc_zeros::<f32>(m * nh_loc * 512)?;
+
+        for &(use_bf12, has_rope) in &[(false, 0i32), (true, 0i32), (false, 1i32), (true, 1i32)] {
+            let p16 = if use_bf12 { 0 } else { dp(&d_kv16) };
+            let p12 = if use_bf12 { dp(&d_kv12) } else { 0 };
+            k.launch(
+                "glm53_mla_sparse_attn_mh8_split",
+                ((nh_loc / 8) as u32, m as u32, split_k as u32),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_q)).v(p16).v(p12).v(dp(&d_sel)).v(dp(&d_selc))
+                    .v(dp(&d_so)).v(dp(&d_sm))
+                    .v(m as i32).v(nh_loc as i32).v(SEL_STRIDE as i32).v(split_k as i32).v(has_rope).v(scale),
+            )?;
+            k.launch(
+                "glm53_mla_sparse_attn_reduce",
+                (nh_loc as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new().v(dp(&d_so)).v(dp(&d_sm)).v(dp(&o_mh8)).v(m as i32).v(nh_loc as i32).v(split_k as i32),
+            )?;
+            k.launch(
+                "glm53_mla_sparse_attn_tc_split",
+                (((nh_loc + 15) / 16) as u32, m as u32, split_k as u32),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_q)).v(p16).v(p12).v(dp(&d_sel)).v(dp(&d_selc))
+                    .v(dp(&d_so)).v(dp(&d_sm))
+                    .v(m as i32).v(nh_loc as i32).v(SEL_STRIDE as i32).v(split_k as i32).v(has_rope).v(scale),
+            )?;
+            k.launch(
+                "glm53_mla_sparse_attn_reduce",
+                (nh_loc as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new().v(dp(&d_so)).v(dp(&d_sm)).v(dp(&o_tc)).v(m as i32).v(nh_loc as i32).v(split_k as i32),
+            )?;
+            k.sync()?;
+            let a = dev.dtoh_sync_copy(&o_mh8)?;
+            let b = dev.dtoh_sync_copy(&o_tc)?;
+            let mut maxd = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                maxd = maxd.max((x - y).abs());
+            }
+            assert!(maxd < 2e-2, "vector MLA mismatch bf12={use_bf12} rope={has_rope}: maxd={maxd}");
+        }
+
+        // 3. DynOOV-64 shortlist splice parity
+        let n_voc = 4096usize;
+        let mut lg_h = vec![half::bf16::from_f32(-5.0).to_bits(); n_voc];
+        for i in 0..512 {
+            lg_h[i] = half::bf16::from_f32(2.0).to_bits();
+        }
+        // Plant an OOV token outside top-512 with low 2-bit score (-5.0) and verify it enters shortlist_ids[448..]
+        let oov_id = 3999i32;
+        let d_lg = dev.htod_sync_copy(&lg_h)?;
+        let d_sl_id = dev.alloc_zeros::<i32>(512)?;
+        let mut oov_dev: MappedBuf<i32> = MappedBuf::alloc_zeros(&dev, 64)?;
+        for x in oov_dev.as_mut_slice() {
+            *x = -1;
+        }
+        oov_dev.as_mut_slice()[0] = oov_id;
+        fence(Ordering::Release);
+        k.launch(
+            "glm53_drafter_shortlist_512_oov",
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new().v(dp(&d_lg)).v(dp(&d_sl_id)).v(dp(&oov_dev)).v(1i32).v(n_voc as i32),
+        )?;
+        k.sync()?;
+        let got_sl = dev.dtoh_sync_copy(&d_sl_id)?;
+        assert_eq!(got_sl[448], oov_id, "DynOOV-64 failed to splice OOV token");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_wy16_tp2_tp4_and_sp_loopback_parity() -> Result<()> {
+        let dev = CudaDevice::new(0)?;
+        let k = Glm53Kernels::global(&dev)?;
+
+        // 1. Single-launch `glm53_kda_prep_wy16_out` parity at nkda_loc = 16 (TP4) and 32 (TP2)
+        //    vs 0-ULP sequential `glm53_kda_conv1d_silu_qkv + glm53_kda_recurrent + glm53_kda_o_norm_sigmoid`.
+        let m = 96usize;
+        let d_conv = 4usize;
+        for &nkda_loc in &[16usize, 32usize] {
+            let c_loc = nkda_loc * 128;
+            let rand_bf16 = |len: usize, seed: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|i| {
+                        let v = ((((i + seed) * 37 + 13) % 97) as f32 - 48.0) * 0.015;
+                        half::bf16::from_f32(v).to_bits()
+                    })
+                    .collect()
+            };
+            let d_xq = dev.htod_sync_copy(&rand_bf16(m * c_loc, 1))?;
+            let d_xk = dev.htod_sync_copy(&rand_bf16(m * c_loc, 2))?;
+            let d_xv = dev.htod_sync_copy(&rand_bf16(m * c_loc, 3))?;
+            let d_fb = dev.htod_sync_copy(&rand_bf16(m * c_loc, 4))?;
+            let d_gb = dev.htod_sync_copy(&rand_bf16(m * c_loc, 5))?;
+            let d_beta = dev.htod_sync_copy(&rand_bf16(m * nkda_loc, 6))?;
+            let cq_h: Vec<f32> = (0..c_loc * d_conv).map(|i| ((i % 7) as f32 - 3.0) * 0.08).collect();
+            let d_cq = dev.htod_sync_copy(&cq_h)?;
+            let d_ck = dev.htod_sync_copy(&cq_h)?;
+            let d_cv = dev.htod_sync_copy(&cq_h)?;
+            let d_dtb = dev.htod_sync_copy(&vec![-0.2f32; c_loc])?;
+            let d_al = dev.htod_sync_copy(&vec![0.1f32; nkda_loc])?;
+            let d_on = dev.htod_sync_copy(&vec![1.0f32; 128])?;
+
+            let sq0 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let sk0 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let sv0 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let s0 = dev.alloc_zeros::<f32>(nkda_loc * 16384)?;
+            let oq0 = dev.alloc_zeros::<u16>(m * c_loc)?;
+            let ok0 = dev.alloc_zeros::<u16>(m * c_loc)?;
+            let ov0 = dev.alloc_zeros::<u16>(m * c_loc)?;
+            let y0 = dev.alloc_zeros::<u16>(m * c_loc)?;
+
+            k.launch(
+                "glm53_kda_conv1d_silu_qkv",
+                (((c_loc + 255) / 256) as u32, 3, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_xq)).v(dp(&d_xk)).v(dp(&d_xv))
+                    .v(dp(&d_cq)).v(dp(&d_ck)).v(dp(&d_cv))
+                    .v(dp(&sq0)).v(dp(&sk0)).v(dp(&sv0))
+                    .v(dp(&oq0)).v(dp(&ok0)).v(dp(&ov0))
+                    .v(0u64).v(0u64).v(0u64).v(m as i32).v(c_loc as i32),
+            )?;
+            k.launch(
+                "glm53_kda_recurrent",
+                ((nkda_loc * 4) as u32, 1, 1),
+                (128, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&oq0)).v(dp(&ok0)).v(dp(&ov0))
+                    .v(dp(&d_fb)).v(dp(&d_beta)).v(dp(&d_al)).v(dp(&d_dtb))
+                    .v(dp(&s0)).v(dp(&y0))
+                    .v(0u64).v(0u64).v(0u64).v(0u64)
+                    .v(m as i32).v(nkda_loc as i32).v(-5.0f32),
+            )?;
+            k.launch(
+                "glm53_kda_o_norm_sigmoid",
+                (nkda_loc as u32, m as u32, 1),
+                (128, 1, 1),
+                0,
+                KArgs::new().v(dp(&y0)).v(dp(&d_gb)).v(dp(&d_on)).v(m as i32).v(nkda_loc as i32).v(1e-6f32),
+            )?;
+
+            let sq1 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let sk1 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let sv1 = dev.alloc_zeros::<u16>(3 * c_loc)?;
+            let s1 = dev.alloc_zeros::<f32>(nkda_loc * 16384)?;
+            let y1 = dev.alloc_zeros::<u16>(m * c_loc)?;
+            k.launch(
+                "glm53_kda_prep_wy16_out",
+                (nkda_loc as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                KArgs::new()
+                    .v(dp(&d_xq)).v(dp(&d_xk)).v(dp(&d_xv))
+                    .v(dp(&d_fb)).v(dp(&d_gb)).v(dp(&d_beta))
+                    .v(dp(&d_cq)).v(dp(&d_ck)).v(dp(&d_cv))
+                    .v(dp(&d_dtb)).v(dp(&d_al)).v(dp(&d_on))
+                    .v(dp(&sq1)).v(dp(&sk1)).v(dp(&sv1)).v(dp(&s1)).v(dp(&y1))
+                    .v(m as u32).v(nkda_loc as u32).v(-5.0f32).v(1e-6f32),
+            )?;
+            k.sync()?;
+            let a = dev.dtoh_sync_copy(&y0)?;
+            let b = dev.dtoh_sync_copy(&y1)?;
+            let mut maxd = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let fx = half::bf16::from_bits(x).to_f32();
+                let fy = half::bf16::from_bits(y).to_f32();
+                maxd = maxd.max((fx - fy).abs());
+            }
+            assert!(maxd < 2e-2, "wy16_out nkda_loc={nkda_loc} mismatch maxd={maxd}");
+        }
+
+        // 2. SP RS + AG loopback parity across W=2
+        let h = 128usize;
+        let rows = 64usize;
+        let blocks = vec![(0, 32), (32, 64)];
+        let r0_data: Vec<u16> = (0..rows * h).map(|i| half::bf16::from_f32(((i % 31) as f32) * 0.05).to_bits()).collect();
+        let r1_data: Vec<u16> = (0..rows * h).map(|i| half::bf16::from_f32(((i % 19) as f32) * 0.03).to_bits()).collect();
+        let xps = crate::glm53::tp::xport::Glm53Xport::loopback_group(2, h);
+        let handles: Vec<_> = xps
+            .into_iter()
+            .zip([r0_data.clone(), r1_data.clone()])
+            .map(|(xp, data)| {
+                let blocks = blocks.clone();
+                std::thread::spawn(move || -> Result<Vec<u16>> {
+                    let d = CudaDevice::new(0)?;
+                    let buf = d.htod_sync_copy(&data)?;
+                    assert!(xp.sp_reduce_scatter_bf16(&d, std::ptr::null_mut(), dp(&buf), h, &blocks)?);
+                    assert!(xp.sp_all_gather_multi(&d, std::ptr::null_mut(), &[(dp(&buf), h * 2)], &blocks)?);
+                    Ok(d.dtoh_sync_copy(&buf)?)
+                })
+            })
+            .collect();
+        let outs: Vec<Vec<u16>> = handles.into_iter().map(|jh| jh.join().unwrap().unwrap()).collect();
+        assert_eq!(outs[0], outs[1], "SP RS+AG ranks disagree");
+        for i in 0..rows * h {
+            let want = half::bf16::from_f32(
+                half::bf16::from_bits(r0_data[i]).to_f32() + half::bf16::from_bits(r1_data[i]).to_f32(),
+            )
+            .to_bits();
+            assert_eq!(outs[0][i], want, "SP RS+AG value mismatch at {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn glm53_tp3_and_tp6_gpu_end_to_end_loopback_parity() -> Result<()> {
+        use crate::glm53::drafter::{DrafterKvSlot, DrafterSampleCfg, DrafterWorkspace, Glm53Drafter};
+        use crate::glm53::gpu::weights::{DenseDtype, Glm53Weights};
+        use crate::glm53::model::scratch::Glm53Scratch;
+        use crate::glm53::model::state::{Glm53SequenceState, KvMode};
+        use crate::glm53::pack::Glm53Pack;
+        use crate::glm53::tp::shard::Glm53Shard;
+        use crate::glm53::tp::xport::Glm53Xport;
+        use safetensors::tensor::{Dtype, TensorView};
+        use std::collections::BTreeMap;
+
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base_dir = std::env::temp_dir().join(format!("glm53_tp36_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let model_dir = base_dir.join("model");
+        let draft_dir = base_dir.join("draft");
+        std::fs::create_dir_all(&model_dir)?;
+        std::fs::create_dir_all(&draft_dir)?;
+        let _guard = CleanDir(base_dir);
+
+        // Exact GLM-5.3-Flash head counts (64 MLA / 64 KDA -> TP3 [22,21,21], TP6 [11,11,11,11,10,10]),
+        // uneven MoE intermediate (2048 -> TP3 [768,640,640], TP6 [384x4,256x2]),
+        // uneven vocab (6272 = 49*128 -> TP3 [2176,2048,2048], TP6 [1152,1024x5] so 2-bit shortlist
+        // `n_out >= 1024` runs on EVERY rank of TP1, TP3, and TP6!), mHC=true, kpool=4, NoPE MLA!
+        let (v, h, di, mi, nh, nkda, nexp) = (6272usize, 512usize, 1536usize, 2048usize, 64usize, 64usize, 6usize);
+        let q_lora = 256usize;
+        let kv_lora = 512usize;
+
+        let seed = std::cell::Cell::new(0x53F1_3636_C0DE_0001u64);
+        let next_u64 = || -> u64 {
+            let s = seed.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed.set(s);
+            s
+        };
+        let bf16_bytes = |elems: usize, scale: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(elems * 2);
+            for _ in 0..elems {
+                let u = ((next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+                let val = (u * 2.0 - 1.0) * scale;
+                out.extend_from_slice(&half::bf16::from_f32(val).to_le_bytes());
+            }
+            out
+        };
+        let bf16_ones = |elems: usize| -> Vec<u8> {
+            let one = half::bf16::from_f32(1.0).to_le_bytes();
+            let mut out = Vec::with_capacity(elems * 2);
+            for _ in 0..elems {
+                out.extend_from_slice(&one);
+            }
+            out
+        };
+        let f32_bytes = |elems: usize, lo: f32, hi: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(elems * 4);
+            for _ in 0..elems {
+                let u = ((next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+                let val = lo + u * (hi - lo);
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Write synthetic GLM-5.3-Flash 2-layer target pack
+        let cfg_json = serde_json::json!({
+            "architectures": ["Glm5NextForConditionalGeneration"],
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text",
+                "vocab_size": v,
+                "hidden_size": h,
+                "intermediate_size": di,
+                "moe_intermediate_size": mi,
+                "num_hidden_layers": 2,
+                "first_k_dense_replace": 1,
+                "num_attention_heads": nh,
+                "num_key_value_heads": nh,
+                "q_lora_rank": q_lora,
+                "kv_lora_rank": kv_lora,
+                "qk_nope_head_dim": 256,
+                "qk_rope_head_dim": 0,
+                "qk_head_dim": 256,
+                "v_head_dim": 256,
+                "mla_use_nope": true,
+                "mhc": true,
+                "hc_mult": 4,
+                "hc_sinkhorn_iters": 4,
+                "hc_eps": 1e-6,
+                "rms_norm_eps": 1e-5,
+                "swiglu_limit": 10.0,
+                "routed_scaling_factor": 2.5,
+                "n_routed_experts": nexp,
+                "num_experts_per_tok": 2,
+                "index_kpool": 4,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "indexer_types": ["full", "full"],
+                "layer_types": ["linear_attention", "deepseek_sparse_attention"],
+                "mlp_layer_types": ["dense", "sparse"],
+                "linear_attn_config": {
+                    "num_heads": nkda,
+                    "head_dim": 128,
+                    "short_conv_kernel_size": 4,
+                    "gate_lower_bound": -5.0
+                }
+            }
+        });
+        std::fs::write(model_dir.join("config.json"), cfg_json.to_string())?;
+
+        let mut owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        let pfx = "model.language_model";
+        owned.push((format!("{pfx}.embed_tokens.weight"), Dtype::BF16, vec![v, h], bf16_bytes(v * h, 0.08)));
+        owned.push((format!("{pfx}.norm.weight"), Dtype::BF16, vec![h], bf16_ones(h)));
+        owned.push(("lm_head.weight".into(), Dtype::BF16, vec![v, h], bf16_bytes(v * h, 0.08)));
+
+        for l in 0..2 {
+            let lp = format!("{pfx}.layers.{l}");
+            owned.push((format!("{lp}.input_layernorm.weight"), Dtype::BF16, vec![h], bf16_ones(h)));
+            owned.push((format!("{lp}.post_attention_layernorm.weight"), Dtype::BF16, vec![h], bf16_ones(h)));
+            for kind in ["attn", "ffn"] {
+                owned.push((format!("{lp}.hc_{kind}_fn"), Dtype::BF16, vec![24, 4 * h], bf16_bytes(24 * 4 * h, 0.02)));
+                owned.push((format!("{lp}.hc_{kind}_base"), Dtype::F32, vec![24], f32_bytes(24, -0.1, 0.1)));
+                owned.push((format!("{lp}.hc_{kind}_scale"), Dtype::F32, vec![3], f32_bytes(3, 0.05, 0.15)));
+            }
+        }
+
+        // Layer 0: KDA (64 heads -> uneven TP3/TP6 + odd b_proj!) + Dense MLP
+        let l0 = format!("{pfx}.layers.0");
+        let c_tot = nkda * 128;
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            owned.push((format!("{l0}.self_attn.{p}.weight"), Dtype::BF16, vec![c_tot, h], bf16_bytes(c_tot * h, 0.04)));
+        }
+        for p in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+            owned.push((format!("{l0}.self_attn.{p}.weight"), Dtype::F32, vec![c_tot, 1, 4], f32_bytes(c_tot * 4, -0.2, 0.2)));
+        }
+        owned.push((format!("{l0}.self_attn.f_a_proj.weight"), Dtype::BF16, vec![128, h], bf16_bytes(128 * h, 0.04)));
+        owned.push((format!("{l0}.self_attn.f_b_proj.weight"), Dtype::BF16, vec![c_tot, 128], bf16_bytes(c_tot * 128, 0.04)));
+        owned.push((format!("{l0}.self_attn.g_a_proj.weight"), Dtype::BF16, vec![128, h], bf16_bytes(128 * h, 0.04)));
+        owned.push((format!("{l0}.self_attn.g_b_proj.weight"), Dtype::BF16, vec![c_tot, 128], bf16_bytes(c_tot * 128, 0.04)));
+        owned.push((format!("{l0}.self_attn.b_proj.weight"), Dtype::BF16, vec![nkda, h], bf16_bytes(nkda * h, 0.05)));
+        owned.push((format!("{l0}.self_attn.A_log"), Dtype::F32, vec![nkda], f32_bytes(nkda, -1.0, 0.2)));
+        owned.push((format!("{l0}.self_attn.dt_bias"), Dtype::F32, vec![c_tot], f32_bytes(c_tot, -0.5, 0.5)));
+        owned.push((format!("{l0}.self_attn.o_norm.weight"), Dtype::F32, vec![128], f32_bytes(128, 0.8, 1.2)));
+        owned.push((format!("{l0}.self_attn.o_proj.weight"), Dtype::BF16, vec![h, c_tot], bf16_bytes(h * c_tot, 0.02)));
+        owned.push((format!("{l0}.mlp.gate_proj.weight"), Dtype::BF16, vec![di, h], bf16_bytes(di * h, 0.04)));
+        owned.push((format!("{l0}.mlp.up_proj.weight"), Dtype::BF16, vec![di, h], bf16_bytes(di * h, 0.04)));
+        owned.push((format!("{l0}.mlp.down_proj.weight"), Dtype::BF16, vec![h, di], bf16_bytes(h * di, 0.04)));
+
+        // Layer 1: MLA (64 heads, NoPE, kpool=4) + MoE (6 experts + shared_experts, mi=2048 -> uneven TP3/TP6!)
+        let l1 = format!("{pfx}.layers.1");
+        owned.push((format!("{l1}.self_attn.q_a_proj.weight"), Dtype::BF16, vec![q_lora, h], bf16_bytes(q_lora * h, 0.04)));
+        owned.push((format!("{l1}.self_attn.q_a_layernorm.weight"), Dtype::BF16, vec![q_lora], bf16_ones(q_lora)));
+        owned.push((format!("{l1}.self_attn.q_b_proj.weight"), Dtype::BF16, vec![nh * 256, q_lora], bf16_bytes(nh * 256 * q_lora, 0.03)));
+        owned.push((format!("{l1}.self_attn.kv_a_proj_with_mqa.weight"), Dtype::BF16, vec![kv_lora, h], bf16_bytes(kv_lora * h, 0.04)));
+        owned.push((format!("{l1}.self_attn.kv_a_layernorm.weight"), Dtype::BF16, vec![kv_lora], bf16_ones(kv_lora)));
+        owned.push((format!("{l1}.self_attn.kv_b_proj.weight"), Dtype::BF16, vec![nh * 512, kv_lora], bf16_bytes(nh * 512 * kv_lora, 0.02)));
+        owned.push((format!("{l1}.self_attn.o_proj.weight"), Dtype::BF16, vec![h, nh * 256], bf16_bytes(h * nh * 256, 0.02)));
+        owned.push((format!("{l1}.self_attn.indexer.wq_b.weight"), Dtype::BF16, vec![32 * 128, q_lora], bf16_bytes(32 * 128 * q_lora, 0.04)));
+        owned.push((format!("{l1}.self_attn.indexer.wk.weight"), Dtype::BF16, vec![128, h], bf16_bytes(128 * h, 0.04)));
+        owned.push((format!("{l1}.self_attn.indexer.k_norm.weight"), Dtype::BF16, vec![128], bf16_ones(128)));
+        owned.push((format!("{l1}.self_attn.indexer.k_norm.bias"), Dtype::BF16, vec![128], bf16_bytes(128, 0.01)));
+        owned.push((format!("{l1}.self_attn.indexer.weights_proj.weight"), Dtype::BF16, vec![32, h], bf16_bytes(32 * h, 0.04)));
+        owned.push((format!("{l1}.self_attn.indexer.index_kpool_compress_gate"), Dtype::BF16, vec![128, h], bf16_bytes(128 * h, 0.04)));
+        owned.push((format!("{l1}.self_attn.indexer.index_kpool_compress_ape"), Dtype::BF16, vec![4, 128], bf16_bytes(4 * 128, 0.04)));
+
+        owned.push((format!("{l1}.mlp.gate.weight"), Dtype::BF16, vec![nexp, h], bf16_bytes(nexp * h, 0.06)));
+        // Well-separated expert bias avoids artificial discrete top-2 tie-break flips across TP reduction orders
+        // while `gate.weight` still produces distinct continuous routing weights `topk_w` per token.
+        let router_bias: Vec<u8> = [2.0f32, -2.0, -2.0, 2.0, -2.0, -2.0]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        owned.push((format!("{l1}.mlp.gate.e_score_correction_bias"), Dtype::F32, vec![nexp], router_bias));
+        owned.push((format!("{l1}.mlp.shared_experts.gate_proj.weight"), Dtype::BF16, vec![mi, h], bf16_bytes(mi * h, 0.03)));
+        owned.push((format!("{l1}.mlp.shared_experts.up_proj.weight"), Dtype::BF16, vec![mi, h], bf16_bytes(mi * h, 0.03)));
+        owned.push((format!("{l1}.mlp.shared_experts.down_proj.weight"), Dtype::BF16, vec![h, mi], bf16_bytes(h * mi, 0.03)));
+        for e in 0..nexp {
+            owned.push((format!("{l1}.mlp.experts.{e}.gate_proj.weight"), Dtype::BF16, vec![mi, h], bf16_bytes(mi * h, 0.03)));
+            owned.push((format!("{l1}.mlp.experts.{e}.up_proj.weight"), Dtype::BF16, vec![mi, h], bf16_bytes(mi * h, 0.03)));
+            owned.push((format!("{l1}.mlp.experts.{e}.down_proj.weight"), Dtype::BF16, vec![h, mi], bf16_bytes(h * mi, 0.03)));
+        }
+
+        let mut views = BTreeMap::new();
+        for (nm, dt, sh, buf) in &owned {
+            views.insert(nm.as_str(), TensorView::new(*dt, sh.clone(), buf)?);
+        }
+        safetensors::serialize_to_file(views, None, &model_dir.join("model.safetensors"))?;
+        drop(owned);
+
+        // 2. Write synthetic 1-layer DFlash2 drafter (32Q / 8KV -> TP3 [12Q/3KV, 12Q/3KV, 8Q/2KV], TP6 [8Q/2KV x2, 4Q/1KV x4])
+        let d_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": h,
+            "intermediate_size": di,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": v,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "sliding_window": 2048,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 6271,
+                "selector_rank": 64,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            }
+        });
+        std::fs::write(draft_dir.join("config.json"), d_cfg.to_string())?;
+        let mut down: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        down.push(("fc.weight".into(), Dtype::BF16, vec![h, 2 * h], bf16_bytes(h * 2 * h, 0.04)));
+        down.push(("hidden_norm.weight".into(), Dtype::BF16, vec![h], bf16_ones(h)));
+        down.push(("norm.weight".into(), Dtype::BF16, vec![h], bf16_ones(h)));
+        down.push(("layers.0.input_layernorm.weight".into(), Dtype::BF16, vec![h], bf16_ones(h)));
+        down.push(("layers.0.post_attention_layernorm.weight".into(), Dtype::BF16, vec![h], bf16_ones(h)));
+        down.push(("layers.0.self_attn.q_norm.weight".into(), Dtype::BF16, vec![128], bf16_ones(128)));
+        down.push(("layers.0.self_attn.k_norm.weight".into(), Dtype::BF16, vec![128], bf16_ones(128)));
+        down.push(("layers.0.self_attn.q_proj.weight".into(), Dtype::BF16, vec![32 * 128, h], bf16_bytes(32 * 128 * h, 0.04)));
+        down.push(("layers.0.self_attn.k_proj.weight".into(), Dtype::BF16, vec![8 * 128, h], bf16_bytes(8 * 128 * h, 0.04)));
+        down.push(("layers.0.self_attn.v_proj.weight".into(), Dtype::BF16, vec![8 * 128, h], bf16_bytes(8 * 128 * h, 0.04)));
+        down.push(("layers.0.self_attn.o_proj.weight".into(), Dtype::BF16, vec![h, 32 * 128], bf16_bytes(h * 32 * 128, 0.03)));
+        down.push(("layers.0.mlp.gate_proj.weight".into(), Dtype::BF16, vec![di, h], bf16_bytes(di * h, 0.04)));
+        down.push(("layers.0.mlp.up_proj.weight".into(), Dtype::BF16, vec![di, h], bf16_bytes(di * h, 0.04)));
+        down.push(("layers.0.mlp.down_proj.weight".into(), Dtype::BF16, vec![h, di], bf16_bytes(h * di, 0.04)));
+        let ng = h / 16;
+        for cnm in ["attention_conv", "mlp_conv"] {
+            down.push((format!("layers.0.{cnm}.base_kernel"), Dtype::BF16, vec![2, 2, h], bf16_bytes(4 * h, 0.05)));
+            down.push((format!("layers.0.{cnm}.kernel_projection.weight"), Dtype::BF16, vec![4 * ng, h], bf16_bytes(4 * ng * h, 0.04)));
+        }
+        down.push(("candidate_selector.predecessor_codebook".into(), Dtype::BF16, vec![v, 64], bf16_bytes(v * 64, 0.05)));
+        down.push(("candidate_selector.successor_codebook".into(), Dtype::BF16, vec![v, 64], bf16_bytes(v * 64, 0.05)));
+        down.push(("candidate_selector.hidden_projection.weight".into(), Dtype::BF16, vec![64, h], bf16_bytes(64 * h, 0.04)));
+        let mut dviews = BTreeMap::new();
+        for (nm, dt, sh, buf) in &down {
+            dviews.insert(nm.as_str(), TensorView::new(*dt, sh.clone(), buf)?);
+        }
+        safetensors::serialize_to_file(dviews, None, &draft_dir.join("model.safetensors"))?;
+        drop(down);
+
+        // Prompt length 385: non-multiple of 3 AND non-multiple of 6 AND >= 64 * 6 -> exercises uneven SP prefill on TP3 & TP6!
+        let prompt: Vec<u32> = (0..385usize).map(|i| ((i * 73 + 17) % (v - 1)) as u32).collect();
+        let verify_toks: Vec<u32> = vec![11, 29, 103, 517];
+
+        struct StageCacheOffGuard;
+        impl Drop for StageCacheOffGuard {
+            fn drop(&mut self) {
+                crate::opts::test_set(crate::opt!("stage-cache"), None);
+            }
+        }
+        crate::opts::test_set(crate::opt!("stage-cache"), Some("off"));
+        let _sc_guard = StageCacheOffGuard;
+
+        #[derive(Debug)]
+        struct RunOut {
+            pf_top: Vec<(f32, u32)>,
+            pf_lse: f64,
+            pf_t_stats: (f32, f64),
+            dec_top: Vec<(f32, u32)>,
+            ver_tops: Vec<Vec<(f32, u32)>>,
+            taps_v: Vec<f32>,
+            th_v: Vec<f32>,
+            dft_h_norm: Vec<f32>,
+            iso_th_v: Vec<f32>,
+            iso_dft_h_norm: Vec<f32>,
+            dft_greedy: Vec<u32>,
+            dft_sampled_q_dists: Vec<Vec<(u32, f32)>>,
+        }
+
+        // Fixed deterministic taps [385, 2*H] for zero-noise isolated DFlash2 TP=1 vs TP=3/6 parity!
+        let iso_taps_u16: Vec<u16> = {
+            let raw = bf16_bytes(prompt.len() * 2 * h, 0.5);
+            crate::podread::pod_vec::<u16>(&raw)
+        };
+
+        let run_world = |world: usize| -> Result<RunOut> {
+            let xps: Vec<Glm53Xport> = if world == 1 {
+                vec![Glm53Xport::solo(h)]
+            } else {
+                Glm53Xport::loopback_group(world, h)
+            };
+            let handles: Vec<_> = xps
+                .into_iter()
+                .enumerate()
+                .map(|(rank, xport)| {
+                    let md = model_dir.clone();
+                    let dd = draft_dir.clone();
+                    let prompt = prompt.clone();
+                    let verify_toks = verify_toks.clone();
+                    let iso_taps_u16 = iso_taps_u16.clone();
+                    std::thread::spawn(move || -> Result<Option<RunOut>> {
+                        let dev = CudaDevice::new(0)?;
+                        let kernels: &'static Glm53Kernels = Box::leak(Box::new(Glm53Kernels::load(&dev)?));
+                        let pack = Glm53Pack::open(&md, None)?;
+                        let shard = Glm53Shard::new(&pack.cfg, world, rank)?;
+                        let weights = Glm53Weights::load_with_dense_dtype(&dev, &pack, &shard, false, DenseDtype::Bf12)?;
+                        let mut eng = Glm53Engine::new_with_kernels(&dev, kernels, weights, xport, false)?;
+                        let mut sc = Glm53Scratch::alloc(&dev, &eng.weights.cfg, &eng.weights.shard, 1024)?;
+                        let mut state = Glm53SequenceState::alloc(&dev, &eng.weights.cfg, &eng.weights.shard, 1024, KvMode::Bf12, false)?;
+                        let drafter = Glm53Drafter::load_with_kernels(&dev, kernels, &dd, &eng.weights, false)?;
+                        let mut dw = DrafterWorkspace::alloc(&dev, &drafter.weights, eng.weights.shard.vocab_local())?;
+                        let mut dslot = DrafterKvSlot::alloc(&dev, &drafter.weights)?;
+
+                        // A. Prefill 385 tokens (uneven SP prefill + taps!)
+                        let logits_ptr = dp(&sc.logits_local);
+                        eng.prefill_chunk(
+                            &mut state,
+                            &mut sc,
+                            &prompt,
+                            None,
+                            None,
+                            true,
+                            Some(super::TapRequest {
+                                layer_ids: &drafter.weights.cfg.tap_layer_ids,
+                                dst_ptr: dp(&dw.taps_bf16),
+                            }),
+                            false,
+                        )?;
+                        let pf_cands = eng.gather_topk64_rows(&mut sc, logits_ptr, 1)?;
+                        let pf_lse = eng.gather_log_softmax_stats(&mut sc, logits_ptr, 1, &[-1])?;
+                        let pf_t = eng.gather_log_softmax_stats_temp(&mut sc, logits_ptr, &[0], &[-1], &[1.25])?;
+                        let _bins = eng.compute_nucleus_bins_rows(&mut sc, logits_ptr, &[0], &[pf_t[0].0], &[1.25])?;
+
+                        // B. Drafter inject_ctx (385 rows) + propose greedy & sampled T=0.8
+                        let taps_v: Vec<f32> = crate::glm53::gpu::dtoh_subslice(
+                            &dev,
+                            &dw.taps_bf16,
+                            prompt.len() * drafter.weights.cfg.tap_concat_dim(),
+                        )?
+                        .into_iter()
+                        .map(|b| half::bf16::from_bits(b).to_f32())
+                        .collect();
+                        drafter.inject_ctx(&mut dw, &mut dslot, &eng.xport, 0, prompt.len())?;
+                        kernels.sync()?;
+                        let th_v: Vec<f32> = crate::glm53::gpu::dtoh_subslice(
+                            &dev,
+                            &dw.th_bf16,
+                            prompt.len() * h,
+                        )?
+                        .into_iter()
+                        .map(|b| half::bf16::from_bits(b).to_f32())
+                        .collect();
+                        let g_prop = drafter.propose(
+                            &mut dw,
+                            &dslot,
+                            &eng.weights,
+                            &eng.xport,
+                            42,
+                            &DrafterSampleCfg::default(),
+                            None,
+                            &[0.5; 8],
+                        )?;
+                        let s_cfg = DrafterSampleCfg {
+                            temperature: 0.8,
+                            top_p: 0.9,
+                            ..DrafterSampleCfg::default()
+                        };
+                        let s_prop = drafter.propose(
+                            &mut dw,
+                            &dslot,
+                            &eng.weights,
+                            &eng.xport,
+                            42,
+                            &s_cfg,
+                            None,
+                            &[0.25; 8],
+                        )?;
+
+                        let dft_h_u16 = crate::glm53::gpu::dtoh_subslice(
+                            &dev,
+                            &dw.h_norm,
+                            drafter.weights.cfg.num_draft_tokens() * h,
+                        )?;
+                        let dft_h_norm: Vec<f32> = dft_h_u16
+                            .into_iter()
+                            .map(|b| half::bf16::from_bits(b).to_f32())
+                            .collect();
+
+                        // B2. Zero-noise isolated DFlash2 parity (exact identical taps across TP=1/3/6)
+                        dslot.reset();
+                        dev.htod_sync_copy_into(&iso_taps_u16, &mut dw.taps_bf16.slice_mut(0..iso_taps_u16.len()))?;
+                        drafter.inject_ctx(&mut dw, &mut dslot, &eng.xport, 0, prompt.len())?;
+                        kernels.sync()?;
+                        let iso_th_v: Vec<f32> = crate::glm53::gpu::dtoh_subslice(
+                            &dev,
+                            &dw.th_bf16,
+                            prompt.len() * h,
+                        )?
+                        .into_iter()
+                        .map(|b| half::bf16::from_bits(b).to_f32())
+                        .collect();
+                        let _ = drafter.propose(
+                            &mut dw,
+                            &dslot,
+                            &eng.weights,
+                            &eng.xport,
+                            42,
+                            &DrafterSampleCfg::default(),
+                            None,
+                            &[0.5; 8],
+                        )?;
+                        let iso_dft_h_norm: Vec<f32> = crate::glm53::gpu::dtoh_subslice(
+                            &dev,
+                            &dw.h_norm,
+                            drafter.weights.cfg.num_draft_tokens() * h,
+                        )?
+                        .into_iter()
+                        .map(|b| half::bf16::from_bits(b).to_f32())
+                        .collect();
+
+                        // C. Decode M=1
+                        eng.forward_decode_or_verify(&mut state, &mut sc, &[42], false, false, None)?;
+                        let dec_cands = eng.gather_topk64_rows(&mut sc, logits_ptr, 1)?;
+
+                        // D. Verify M=4 (record_snap=true -> KDA journal + MLA split-K!)
+                        eng.forward_decode_or_verify(&mut state, &mut sc, &verify_toks, true, false, None)?;
+                        let ver_cands = eng.gather_topk64_rows(&mut sc, logits_ptr, verify_toks.len())?;
+
+                        if rank == 0 {
+                            Ok(Some(RunOut {
+                                pf_top: pf_cands[0].clone(),
+                                pf_lse: pf_lse[0].0,
+                                pf_t_stats: (pf_t[0].0, pf_t[0].1),
+                                dec_top: dec_cands[0].clone(),
+                                ver_tops: ver_cands,
+                                taps_v,
+                                th_v,
+                                dft_h_norm,
+                                iso_th_v,
+                                iso_dft_h_norm,
+                                dft_greedy: g_prop.tokens,
+                                dft_sampled_q_dists: s_prop.q_dists,
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                })
+                .collect();
+            let mut rank0 = None;
+            for jh in handles {
+                let r = jh.join().map_err(|_| anyhow::anyhow!("loopback worker panicked"))??;
+                if r.is_some() {
+                    rank0 = r;
+                }
+            }
+            rank0.ok_or_else(|| anyhow::anyhow!("missing rank 0 result"))
+        };
+
+        let ref1 = run_world(1)?;
+        for world in [3usize, 6usize] {
+            let got = run_world(world)?;
+            assert_eq!(got.pf_top[0].1, ref1.pf_top[0].1, "TP={world} prefill top-1 token mismatch");
+            assert!(
+                (got.pf_top[0].0 - ref1.pf_top[0].0).abs() < 0.08,
+                "TP={world} prefill top-1 logit {} vs {}",
+                got.pf_top[0].0,
+                ref1.pf_top[0].0
+            );
+            assert!(
+                (got.pf_lse - ref1.pf_lse).abs() < 0.08,
+                "TP={world} prefill lse {} vs {}",
+                got.pf_lse,
+                ref1.pf_lse
+            );
+            assert!(
+                (got.pf_t_stats.0 - ref1.pf_t_stats.0).abs() < 0.08,
+                "TP={world} sampled T=0.8 gmax {} vs {}",
+                got.pf_t_stats.0,
+                ref1.pf_t_stats.0
+            );
+            assert_eq!(got.dec_top[0].1, ref1.dec_top[0].1, "TP={world} decode M=1 top-1 mismatch");
+            for r in 0..verify_toks.len() {
+                assert_eq!(
+                    got.ver_tops[r][0].1, ref1.ver_tops[r][0].1,
+                    "TP={world} verify row {r} top-1 mismatch"
+                );
+                assert!(
+                    (got.ver_tops[r][0].0 - ref1.ver_tops[r][0].0).abs() < 0.08,
+                    "TP={world} verify row {r} logit {} vs {}",
+                    got.ver_tops[r][0].0,
+                    ref1.ver_tops[r][0].0
+                );
+            }
+            // Drafter backbone hidden-state parity (`fc` + uneven GQA `[3,3,2]`/`[2,2,1,1,1,1]` + MLP + final_norm)
+            let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+            };
+            let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    let (xf, yf) = (x as f64, y as f64);
+                    dot += xf * yf;
+                    na += xf * xf;
+                    nb += yf * yf;
+                }
+                dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+            };
+            let taps_diff = max_abs(&got.taps_v, &ref1.taps_v);
+            let taps_cos = cos_sim(&got.taps_v, &ref1.taps_v);
+            let th_diff = max_abs(&got.th_v, &ref1.th_v);
+            let th_cos = cos_sim(&got.th_v, &ref1.th_v);
+            let max_h_diff = max_abs(&got.dft_h_norm, &ref1.dft_h_norm);
+            let dft_h_cos = cos_sim(&got.dft_h_norm, &ref1.dft_h_norm);
+            let iso_th_diff = max_abs(&got.iso_th_v, &ref1.iso_th_v);
+            let iso_th_cos = cos_sim(&got.iso_th_v, &ref1.iso_th_v);
+            let iso_h_diff = max_abs(&got.iso_dft_h_norm, &ref1.iso_dft_h_norm);
+            let iso_h_cos = cos_sim(&got.iso_dft_h_norm, &ref1.iso_dft_h_norm);
+            assert!(
+                taps_diff < 0.05 && taps_cos > 0.9999,
+                "TP={world} target taps max_diff={taps_diff:.5} cos={taps_cos:.6}"
+            );
+            assert!(
+                th_diff < 0.15 && th_cos > 0.9998,
+                "TP={world} DFlash2 target_hidden max_diff={th_diff:.5} cos={th_cos:.6}"
+            );
+            assert!(
+                max_h_diff < 0.20 && dft_h_cos > 0.9995,
+                "TP={world} DFlash2 end-to-end hidden max_diff={max_h_diff:.5} cos={dft_h_cos:.6} (taps_diff={taps_diff:.5}, th_diff={th_diff:.5})"
+            );
+            // Zero-noise isolated DFlash2 parity (1-2 BF16 ULPs at |x|~=4 -> 0.03125..0.0625, cos > 0.99995)
+            assert!(
+                iso_th_diff < 0.065 && iso_th_cos > 0.99995,
+                "TP={world} isolated DFlash2 th max_diff={iso_th_diff:.5} cos={iso_th_cos:.6}"
+            );
+            assert!(
+                iso_h_diff < 0.065 && iso_h_cos > 0.99995,
+                "TP={world} isolated DFlash2 final hidden max_diff={iso_h_diff:.5} cos={iso_h_cos:.6}"
+            );
+            // Every draft step must also produce valid normalized T=0.8 Leviathan proposal distributions
+            // (note: on uniform random weights, per-rank 512/V_local 2-bit shortlist admits more candidates
+            // at higher TP than 512/V at TP=1, so hidden-state parity above is the exact transformer invariant!)
+            assert_eq!(got.dft_greedy.len(), ref1.dft_greedy.len());
+            assert_eq!(got.dft_sampled_q_dists.len(), ref1.dft_sampled_q_dists.len());
+            for (step, gd) in got.dft_sampled_q_dists.iter().enumerate() {
+                assert!(!gd.is_empty(), "TP={world} DFlash2 step {step} empty q_dist");
+                let sum_p: f32 = gd.iter().map(|&(_, p)| p).sum();
+                assert!((sum_p - 1.0).abs() < 1e-3, "TP={world} DFlash2 step {step} q_dist sum={sum_p}");
+            }
+            eprintln!(
+                "TP={world} PASS: pf_logit={:.4}/{:.4} lse={:.4}/{:.4} dec_tok={} ver_toks={:?} taps={:.5}(cos={:.6}) dft_h={:.5}(cos={:.6}) iso_dft=(th={:.5}, h={:.5}, cos={:.6})",
+                got.pf_top[0].0,
+                ref1.pf_top[0].0,
+                got.pf_lse,
+                ref1.pf_lse,
+                got.dec_top[0].1,
+                got.ver_tops.iter().map(|v| v[0].1).collect::<Vec<_>>(),
+                taps_diff,
+                taps_cos,
+                max_h_diff,
+                dft_h_cos,
+                iso_th_diff,
+                iso_h_diff,
+                iso_h_cos
+            );
+        }
+        Ok(())
     }
 }

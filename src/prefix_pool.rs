@@ -44,13 +44,53 @@ pub const PFXPOOL2_MAX_DEPTH: usize = 8;
 /// Using exact `u64` integer arithmetic guarantees bit-identical victim selection across TP ranks.
 const LANDLORD_SCALE: u64 = 1024;
 
-/// Configured prefix-pool byte cap from `--prefix-pool-gb` (or `default_gb` GiB when unset).
-pub fn cap_bytes_from_opts(default_gb: u64) -> u64 {
-    let gb = crate::opts::lookup("prefix-pool-gb")
+fn explicit_opt_gib_bytes(flag: &str) -> Option<u64> {
+    crate::opts::lookup(flag)
         .and_then(crate::opts::get)
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(default_gb);
-    gb.saturating_mul(1u64 << 30)
+        .map(|gb| gb.saturating_mul(1u64 << 30))
+}
+
+/// Configured prefix-pool byte cap from `--prefix-pool-gb` (or `default_gb` GiB when unset).
+pub fn cap_bytes_from_opts(default_gb: u64) -> u64 {
+    explicit_opt_gib_bytes("prefix-pool-gb").unwrap_or_else(|| default_gb.saturating_mul(1u64 << 30))
+}
+
+/// Explicit `--prefix-pool-floor-gb` override in bytes (`None` when the flag was omitted).
+pub fn explicit_floor_bytes_from_opts() -> Option<u64> {
+    explicit_opt_gib_bytes("prefix-pool-floor-gb")
+}
+
+/// Effective UMA free-memory floor (before any transient `extra_reserve`): keeps at least
+/// `watchdog_floor + margin` when the watchdog is active, raised to any higher explicit
+/// `--prefix-pool-floor-gb` (and honors an explicit floor even if `--mem-watchdog-gb 0`).
+pub fn effective_uma_reserve_bytes(
+    watchdog_floor_bytes: u64,
+    margin_bytes: u64,
+    explicit_floor_bytes: Option<u64>,
+) -> u64 {
+    let base = if watchdog_floor_bytes > 0 {
+        watchdog_floor_bytes.saturating_add(margin_bytes)
+    } else {
+        0
+    };
+    base.max(explicit_floor_bytes.unwrap_or(0))
+}
+
+/// Live UMA free-memory floor using the given `margin_bytes`, `--mem-watchdog-gb`, and any
+/// explicit `--prefix-pool-floor-gb`.
+pub fn uma_effective_floor_bytes_for_margin(margin_bytes: u64) -> u64 {
+    effective_uma_reserve_bytes(
+        crate::memwatch::watchdog_floor_bytes(),
+        margin_bytes,
+        explicit_floor_bytes_from_opts(),
+    )
+}
+
+/// Live UMA free-memory floor using `UMA_PRESSURE_MARGIN_BYTES`, `--mem-watchdog-gb`, and any
+/// explicit `--prefix-pool-floor-gb`.
+pub fn uma_effective_floor_bytes_live() -> u64 {
+    uma_effective_floor_bytes_for_margin(UMA_PRESSURE_MARGIN_BYTES)
 }
 
 /// Bytes that must be reclaimed to restore `avail >= floor + margin` (`0` when healthy or `floor == 0`).
@@ -62,23 +102,47 @@ pub fn uma_pressure_deficit(avail_bytes: Option<u64>, floor_bytes: u64, margin_b
     floor_bytes.saturating_add(margin_bytes).saturating_sub(avail)
 }
 
+/// Bytes that must be reclaimed to keep `effective_uma_reserve + extra_reserve` free.
+pub fn uma_pressure_deficit_with_floor(
+    avail_bytes: Option<u64>,
+    watchdog_floor_bytes: u64,
+    margin_bytes: u64,
+    explicit_floor_bytes: Option<u64>,
+    extra_reserve: u64,
+) -> u64 {
+    let floor = effective_uma_reserve_bytes(
+        watchdog_floor_bytes,
+        margin_bytes,
+        explicit_floor_bytes,
+    );
+    if floor == 0 {
+        return 0;
+    }
+    let Some(avail) = avail_bytes else { return 0 };
+    floor.saturating_add(extra_reserve).saturating_sub(avail)
+}
+
 /// Live GB10 UMA pressure deficit plus an extra reserve (e.g. an incoming KV snapshot or
-/// lazy slot allocation that would otherwise overshoot `--mem-watchdog-gb`).
+/// lazy slot allocation that would otherwise overshoot `--mem-watchdog-gb` or an explicit
+/// `--prefix-pool-floor-gb`).
 pub fn uma_pressure_deficit_live_with_extra(extra_reserve: u64) -> u64 {
-    uma_pressure_deficit(
+    uma_pressure_deficit_with_floor(
         crate::memwatch::mem_available_bytes(),
         crate::memwatch::watchdog_floor_bytes(),
-        UMA_PRESSURE_MARGIN_BYTES.saturating_add(extra_reserve),
+        UMA_PRESSURE_MARGIN_BYTES,
+        explicit_floor_bytes_from_opts(),
+        extra_reserve,
     )
 }
 
-/// Live GB10 UMA pressure deficit using `/proc/meminfo` `MemAvailable` and `--mem-watchdog-gb`.
+/// Live GB10 UMA pressure deficit using `/proc/meminfo` `MemAvailable`, `--mem-watchdog-gb`,
+/// and any explicit `--prefix-pool-floor-gb`.
 pub fn uma_pressure_deficit_live() -> u64 {
     uma_pressure_deficit_live_with_extra(0)
 }
 
 /// Auto-cap UMA default `--prefix-pool-gb` against post-boot `MemAvailable` so large TP models
-/// keep `--mem-watchdog-gb + reserve_bytes` free for active slots and decode/prefill scratch.
+/// keep `floor_bytes + reserve_bytes` free for active slots and decode/prefill scratch.
 /// Explicit `--prefix-pool-gb N` overrides bypass auto-capping.
 pub fn auto_cap_uma_bytes(
     cap_bytes: u64,
@@ -86,11 +150,7 @@ pub fn auto_cap_uma_bytes(
     floor_bytes: u64,
     reserve_bytes: u64,
 ) -> u64 {
-    if crate::opts::lookup("prefix-pool-gb")
-        .and_then(crate::opts::get)
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .is_some()
-    {
+    if explicit_opt_gib_bytes("prefix-pool-gb").is_some() {
         return cap_bytes;
     }
     let Some(avail) = avail_bytes else {
@@ -99,6 +159,43 @@ pub fn auto_cap_uma_bytes(
     avail
         .saturating_sub(floor_bytes.saturating_add(reserve_bytes))
         .min(cap_bytes)
+}
+
+/// Auto-cap UMA default `--prefix-pool-gb` keeping `effective_uma_reserve + extra_reserve` free.
+pub fn auto_cap_uma_bytes_with_floor(
+    cap_bytes: u64,
+    avail_bytes: Option<u64>,
+    watchdog_floor_bytes: u64,
+    margin_bytes: u64,
+    explicit_floor_bytes: Option<u64>,
+    extra_reserve: u64,
+) -> u64 {
+    if explicit_opt_gib_bytes("prefix-pool-gb").is_some() {
+        return cap_bytes;
+    }
+    let Some(avail) = avail_bytes else {
+        return cap_bytes;
+    };
+    let reserve = effective_uma_reserve_bytes(
+        watchdog_floor_bytes,
+        margin_bytes,
+        explicit_floor_bytes,
+    )
+    .saturating_add(extra_reserve);
+    avail.saturating_sub(reserve).min(cap_bytes)
+}
+
+/// Live auto-cap helper using current `MemAvailable`, `--mem-watchdog-gb`, and any explicit
+/// `--prefix-pool-floor-gb`.
+pub fn auto_cap_uma_bytes_live(cap_bytes: u64, extra_reserve: u64) -> u64 {
+    auto_cap_uma_bytes_with_floor(
+        cap_bytes,
+        crate::memwatch::mem_available_bytes(),
+        crate::memwatch::watchdog_floor_bytes(),
+        UMA_PRESSURE_MARGIN_BYTES,
+        explicit_floor_bytes_from_opts(),
+        extra_reserve,
+    )
 }
 
 /// Discrete-GPU VRAM pressure deficit using `(free_vram, total_vram)` plus an extra reserve.
@@ -130,11 +227,8 @@ pub fn cap_bytes_from_opts_with_vram(
     reserve_bytes: u64,
     max_discrete_bytes: u64,
 ) -> u64 {
-    if let Some(gb) = crate::opts::lookup("prefix-pool-gb")
-        .and_then(crate::opts::get)
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        return gb.saturating_mul(1u64 << 30);
+    if let Some(bytes) = explicit_opt_gib_bytes("prefix-pool-gb") {
+        return bytes;
     }
     if is_uma {
         return default_gb.saturating_mul(1u64 << 30);
@@ -945,6 +1039,53 @@ mod tests {
         assert_eq!(
             uma_pressure_deficit(Some(10 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES + (3 << 30)),
             2 << 30
+        );
+        // Explicit `--prefix-pool-floor-gb 20` raises the UMA floor above `5 + 4 GiB` without compounding margin
+        assert_eq!(
+            effective_uma_reserve_bytes(5 << 30, UMA_PRESSURE_MARGIN_BYTES, Some(20 << 30)),
+            20 << 30
+        );
+        assert_eq!(
+            uma_pressure_deficit_with_floor(
+                Some(18 << 30),
+                5 << 30,
+                UMA_PRESSURE_MARGIN_BYTES,
+                Some(20 << 30),
+                2 << 30,
+            ),
+            4 << 30
+        );
+        // Unset explicit floor preserves tighter `watchdog + margin` behavior for high-utilization models
+        assert_eq!(
+            uma_pressure_deficit_with_floor(
+                Some(18 << 30),
+                5 << 30,
+                UMA_PRESSURE_MARGIN_BYTES,
+                None,
+                2 << 30,
+            ),
+            0
+        );
+        // Low explicit floor never undercuts watchdog safety, while watchdog==0 still honors explicit floor
+        assert_eq!(
+            effective_uma_reserve_bytes(5 << 30, UMA_PRESSURE_MARGIN_BYTES, Some(2 << 30)),
+            9 << 30
+        );
+        assert_eq!(
+            effective_uma_reserve_bytes(0, UMA_PRESSURE_MARGIN_BYTES, Some(20 << 30)),
+            20 << 30
+        );
+        // Boot auto-cap honors explicit floor + extra boot reserve (`38 - (20 + 2) = 16 GiB`)
+        assert_eq!(
+            auto_cap_uma_bytes_with_floor(
+                32 << 30,
+                Some(38 << 30),
+                5 << 30,
+                UMA_PRESSURE_MARGIN_BYTES,
+                Some(20 << 30),
+                2 << 30,
+            ),
+            16 << 30
         );
     }
 

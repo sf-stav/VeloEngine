@@ -27,7 +27,7 @@ pub const FRONTIER_CKPT_STRIDE: usize = 256;
 /// Device-side GDP state snapshot saved at `pos % 256 == 0` inside `FrontierReplaySlot` (`~3 MiB`).
 pub struct FrontierGdpCkpt {
     pub pos: usize,
-    pub gdp_states: CudaSlice<f32>,
+    pub gdp_states: CudaSlice<u8>,
     pub gdp_conv_q: CudaSlice<u16>,
     pub gdp_conv_k: CudaSlice<u16>,
     pub gdp_conv_v: CudaSlice<u16>,
@@ -167,7 +167,7 @@ impl FrontierReplaySlot {
         &mut self,
         dev: &Arc<CudaDevice>,
         k: &NemoChonkKernels,
-        gdp_states: &CudaSlice<f32>,
+        gdp_states: &CudaSlice<u8>,
         gdp_conv_q: &CudaSlice<u16>,
         gdp_conv_k: &CudaSlice<u16>,
         gdp_conv_v: &CudaSlice<u16>,
@@ -194,7 +194,7 @@ impl FrontierReplaySlot {
             None => {
                 self.ckpts[idx] = Some(FrontierGdpCkpt {
                     pos,
-                    gdp_states: dev.alloc_zeros::<f32>(gdp_states.len())?,
+                    gdp_states: dev.alloc_zeros::<u8>(gdp_states.len())?,
                     gdp_conv_q: dev.alloc_zeros::<u16>(gdp_conv_q.len())?,
                     gdp_conv_k: dev.alloc_zeros::<u16>(gdp_conv_k.len())?,
                     gdp_conv_v: dev.alloc_zeros::<u16>(gdp_conv_v.len())?,
@@ -202,7 +202,7 @@ impl FrontierReplaySlot {
                 self.ckpts[idx].as_mut().unwrap()
             }
         };
-        k.ptx.dtod_async(dp(&ck.gdp_states), dp(gdp_states), gdp_states.len() * 4)?;
+        k.ptx.dtod_async(dp(&ck.gdp_states), dp(gdp_states), gdp_states.len())?;
         k.ptx.dtod_async(dp(&ck.gdp_conv_q), dp(gdp_conv_q), gdp_conv_q.len() * 2)?;
         k.ptx.dtod_async(dp(&ck.gdp_conv_k), dp(gdp_conv_k), gdp_conv_k.len() * 2)?;
         k.ptx.dtod_async(dp(&ck.gdp_conv_v), dp(gdp_conv_v), gdp_conv_v.len() * 2)?;
@@ -265,7 +265,7 @@ pub fn frontier_replay_gdp(
             .flatten()
             .find(|c| c.pos == bpos)
             .expect("frontier ckpt present");
-        k.ptx.dtod_async(dp(&slot.gdp_states), dp(&ck.gdp_states), ck.gdp_states.len() * 4)?;
+        k.ptx.dtod_async(dp(&slot.gdp_states), dp(&ck.gdp_states), ck.gdp_states.len())?;
         k.ptx.dtod_async(dp(&slot.gdp_conv_q), dp(&ck.gdp_conv_q), ck.gdp_conv_q.len() * 2)?;
         k.ptx.dtod_async(dp(&slot.gdp_conv_k), dp(&ck.gdp_conv_k), ck.gdp_conv_k.len() * 2)?;
         k.ptx.dtod_async(dp(&slot.gdp_conv_v), dp(&ck.gdp_conv_v), ck.gdp_conv_v.len() * 2)?;
@@ -377,6 +377,10 @@ pub fn attach_snapshot_first_tok_h(
     k.ptx.dtod_async(dp(&sh), dp(&slot.slot_h_final), sh.len() * 2)?;
     snap.byte_cost += sh.len() * 2;
     snap.slot_h_final = Some(sh);
+    let mut sm = dev.alloc_zeros::<u16>(slot.slot_h_mtp.len())?;
+    k.ptx.dtod_async(dp(&sm), dp(&slot.slot_h_mtp), sm.len() * 2)?;
+    snap.byte_cost += sm.len() * 2;
+    snap.slot_h_mtp = Some(sm);
     snap.first_tok = first_tok;
     Ok(())
 }
@@ -389,6 +393,11 @@ pub fn restore_snapshot_h_final(
 ) -> Result<()> {
     if let Some(ref sh) = snap.slot_h_final {
         k.ptx.dtod_async(dp(&slot.slot_h_final), dp(sh), sh.len() * 2)?;
+    }
+    if let Some(ref sm) = snap.slot_h_mtp {
+        k.ptx.dtod_async(dp(&slot.slot_h_mtp), dp(sm), sm.len() * 2)?;
+    } else if let Some(ref sh) = snap.slot_h_final {
+        k.ptx.dtod_async(dp(&slot.slot_h_mtp), dp(sh), sh.len() * 2)?;
     }
     Ok(())
 }
@@ -410,6 +419,8 @@ pub struct HostSnapMeta {
     pub gdp_ck_u16_len: usize,
     pub gdp_cv_u16_len: usize,
     pub h_u16_len: Option<usize>,
+    #[serde(default)]
+    pub h_mtp_u16_len: Option<usize>,
     pub page_sigs: Vec<u64>,
     pub df2_nkv: usize,
     pub df2_head_dim: usize,
@@ -519,13 +530,18 @@ fn collect_snap_device_segments(snap: &NemoChonkKvSnapshot) -> Vec<(u64, usize)>
             }
         }
     }
-    segs.push((dp(&snap.gdp_states), snap.gdp_states.len() * 4));
+    segs.push((dp(&snap.gdp_states), snap.gdp_states.len()));
     segs.push((dp(&snap.gdp_conv_q), snap.gdp_conv_q.len() * 2));
     segs.push((dp(&snap.gdp_conv_k), snap.gdp_conv_k.len() * 2));
     segs.push((dp(&snap.gdp_conv_v), snap.gdp_conv_v.len() * 2));
     if let Some(ref sh) = snap.slot_h_final {
         if !sh.is_empty() {
             segs.push((dp(sh), sh.len() * 2));
+        }
+    }
+    if let Some(ref sm) = snap.slot_h_mtp {
+        if !sm.is_empty() {
+            segs.push((dp(sm), sm.len() * 2));
         }
     }
     if let Some(ref ds) = snap.df2 {
@@ -617,6 +633,7 @@ pub fn offload_snapshot_to_host(
         gdp_ck_u16_len: snap.gdp_conv_k.len(),
         gdp_cv_u16_len: snap.gdp_conv_v.len(),
         h_u16_len: snap.slot_h_final.as_ref().map(|h| h.len()),
+        h_mtp_u16_len: snap.slot_h_mtp.as_ref().map(|h| h.len()),
         page_sigs: snap.page_sigs.clone(),
         df2_nkv,
         df2_head_dim,
@@ -664,11 +681,15 @@ pub fn restore_snapshot_from_host(
         }
         None => None,
     };
-    let gdp_states = dev.alloc_zeros::<f32>(meta.gdp_state_f32_len.max(1))?;
+    let gdp_states = dev.alloc_zeros::<u8>(meta.gdp_state_f32_len.max(1))?;
     let gdp_conv_q = dev.alloc_zeros::<u16>(meta.gdp_cq_u16_len.max(1))?;
     let gdp_conv_k = dev.alloc_zeros::<u16>(meta.gdp_ck_u16_len.max(1))?;
     let gdp_conv_v = dev.alloc_zeros::<u16>(meta.gdp_cv_u16_len.max(1))?;
     let slot_h_final = match meta.h_u16_len {
+        Some(n) => Some(dev.alloc_zeros::<u16>(n.max(1))?),
+        None => None,
+    };
+    let slot_h_mtp = match meta.h_mtp_u16_len {
         Some(n) => Some(dev.alloc_zeros::<u16>(n.max(1))?),
         None => None,
     };
@@ -714,6 +735,7 @@ pub fn restore_snapshot_from_host(
         df2,
         first_tok: meta.first_tok,
         slot_h_final,
+        slot_h_mtp,
         byte_cost: meta.byte_cost,
     };
     let segs = collect_snap_device_segments(&snap);

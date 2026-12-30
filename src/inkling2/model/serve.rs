@@ -15,7 +15,7 @@ use super::super::serve::forward::{End, Forward, Job};
 use super::super::vision::gpu::VisionGpu;
 use super::super::vision::serve::{TowerCache, VisionReq};
 use super::super::serve::metrics as mt;
-use super::lazy::{admission_extent, requested_bytes, Fit, Layout, LazyKv};
+use super::lazy::{admission_extent, requested_bytes, Fit, ForkPlan, Layout, LazyKv};
 use super::prefix::{Entry, Snap};
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::inkling2::mtp::serve::SpecSnap;
@@ -123,7 +123,145 @@ struct WorkerState {
     spec: Option<crate::inkling2::mtp::serve::SpecState>,
     vis: Option<VisionGpu>,
     pool: Option<KvVmm>,
+    shadow_pool: Option<KvVmm>,
     g: GpuModel,
+}
+
+struct TpForkPlan {
+    src: usize,
+    dst: usize,
+    reuse: usize,
+    primary: ForkPlan,
+    shadow: Option<ForkPlan>,
+}
+
+impl TpForkPlan {
+    fn shared_pages(&self) -> usize { self.primary.shared_pages() }
+    fn copy_bytes(&self) -> usize { self.primary.copy_bytes() }
+}
+
+/// Lockstep coordinator around `LazyKv`: drives Head (`primary`), optional `max_nkv` shadow tracker
+/// (`TP=3`/`TP=6`), and all TP workers (`Op::Vmm*`) identically.
+struct TpLazy<'a> {
+    primary: LazyKv<'a>,
+    shadow: Option<LazyKv<'a>>,
+    g: &'a GpuModel,
+}
+
+impl<'a> TpLazy<'a> {
+    fn pool_pages(&self) -> usize { self.primary.pool_pages() }
+    fn floor(&self) -> usize { self.primary.floor() }
+    fn covers(&self, lane: usize, rows: usize) -> bool {
+        self.primary.covers(lane, rows) && self.shadow.as_ref().is_none_or(|s| s.covers(lane, rows))
+    }
+    fn fits_alone(&self, lane: usize, rows: usize) -> bool {
+        self.primary.fits_alone(lane, rows) && self.shadow.as_ref().is_none_or(|s| s.fits_alone(lane, rows))
+    }
+    fn victims(&self, busy: &[bool], keep: &[usize]) -> Vec<usize> { self.primary.victims(busy, keep) }
+
+    fn can_admit_after_reclaim(
+        &self,
+        lane: usize,
+        end: usize,
+        fork: Option<(usize, usize)>,
+        hit_keep: Option<usize>,
+        busy: &[bool],
+        keep: &[usize],
+    ) -> Result<bool> {
+        let victims = self.victims(busy, keep);
+        let check_one = |kv: &LazyKv<'_>| -> Result<bool> {
+            let need = if let Some((p, src)) = fork {
+                kv.fork_pages_needed(src, lane, p, end)?
+            } else if let Some(p) = hit_keep {
+                kv.slot_net_pages_needed(lane, end, p)?
+            } else {
+                kv.slot_net_pages_needed(lane, end, 0)?
+            };
+            let reclaim = kv.victims_pages_freed(&victims)?;
+            Ok(kv.free_pages().saturating_add(reclaim) >= need)
+        };
+        if !check_one(&self.primary)? { return Ok(false); }
+        if let Some(s) = self.shadow.as_ref() {
+            if !check_one(s)? { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    fn has_cow_headroom(&self, lane: usize, keep_rows: usize) -> (bool, usize, usize) {
+        let np = self.primary.cow_pages_needed(lane, keep_rows);
+        let fp = self.primary.free_pages();
+        if np > fp { return (false, np, fp); }
+        if let Some(s) = self.shadow.as_ref() {
+            let ns = s.cow_pages_needed(lane, keep_rows);
+            let fs = s.free_pages();
+            if ns > fs { return (false, ns, fs); }
+        }
+        (true, 0, fp)
+    }
+
+    fn privatize_past(&mut self, li: usize, keep_rows: usize) -> Result<usize> {
+        let touched = self.primary.any_shared_past(li, keep_rows)?
+            || self.shadow.as_ref().is_some_and(|s| s.any_shared_past(li, keep_rows).unwrap_or(false));
+        if !touched { return Ok(0); }
+        self.g.mirror_op(crate::inkling2::tp::Op::VmmPrivatize { lane: li, keep: keep_rows })?;
+        let n = self.primary.privatize_past(li, keep_rows)?;
+        if let Some(s) = self.shadow.as_mut() { s.privatize_past(li, keep_rows)?; }
+        Ok(n)
+    }
+
+    fn ensure(&mut self, li: usize, rows: usize) -> Result<bool> {
+        if self.covers(li, rows) { return Ok(true); }
+        let p_need = self.primary.pages_needed_for_ensure(li, rows)?;
+        if p_need > self.primary.free_pages() { return Ok(false); }
+        if let Some(s) = self.shadow.as_ref() {
+            if s.pages_needed_for_ensure(li, rows)? > s.free_pages() { return Ok(false); }
+        }
+        self.g.mirror_op(crate::inkling2::tp::Op::VmmEnsure { lane: li, end: rows })?;
+        let ok = self.primary.ensure(li, rows)?;
+        debug_assert!(ok);
+        if let Some(s) = self.shadow.as_mut() {
+            let sok = s.ensure(li, rows)?;
+            debug_assert!(sok);
+        }
+        Ok(true)
+    }
+
+    fn trim(&mut self, li: usize, keep: usize) -> Result<bool> {
+        let need = self.primary.would_trim(li, keep) || self.shadow.as_ref().is_some_and(|s| s.would_trim(li, keep));
+        if !need { return Ok(false); }
+        self.g.mirror_op(crate::inkling2::tp::Op::VmmTrim { lane: li, keep })?;
+        let a = self.primary.trim(li, keep)?;
+        let b = self.shadow.as_mut().map_or(Ok(false), |s| s.trim(li, keep))?;
+        Ok(a || b)
+    }
+
+    fn alias_fork(&mut self, src: usize, dst: usize, reuse: usize) -> Result<TpForkPlan> {
+        self.g.mirror_op(crate::inkling2::tp::Op::VmmAliasFork { src, dst, reuse })?;
+        let primary = self.primary.alias_fork(src, dst, reuse)?;
+        let shadow = self.shadow.as_mut().map(|s| s.alias_fork(src, dst, reuse)).transpose()?;
+        Ok(TpForkPlan { src, dst, reuse, primary, shadow })
+    }
+
+    fn copy_fork_tail(&self, plan: &TpForkPlan) -> Result<()> {
+        self.g.mirror_op(crate::inkling2::tp::Op::VmmCopyForkTail {
+            src: plan.src,
+            dst: plan.dst,
+            reuse: plan.reuse,
+        })?;
+        self.primary.copy_fork_tail(&plan.primary)
+    }
+
+    fn alias_rollback(&mut self, dst: usize, plan: &TpForkPlan) {
+        let _ = self.g.mirror_op(crate::inkling2::tp::Op::VmmAliasRollback {
+            dst,
+            src: plan.src,
+            reuse: plan.reuse,
+        });
+        self.primary.alias_rollback(dst, &plan.primary);
+        if let (Some(s), Some(sp)) = (self.shadow.as_mut(), plan.shadow.as_ref()) {
+            s.alias_rollback(dst, sp);
+        }
+    }
 }
 
 impl Drop for WorkerState {
@@ -299,6 +437,7 @@ pub(crate) fn load_vision(dev: &Arc<cudarc::driver::CudaDevice>, dir: &Path, ima
         Ok(v)
     }) {
         Ok(v) => {
+            crate::uma_mem::trim(dev);
             let side = ((image_max_tokens as f64).sqrt() * 40.0) as usize;
             crate::boot_report::notice(&format!("vision: tower loaded ({:.0} MB weights, {:.0} MB scratch); images up to --image-max-tokens {image_max_tokens} LM tokens (~{side} x {side} px; larger ones are downscaled to fit), tower cache {} MB",
                 v.weight_bytes as f64 / 1e6, v.scratch_bytes(image_max_tokens) as f64 / 1e6, TOWER_CACHE_BYTES >> 20));
@@ -351,20 +490,35 @@ impl GpuForward {
         g.decode_tc = decode_tc && spec.is_none();
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
-        // Shared KV pool (TP1 FP16 or inline NVFP4 KV; TP>1 and separate-scale FP8 KV keep stock per-lane allocation with one notice).
-        let mode = if g.rank.is_solo() && !g.kv_fp8 { kv_vmm::requested_mode() } else { None };
+        // Shared KV pool (TP=1..8 FP16 or inline NVFP4 KV; separate-scale FP8 KV keeps per-lane allocation with one notice).
+        if !g.rank.is_solo() {
+            kv_vmm::note_tp_role();
+            kv_vmm::note_tp_shards(g.cfg.kv_heads % g.rank.world == 0);
+        }
+        let mode = if !g.kv_fp8 { kv_vmm::requested_mode() } else { None };
         if kv_vmm::requested_mode().is_some() && mode.is_none() {
-            if g.kv_fp8 {
-                kv_vmm::note_fallback_once(2, "--kv-pool: Inkling-2 with FP8 KV keeps the per-lane KV allocation (the pool backs FP16 and NVFP4 KV); /metrics velogb10_kv_vmm_fallback");
-            } else {
-                kv_vmm::note_fallback_once(1, "--kv-pool: Inkling-2 on TP>1 keeps the per-lane KV allocation; /metrics velogb10_kv_vmm_fallback");
-            }
+            kv_vmm::note_fallback_once(2, "--kv-pool: Inkling-2 with FP8 KV keeps the per-lane KV allocation (the pool backs FP16 and NVFP4 KV); /metrics velogb10_kv_vmm_fallback");
         }
         let mut fit = None;
+        let mut pool_bytes = None;
         let pool = if let Some(mode) = mode {
             let bytes = requested_bytes(mode, kv_vmm::pool_bytes_from_opts())?;
+            pool_bytes = bytes;
             if let Some(bytes) = bytes {
-                let plan = Fit::new(&g, lanes, max_ctx, spec.is_some(), prefix_on, vis.as_ref().map(|_| image_max_tokens));
+                let fit_nkv = if g.rank.world > 1 {
+                    g.cfg.kv_heads.div_ceil(g.rank.world)
+                } else {
+                    g.rank.nkv
+                };
+                let plan = Fit::new_with_nkv(
+                    &g,
+                    fit_nkv,
+                    lanes,
+                    max_ctx,
+                    spec.is_some(),
+                    prefix_on,
+                    vis.as_ref().map(|_| image_max_tokens),
+                );
                 plan.check(Some(bytes))?;
                 fit = Some(plan);
             }
@@ -387,7 +541,7 @@ impl GpuForward {
                 crate::memwatch::default_boot_headroom_bytes(g.rank.is_solo()),
             )?;
         }
-        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
+        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, shadow_pool: None, g };
         for _ in 0..lanes {
             state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
         }
@@ -418,6 +572,38 @@ impl GpuForward {
             fit.check(None)?;
             Some(kv.layout)
         } else { None };
+        let shadow_layout = if layout.is_some() && !state.g.rank.is_solo() && state.g.cfg.kv_heads % state.g.rank.world != 0 {
+            let max_nkv = state.g.cfg.kv_heads.div_ceil(state.g.rank.world);
+            let mut sp = KvVmm::new_shadow(mode.unwrap(), pool_bytes)?;
+            let c = &state.g.cfg;
+            let full_cap = max_ctx.max(16).next_power_of_two();
+            let row_bytes = super::kv_row_pair_bytes(max_nkv, state.g.kv_fmt) as usize;
+            let plane_bytes = full_cap * row_bytes;
+            let mut s_planes = Vec::with_capacity(lanes);
+            for _ in 0..lanes {
+                let mut lp = Vec::new();
+                for slot in 0..c.visits() {
+                    let l = if slot < c.layers { slot } else { c.loop_start + (slot - c.layers) % c.loop_len() };
+                    if !c.is_sliding[l] {
+                        let k = sp.reserve(plane_bytes, false)?;
+                        let v = sp.reserve(plane_bytes, false)?;
+                        lp.push(crate::inkling2::kv::PoolPlane { addr: k, row_bytes });
+                        lp.push(crate::inkling2::kv::PoolPlane { addr: v, row_bytes });
+                    }
+                }
+                s_planes.push(lp);
+            }
+            let s_layout = {
+                let mut skv = LazyKv::new_shadow(Layout::new(max_ctx, s_planes), &mut sp);
+                skv.boot()?;
+                skv.layout
+            };
+            sp.seal();
+            state.shadow_pool = Some(sp);
+            Some(s_layout)
+        } else {
+            None
+        };
         let vision = state.vis.is_some();
         let copy_rec = if copy_span_on && history_drafts_on {
             let tok_bytes = std::fs::read(dir.join("tokenizer.json")).unwrap_or_default();
@@ -446,7 +632,7 @@ impl GpuForward {
         let alive_t = alive.clone();
         std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || {
             let _alive_guard = AliveGuard(alive_t);
-            worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout);
+            worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout, shadow_layout);
         })?;
         if let Some((mode, physical, mapped, reserved)) = pool_stats {
             kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
@@ -557,7 +743,7 @@ fn archive_entry_to_pool(
 
 #[allow(clippy::too_many_arguments)]
 fn ensure_with_eviction(
-    kv: &mut LazyKv<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, end: usize,
+    kv: &mut TpLazy<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, end: usize,
     busy: &[bool], keep: &[usize], prefix_on: bool,
     cache: &mut [Option<Entry>], spare: &mut [Option<(Snap, Option<SpecSnap>)>],
     pfx_pool: &mut crate::prefix_pool::Pool<super::prefix::PoolEntry>, next_pool_id: &mut u64,
@@ -578,19 +764,18 @@ fn ensure_with_eviction(
 
 #[allow(clippy::too_many_arguments)]
 fn privatize_with_eviction(
-    kv: &mut LazyKv<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, keep_rows: usize,
+    kv: &mut TpLazy<'_>, g: &GpuModel, lanes: &[Lane], lane: usize, keep_rows: usize,
     busy: &[bool], keep: &[usize], prefix_on: bool,
     cache: &mut [Option<Entry>], spare: &mut [Option<(Snap, Option<SpecSnap>)>],
     pfx_pool: &mut crate::prefix_pool::Pool<super::prefix::PoolEntry>, next_pool_id: &mut u64,
 ) -> Result<usize> {
     loop {
-        let cow_need = kv.cow_pages_needed(lane, keep_rows);
-        if cow_need <= kv.free_pages() {
+        let (ok, cow_need, free_pages) = kv.has_cow_headroom(lane, keep_rows);
+        if ok {
             return kv.privatize_past(lane, keep_rows);
         }
         let Some(&victim) = kv.victims(busy, keep).first() else {
-            return Err(anyhow!("kv-vmm: pool exhausted (Inkling-2 COW privatize needs {cow_need} pages, {} free)",
-                               kv.free_pages()));
+            return Err(anyhow!("kv-vmm: pool exhausted (Inkling-2 COW privatize needs {cow_need} pages, {free_pages} free)"));
         };
         if cache[victim].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
             if let Some(e) = cache[victim].take() {
@@ -614,14 +799,24 @@ macro_rules! pool_try {
 
 #[allow(clippy::too_many_arguments)]
 fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, copy_span_on: bool,
-          mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
-    let WorkerState { g, ws, lanes, spec, vis, pool } = &mut state;
+          mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>, shadow_layout: Option<Layout>) {
+    let WorkerState { g, ws, lanes, spec, vis, pool, shadow_pool } = &mut state;
     let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
+    let g: &GpuModel = g;
     let mut lazy = match layout {
-        Some(layout) => Some(pool_try!(LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev))),
+        Some(layout) => {
+            let primary = pool_try!(LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));
+            let shadow = shadow_layout.map(|sl| LazyKv::new_shadow(sl, shadow_pool.as_mut().unwrap()));
+            Some(TpLazy { primary, shadow, g })
+        }
         None => None,
     };
-    let g: &GpuModel = g;
+    if let Some(kv) = lazy.as_ref() {
+        pool_try!(g.mirror_op(crate::inkling2::tp::Op::VmmBootAgree {
+            pool_pages: kv.pool_pages(),
+            floor: kv.floor(),
+        }));
+    }
     let mut blocked: Option<(Req, Instant)> = None;
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
     crate::net::pin_thread(5);
@@ -776,19 +971,18 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     continue;
                 }
                 // Read-only dry-run gate BEFORE archiving/privatizing/mutating any lane.
-                let (need, keep): (usize, Vec<usize>) = if use_pool {
-                    (pool_try!(kv.slot_net_pages_needed(li, end, 0)), vec![li])
+                let (fork, hit_keep, keep) = if use_pool {
+                    (None, None, vec![li])
                 } else if use_fork {
                     let (p, src) = fork_hit.unwrap();
-                    (pool_try!(kv.fork_pages_needed(src, li, p, end)), vec![li, src])
+                    (Some((p, src)), None, vec![li, src])
                 } else if use_hit {
                     let (p, _) = hit.unwrap();
-                    (pool_try!(kv.slot_net_pages_needed(li, end, p)), vec![li])
+                    (None, Some(p), vec![li])
                 } else {
-                    (pool_try!(kv.slot_net_pages_needed(li, end, 0)), vec![li])
+                    (None, None, vec![li])
                 };
-                let reclaim = pool_try!(kv.victims_pages_freed(&kv.victims(&busy_now, &keep)));
-                if kv.free_pages().saturating_add(reclaim) < need {
+                if !pool_try!(kv.can_admit_after_reclaim(li, end, fork, hit_keep, &busy_now, &keep)) {
                     if !busy_now.iter().any(|&b| b) {
                         crate::reprintln!("inkling2 KV pool worker stopped: could not reclaim room with every lane idle");
                         return;

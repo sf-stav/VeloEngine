@@ -1,4 +1,4 @@
-//! `glm53::tp` — Tensor + Expert + 128-aligned Vocabulary parallelism (`TP1 / TP2 / TP4 / TP8`),
+//! `glm53::tp` — Tensor + Expert + 128-aligned Vocabulary parallelism (`TP1 / TP2 / TP3 / TP4 / TP6 / TP8`),
 //! Velo-Fabric RDMA transport (`Glm53Xport`), RoCEv2 shard planner (`ship`), and Head/Node
 //! lockstep coordinator (`launch`).
 
@@ -7,6 +7,7 @@ pub mod shard;
 pub mod ship;
 pub mod xport;
 
+use crate::glm53::drafter::DrafterBatchInjectItem;
 use crate::glm53::model::{BatchRollbackItem, BatchSlotStep};
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
@@ -27,6 +28,13 @@ pub enum TpOp {
         vis_pos_map: Option<Vec<i32>>,
         compute_last_logits: bool,
         want_taps: bool,
+        #[serde(default)]
+        prime_mtp: bool,
+    },
+    PrimeMtpBridge {
+        #[serde(default)]
+        slot_idx: usize,
+        tok_id: u32,
     },
     DecodeOrVerify {
         #[serde(default)]
@@ -91,6 +99,28 @@ pub enum TpOp {
         rows: usize,
         probe_ids: Vec<i32>,
     },
+    BanTokens {
+        is_mtp: bool,
+        rows: Vec<i32>,
+        tok_ids: Vec<u32>,
+    },
+    LogSoftmaxStatsTemp {
+        is_mtp: bool,
+        row_ids: Vec<i32>,
+        probe_ids: Vec<i32>,
+        inv_temps: Vec<f32>,
+    },
+    NucleusBins {
+        is_mtp: bool,
+        row_ids: Vec<i32>,
+        gmax: Vec<f32>,
+        inv_temps: Vec<f32>,
+    },
+    NucleusCollect {
+        is_mtp: bool,
+        row_ids: Vec<i32>,
+        thresh: Vec<f32>,
+    },
     DrafterInject {
         #[serde(default)]
         slot_idx: usize,
@@ -99,12 +129,17 @@ pub enum TpOp {
         tap_row_off: usize,
         m: usize,
     },
+    DrafterInjectBatch {
+        items: Vec<DrafterBatchInjectItem>,
+    },
     DrafterPropose {
         #[serde(default)]
         slot_idx: usize,
         anchor_token: u32,
         #[serde(default)]
         need_top20: bool,
+        #[serde(default)]
+        oov_tokens: Vec<u32>,
     },
     SavePrefix {
         #[serde(default)]
@@ -125,6 +160,30 @@ pub enum TpOp {
     EvictPrefix {
         key: u64,
     },
+    /// Collapsed multi-lane rollback + drafter tap inject (`B >= 2` RPC reduction).
+    CommitAndInjectBatch {
+        rollback_items: Vec<BatchRollbackItem>,
+        inject_items: Vec<DrafterBatchInjectItem>,
+    },
+    /// Offload Tier-1 GPU prefix snapshot to Host-RAM Tier-2 PrefixPool (`HostKvStager`).
+    HostOffloadPrefix {
+        key: u64,
+    },
+    /// Evict an entry from Host-RAM Tier-2 PrefixPool.
+    HostEvictPrefix {
+        key: u64,
+    },
+    /// Promote an entry from Host-RAM Tier-2 back into Tier-1 GPU `snaps`.
+    RestoreHostPrefix {
+        key: u64,
+    },
+    /// Zero-copy `FrontierReplay` live-slot rewind keeping positional MLA KV intact.
+    KeepLivePrefix {
+        slot_idx: usize,
+        seq_len: usize,
+    },
+    /// Quiet-cluster idle park: sync stream, release L2 pinning, trim UMA/host caches.
+    Park,
     /// Shared CUDA VMM KV pool lockstep ops (`--kv-pool lazy|full`).
     VmmBootAgree {
         digest: u64,
@@ -134,6 +193,12 @@ pub enum TpOp {
         keep: usize,
         want: usize,
         victims: Vec<usize>,
+    },
+    PrecaptureGraphs {
+        slot_idx: usize,
+        mtp_on: bool,
+        want_taps: bool,
+        want_vmm_pages: usize,
     },
     VmmFork {
         src: usize,
@@ -167,6 +232,20 @@ impl TpCoordinator {
             }
         }
         Ok(())
+    }
+
+    pub fn gather<T: serde::de::DeserializeOwned>(&mut self) -> anyhow::Result<Vec<T>> {
+        let mut out = Vec::with_capacity(self.peers.len());
+        for (idx, s) in self.peers.iter_mut().enumerate() {
+            match crate::cluster::recv_json::<T>(s) {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e.context(format!("TP peer {} control stream gather broken", idx + 1)));
+                }
+            }
+        }
+        Ok(out)
     }
 
     #[inline]

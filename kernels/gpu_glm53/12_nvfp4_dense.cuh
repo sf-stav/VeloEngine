@@ -369,16 +369,144 @@ __device__ __forceinline__ void glm53_nv4_gemm_ks_body(
         acc[1][r] = s1;
     }
 
-    const bool va = (m0 + gid) < M;
-    const bool vb = (m0 + gid + 8) < M;
+    const int n0 = tile * 16 + 2 * tig;
+    const int n1 = n0 + 8;
+    const int ra = m0 + gid;
+    const int rb = m0 + gid + 8;
+    const bool va = (ra < M);
+    const bool vb = (rb < M);
+    if (va) {
+        if (n0 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)ra * N + n0]) =
+            __floats2bfloat162_rn(acc[0][0] * gs, acc[0][1] * gs);
+        if (n1 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)ra * N + n1]) =
+            __floats2bfloat162_rn(acc[1][0] * gs, acc[1][1] * gs);
+    }
+    if (vb) {
+        if (n0 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)rb * N + n0]) =
+            __floats2bfloat162_rn(acc[0][2] * gs, acc[0][3] * gs);
+        if (n1 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)rb * N + n1]) =
+            __floats2bfloat162_rn(acc[1][2] * gs, acc[1][3] * gs);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void glm53_nv4_gemm_ks8_m32(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, float gs,
+        const uint16_t* __restrict__ X, __nv_bfloat16* __restrict__ Y,
+        int M, int K, int N) {
+    GLM53_PDL_ENTRY();
+    __shared__ float red[8][32][8];
+
+    const int ntiles = (N + 15) >> 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int tile = (int)blockIdx.x;
+    const int m0 = (int)blockIdx.y * 32;
+    const bool live = (tile < ntiles) && (m0 < M);
+    const bool has_hi = live && (m0 + 16 < M);
+
+    float acc_lo[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    float acc_hi[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    if (live) {
+        const int KB = K >> 7;
+        const int b0 = (warp * KB) >> 3;
+        const int b1 = ((warp + 1) * KB) >> 3;
+        const uint8_t* wt = W + (size_t)tile * KB * 1024 + lane * 16;
+        const uint8_t* st = S + (size_t)tile * KB * 128 + lane * 4;
+        const uint16_t* xa0p = X + (size_t)min(m0 + gid, M - 1) * K + 16 * tig;
+        const uint16_t* xb0p = X + (size_t)min(m0 + gid + 8, M - 1) * K + 16 * tig;
+        const uint16_t* xa1p = X + (size_t)min(m0 + 16 + gid, M - 1) * K + 16 * tig;
+        const uint16_t* xb1p = X + (size_t)min(m0 + 24 + gid, M - 1) * K + 16 * tig;
+
+        for (int b = b0; b < b1; ++b) {
+            const uint4 w0 = glm53_ldw4_ef(wt + (size_t)b * 1024);
+            const uint4 w1 = glm53_ldw4_ef(wt + (size_t)b * 1024 + 512);
+            const uint32_t sc = __ldg(reinterpret_cast<const uint32_t*>(st + (size_t)b * 128));
+            const uint32_t sc0_h2 = glm53_e4m3x2(sc);
+            const uint32_t sc1_h2 = glm53_e4m3x2(sc >> 16);
+            const int k = b * 128;
+
+            const uint4 xa0 = glm53_lda4_bf16_as_f16(xa0p + k), xa1 = glm53_lda4_bf16_as_f16(xa0p + k + 8);
+            const uint4 xb0 = glm53_lda4_bf16_as_f16(xb0p + k), xb1 = glm53_lda4_bf16_as_f16(xb0p + k + 8);
+            glm53_nv4_step_2s(acc_lo, w0.x, w0.y, w1.x, w1.y,
+                              glm53_h2_lo(sc0_h2), glm53_h2_lo(sc1_h2), xa0, xa1, xb0, xb1);
+            const uint4 xa2 = glm53_lda4_bf16_as_f16(xa0p + k + 64), xa3 = glm53_lda4_bf16_as_f16(xa0p + k + 72);
+            const uint4 xb2 = glm53_lda4_bf16_as_f16(xb0p + k + 64), xb3 = glm53_lda4_bf16_as_f16(xb0p + k + 72);
+            glm53_nv4_step_2s(acc_lo, w0.z, w0.w, w1.z, w1.w,
+                              glm53_h2_hi(sc0_h2), glm53_h2_hi(sc1_h2), xa2, xa3, xb2, xb3);
+
+            if (has_hi) {
+                const uint4 xc0 = glm53_lda4_bf16_as_f16(xa1p + k), xc1 = glm53_lda4_bf16_as_f16(xa1p + k + 8);
+                const uint4 xd0 = glm53_lda4_bf16_as_f16(xb1p + k), xd1 = glm53_lda4_bf16_as_f16(xb1p + k + 8);
+                glm53_nv4_step_2s(acc_hi, w0.x, w0.y, w1.x, w1.y,
+                                  glm53_h2_lo(sc0_h2), glm53_h2_lo(sc1_h2), xc0, xc1, xd0, xd1);
+                const uint4 xc2 = glm53_lda4_bf16_as_f16(xa1p + k + 64), xc3 = glm53_lda4_bf16_as_f16(xa1p + k + 72);
+                const uint4 xd2 = glm53_lda4_bf16_as_f16(xb1p + k + 64), xd3 = glm53_lda4_bf16_as_f16(xb1p + k + 72);
+                glm53_nv4_step_2s(acc_hi, w0.z, w0.w, w1.z, w1.w,
+                                  glm53_h2_hi(sc0_h2), glm53_h2_hi(sc1_h2), xc2, xc3, xd2, xd3);
+            }
+        }
+    }
+
+    auto store_tile = [&](int row_base, float (&acc)[2][4]) {
+        const int n0 = tile * 16 + 2 * tig;
+        const int n1 = n0 + 8;
+        const int ra = row_base + gid;
+        const int rb = row_base + gid + 8;
+        if (ra < M) {
+            if (n0 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)ra * N + n0]) =
+                __floats2bfloat162_rn(acc[0][0] * gs, acc[0][1] * gs);
+            if (n1 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)ra * N + n1]) =
+                __floats2bfloat162_rn(acc[1][0] * gs, acc[1][1] * gs);
+        }
+        if (rb < M) {
+            if (n0 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)rb * N + n0]) =
+                __floats2bfloat162_rn(acc[0][2] * gs, acc[0][3] * gs);
+            if (n1 + 1 < N) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)rb * N + n1]) =
+                __floats2bfloat162_rn(acc[1][2] * gs, acc[1][3] * gs);
+        }
+    };
+
     #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const int n = tile * 16 + h * 8 + 2 * tig;
-        if (n + 1 >= N) continue;
-        if (va) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)(m0 + gid) * N + n]) =
-            __floats2bfloat162_rn(acc[h][0] * gs, acc[h][1] * gs);
-        if (vb) *reinterpret_cast<__nv_bfloat162*>(&Y[(size_t)(m0 + gid + 8) * N + n]) =
-            __floats2bfloat162_rn(acc[h][2] * gs, acc[h][3] * gs);
+    for (int r = 0; r < 4; ++r) {
+        red[warp][lane][r]     = acc_lo[0][r];
+        red[warp][lane][4 + r] = acc_lo[1][r];
+    }
+    __syncthreads();
+    if (warp == 0 && live) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                s0 = __fadd_rn(s0, red[j][lane][r]);
+                s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+            }
+            acc_lo[0][r] = s0;
+            acc_lo[1][r] = s1;
+        }
+        store_tile(m0, acc_lo);
+    }
+    __syncthreads();
+    if (m0 + 16 < M) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            red[warp][lane][r]     = acc_hi[0][r];
+            red[warp][lane][4 + r] = acc_hi[1][r];
+        }
+        __syncthreads();
+        if (warp == 0 && live) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    s0 = __fadd_rn(s0, red[j][lane][r]);
+                    s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+                }
+                acc_hi[0][r] = s0;
+                acc_hi[1][r] = s1;
+            }
+            store_tile(m0 + 16, acc_hi);
+        }
     }
 }
 

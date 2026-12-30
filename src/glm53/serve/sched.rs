@@ -18,9 +18,10 @@ use super::sample::{
     SplitMixRng,
 };
 use super::{
-    choose_adaptive_draft_k, glm53_verify_cost_gb, hash_prefix_tokens, propose_periodic_int_draft,
+    choose_adaptive_draft_k, choose_adaptive_draft_k_with_extra, glm53_verify_cost_gb,
+    glm53_verify_cost_gb_with_extra, hash_prefix_tokens, propose_periodic_int_draft,
     AsciiIntTable, EndReason, Job, NeuralDrafterSwitcher, WorkerEvent, PREFIX_CACHE_MAX_ENTRIES,
-    PREFIX_CACHE_MAX_TOKENS,
+    PREFIX_CACHE_MAX_TOKENS, PREFIX_CACHE_MIN_TOKENS,
 };
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::glm53::config::{LayerAttnKind, GLM53_THINK_END_ID, GLM53_THINK_START_ID};
@@ -56,6 +57,7 @@ pub(super) struct WorkerCtx<'a> {
     pub tok: &'a crate::tokenizer::QwenTokenizer,
     pub int_tbl: &'a AsciiIntTable,
     pub prefix_pool: &'a mut crate::prefix_pool::Pool<(u64, u64, KvSnapshot, Option<DrafterKvSnapshot>)>,
+    pub tier: &'a mut super::tier_pool::Glm53TierMgr,
     pub copy_rec: &'a mut Option<crate::copy_record::CopyRecord>,
     pub reprobe_cfg: &'a crate::mtp_reprobe::ReProbeCfg,
     pub max_batch: usize,
@@ -84,6 +86,7 @@ struct ActiveReq {
     slot_idx: usize,
     job: Job,
     vis_emb: Option<CudaSlice<u16>>,
+    vis_ready: Option<crate::dma_bypass::FastEvent>,
     phase: ReqPhase,
     prefill_started: bool,
     p0: usize,
@@ -92,6 +95,7 @@ struct ActiveReq {
     split_last_tok: bool,
     rng: SplitMixRng,
     token_counts: HashMap<u32, usize>,
+    oov_ring: Vec<u32>,
     tb: Option<crate::think_budget::ThinkBudget>,
     schema_tr: Option<crate::json_schema::SchemaTracker>,
     loop_det: Option<crate::loop_detect::LoopDetector>,
@@ -102,6 +106,7 @@ struct ActiveReq {
     prev_raw_tokens: Vec<u32>,
     cur_tok: u32,
     generated: usize,
+    admitted_at: std::time::Instant,
     ema_draft_cal: f32,
     ema_draft_cal_j: [f32; 16],
     ema_round_tok: f32,
@@ -119,6 +124,7 @@ impl ActiveReq {
         self.generated += 1;
         metrics::add(&metrics::TOKENS_OUT, 1);
         *self.token_counts.entry(tok_id).or_insert(0) += 1;
+        crate::nemochonk::gpu::weights::track_oov_token(&mut self.oov_ring, tok_id, None, usize::MAX);
         self.full_ctx.push(tok_id);
         let mut schema_done = false;
         if let Some(st) = self.schema_tr.as_mut() {
@@ -159,6 +165,7 @@ struct DraftPlan {
     draft_toks: Vec<u32>,
     draft_qdists: Vec<Vec<(u32, f32)>>,
     draft_q_sel_probs: Vec<f32>,
+    verify_masks: Vec<Option<Vec<u32>>>,
     tree: Option<Glm53SpecTree>,
     litetree_capture: Option<LiteTreeStepCapture>,
     used_copy_span: bool,
@@ -172,6 +179,7 @@ impl DraftPlan {
             draft_toks: Vec::new(),
             draft_qdists: Vec::new(),
             draft_q_sel_probs: Vec::new(),
+            verify_masks: Vec::new(),
             tree: None,
             litetree_capture: None,
             used_copy_span: false,
@@ -181,8 +189,187 @@ impl DraftPlan {
     }
 }
 
+#[inline]
+fn has_logit_penalties(cfg: &crate::glm53::model::RowSampleCfg) -> bool {
+    ((cfg.repetition_penalty - 1.0).abs() >= 1e-6 && cfg.repetition_penalty > 0.0)
+        || cfg.frequency_penalty.abs() >= 1e-6
+        || cfg.presence_penalty.abs() >= 1e-6
+}
+
+fn prepare_and_gather_candidates(
+    ctx: &mut WorkerCtx<'_>,
+    is_mtp: bool,
+    n_rows: usize,
+    row_masks: Option<&[Option<Vec<u32>>]>,
+    ban_pairs: &[(i32, u32)],
+    row_cfgs: &[&crate::glm53::model::RowSampleCfg],
+) -> Result<Vec<Vec<(f32, u32)>>> {
+    let logits_ptr = if is_mtp {
+        dp(&ctx.sc.mtp_logits_local)
+    } else {
+        dp(&ctx.sc.logits_local)
+    };
+    if let Some(masks) = row_masks {
+        if masks.iter().any(Option::is_some) {
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::SchemaMask {
+                    is_mtp,
+                    rows: n_rows,
+                    row_masks: masks.to_vec(),
+                })?;
+            }
+            ctx.engine.apply_schema_mask_rows(ctx.sc, logits_ptr, n_rows, masks)?;
+        }
+    }
+    if !ban_pairs.is_empty() {
+        let ban_rows: Vec<i32> = ban_pairs.iter().map(|&(r, _)| r).collect();
+        let ban_toks: Vec<u32> = ban_pairs.iter().map(|&(_, t)| t).collect();
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::BanTokens {
+                is_mtp,
+                rows: ban_rows.clone(),
+                tok_ids: ban_toks.clone(),
+            })?;
+        }
+        ctx.engine.ban_tokens_rows(ctx.sc, logits_ptr, &ban_rows, &ban_toks)?;
+    }
+
+    if let Some(c) = ctx.tp_coord.as_mut() {
+        c.broadcast(&TpOp::GatherTopk { is_mtp, rows: n_rows })?;
+    }
+    let mut cands = ctx.engine.gather_topk64_rows(ctx.sc, logits_ptr, n_rows)?;
+
+    // ST-SAMP-020: GPU Log-Histogram Nucleus filter whenever `T > 0`, no restrictive `top_k <= 64`,
+    // and top-64 doesn't already capture `top_p` / `min_p` probability mass!
+    let mut nuc_rows = Vec::new();
+    let mut nuc_invt = Vec::new();
+    for (r, cfg) in row_cfgs.iter().enumerate() {
+        if r >= n_rows {
+            break;
+        }
+        let open_k = cfg.top_k == 0 || cfg.top_k > 64;
+        let has_tail_filter = (cfg.top_p > 0.0 && cfg.top_p < 1.0) || (cfg.min_p > 0.0 && cfg.min_p < 1.0);
+        if cfg.temperature > 0.0 && open_k && has_tail_filter {
+            nuc_rows.push(r as i32);
+            nuc_invt.push(1.0f32 / cfg.temperature.max(1e-5));
+        }
+    }
+    if !nuc_rows.is_empty() {
+        let probes = vec![-1i32; nuc_rows.len()];
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::LogSoftmaxStatsTemp {
+                is_mtp,
+                row_ids: nuc_rows.clone(),
+                probe_ids: probes.clone(),
+                inv_temps: nuc_invt.clone(),
+            })?;
+        }
+        let stats = ctx
+            .engine
+            .gather_log_softmax_stats_temp(ctx.sc, logits_ptr, &nuc_rows, &probes, &nuc_invt)?;
+
+        let mut ov_rows = Vec::new();
+        let mut ov_gmax = Vec::new();
+        let mut ov_invt = Vec::new();
+        let mut ov_top_p = Vec::new();
+        let mut ov_min_p = Vec::new();
+        let mut ov_pen = Vec::new();
+        for (j, &r_i32) in nuc_rows.iter().enumerate() {
+            let r = r_i32 as usize;
+            let cfg = row_cfgs[r];
+            let (gmax, z_t, _) = stats[j];
+            if !gmax.is_finite() || z_t <= 0.0 || !z_t.is_finite() || cands[r].is_empty() {
+                continue;
+            }
+            let inv_t = nuc_invt[j] as f64;
+            let sum64: f64 = cands[r]
+                .iter()
+                .map(|&(v, _)| (((v as f64) - gmax as f64) * inv_t).exp())
+                .sum();
+            let top_p_ok = cfg.top_p <= 0.0 || cfg.top_p >= 1.0 || sum64 >= (cfg.top_p as f64) * z_t;
+            let min_p_ok = cfg.min_p <= 0.0
+                || cfg.min_p >= 1.0
+                || cands[r].get(63).map_or(true, |&(v63, _)| {
+                    (((v63 - cands[r][0].0) as f64) * inv_t).exp() < (cfg.min_p as f64)
+                });
+            if !(top_p_ok && min_p_ok) {
+                ov_rows.push(r_i32);
+                ov_gmax.push(gmax);
+                ov_invt.push(nuc_invt[j]);
+                ov_top_p.push(cfg.top_p);
+                ov_min_p.push(cfg.min_p);
+                ov_pen.push(has_logit_penalties(cfg));
+            }
+        }
+        if !ov_rows.is_empty() {
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::NucleusBins {
+                    is_mtp,
+                    row_ids: ov_rows.clone(),
+                    gmax: ov_gmax.clone(),
+                    inv_temps: ov_invt.clone(),
+                })?;
+            }
+            let bins = ctx.engine.compute_nucleus_bins_rows(
+                ctx.sc,
+                logits_ptr,
+                &ov_rows,
+                &ov_gmax,
+                &ov_invt,
+            )?;
+            let mut thresh = Vec::with_capacity(ov_rows.len());
+            for k in 0..ov_rows.len() {
+                thresh.push(Glm53Engine::nucleus_thresh_from_bins(
+                    &bins[k * 256..(k + 1) * 256],
+                    ov_gmax[k],
+                    ov_invt[k],
+                    ov_top_p[k],
+                    ov_min_p[k],
+                    ov_pen[k],
+                ));
+            }
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::NucleusCollect {
+                    is_mtp,
+                    row_ids: ov_rows.clone(),
+                    thresh: thresh.clone(),
+                })?;
+            }
+            let mut collected = ctx.engine.collect_nucleus_above_thresh_local(
+                ctx.sc,
+                logits_ptr,
+                &ov_rows,
+                &thresh,
+            )?;
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                let peers: Vec<Vec<Vec<(f32, u32)>>> = c.gather()?;
+                for peer_rows in peers {
+                    for (k, pr) in peer_rows.into_iter().enumerate() {
+                        if k < collected.len() {
+                            collected[k].extend(pr);
+                        }
+                    }
+                }
+            }
+            for (k, &r_i32) in ov_rows.iter().enumerate() {
+                let r = r_i32 as usize;
+                let mut merged = std::mem::take(&mut collected[k]);
+                merged.extend_from_slice(&cands[r]);
+                merged.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                merged.dedup_by_key(|x| x.1);
+                cands[r] = merged;
+            }
+        }
+    }
+    Ok(cands)
+}
+
 fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32], vl_digest: u64) {
-    if !ctx.prefix_pool.on() || toks.len() < 64 || toks.len() > PREFIX_CACHE_MAX_TOKENS {
+    if !ctx.prefix_pool.on() || toks.len() < PREFIX_CACHE_MIN_TOKENS || toks.len() > PREFIX_CACHE_MAX_TOKENS {
         return;
     }
     if ctx.slots[slot_idx].seq_len != toks.len() || ctx.prefix_pool.contains(toks) {
@@ -205,7 +392,7 @@ fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32]
             } else {
                 plen
             };
-            (aligned >= 64 && aligned < toks.len()).then(|| (ctx.prefix_pool.get(pi).unwrap().id, aligned))
+            (aligned >= PREFIX_CACHE_MIN_TOKENS && aligned < toks.len()).then(|| (ctx.prefix_pool.get(pi).unwrap().id, aligned))
         });
     let row_start = parent_cand.map_or(0, |(_, r)| r);
     let keep_parent = parent_cand.map(|(pid, _)| pid);
@@ -220,25 +407,24 @@ fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32]
         };
         let sbytes = (snap.byte_cost + dsnap.as_ref().map_or(0, |d| d.byte_cost)) as u64;
         if let Some(evicted) = ctx.prefix_pool.make_room_keeping(sbytes, toks.len(), keep_parent) {
-            let mut ev_keys: Vec<u64> = evicted.iter().map(|e| e.buf.0).collect();
-            let mut extra_evicted = Vec::new();
+            let mut all_ev = evicted;
             while ctx.prefix_pool.len() >= PREFIX_CACHE_MAX_ENTRIES {
                 let popped = ctx.prefix_pool.pop_lru_keeping(keep_parent);
                 if popped.is_empty() {
                     break;
                 }
-                ev_keys.extend(popped.iter().map(|e| e.buf.0));
-                extra_evicted.extend(popped);
+                all_ev.extend(popped);
             }
-            if !ev_keys.is_empty() {
+            if !all_ev.is_empty() {
                 let _ = ctx.engine.kernels.sync();
+                ctx.tier.handle_tier1_evictions(
+                    &ctx.engine.dev,
+                    ctx.engine.kernels,
+                    ctx.tp_coord,
+                    all_ev,
+                );
             }
-            drop(evicted);
-            drop(extra_evicted);
             if let Some(c) = ctx.tp_coord.as_mut() {
-                for ek in ev_keys {
-                    let _ = c.broadcast(&TpOp::EvictPrefix { key: ek });
-                }
                 let _ = c.broadcast(&TpOp::SavePrefix { slot_idx, key, row_start });
             }
             let _ = ctx.prefix_pool.insert_marked(
@@ -254,11 +440,19 @@ fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32]
 }
 
 fn evict_prefix_if_pressure(ctx: &mut WorkerCtx<'_>) {
-    if ctx.prefix_pool.is_empty() {
+    let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+    if deficit == 0 {
         return;
     }
-    let deficit = crate::prefix_pool::uma_pressure_deficit_live();
-    if deficit > 0 {
+    if !ctx.tier.host_pool.is_empty() {
+        let hev = ctx.tier.host_pool.evict_for_pressure(deficit);
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            for e in &hev {
+                let _ = c.broadcast(&TpOp::HostEvictPrefix { key: e.buf.0 });
+            }
+        }
+    }
+    if !ctx.prefix_pool.is_empty() {
         let evicted = ctx.prefix_pool.evict_for_pressure(deficit);
         if !evicted.is_empty() {
             let _ = ctx.engine.kernels.sync();
@@ -343,7 +537,7 @@ fn ensure_slot_allocated(ctx: &mut WorkerCtx<'_>, slot_idx: usize) -> Result<boo
 }
 
 fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<ActiveReq> {
-    let vis_emb = if !job.images.is_empty() {
+    let (vis_emb, vis_ready) = if !job.images.is_empty() {
         if ctx.vision_tower.is_none() {
             let vcfg = ctx
                 .engine
@@ -358,9 +552,10 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
                 vcfg,
             )?);
         }
-        Some(ctx.vision_tower.as_ref().unwrap().encode_images(&job.images)?)
+        let (emb, ev) = ctx.vision_tower.as_ref().unwrap().encode_images_async(&job.images)?;
+        (Some(emb), Some(ev))
     } else {
-        None
+        (None, None)
     };
 
     let rng = SplitMixRng::new(job.seed);
@@ -386,6 +581,11 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
         rec.add_prompt(&job.prompt_ids);
     }
     let full_ctx = job.prompt_ids.clone();
+    let mut oov_ring = Vec::with_capacity(64);
+    let tail0 = job.prompt_ids.len().saturating_sub(128);
+    for &tid in &job.prompt_ids[tail0..] {
+        crate::nemochonk::gpu::weights::track_oov_token(&mut oov_ring, tid, None, usize::MAX);
+    }
     let (copy_span, pending_copy) = if ctx.copy_on {
         let cfg = CopySpanCfg::new(crate::copy_span::DEFAULT_MIN_N)
             .with_start_w(6)
@@ -400,6 +600,7 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
         slot_idx,
         job,
         vis_emb,
+        vis_ready,
         phase: ReqPhase::Prefill,
         prefill_started: false,
         p0: 0,
@@ -408,6 +609,7 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
         split_last_tok: false,
         rng,
         token_counts,
+        oov_ring,
         tb,
         schema_tr,
         loop_det,
@@ -418,6 +620,7 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
         prev_raw_tokens: Vec::new(),
         cur_tok: 0,
         generated: 0,
+        admitted_at: std::time::Instant::now(),
         ema_draft_cal: 0.72,
         ema_draft_cal_j: [0.72; 16],
         ema_round_tok: 3.5,
@@ -428,6 +631,11 @@ fn admit_job(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<Activ
 }
 
 fn finalize_req(ctx: &mut WorkerCtx<'_>, req: ActiveReq, end: Option<EndReason>) {
+    let sid = req.slot_idx;
+    if sid < ctx.tier.slot_finished_at.len() {
+        ctx.tier.slot_finished_at[sid] = Some(std::time::Instant::now());
+        ctx.tier.slot_normal_finish[sid] = matches!(end, Some(EndReason::Stop));
+    }
     if let Some(reason) = end {
         let _ = req.job.tx.send(WorkerEvent::Done(reason));
     }
@@ -487,13 +695,14 @@ fn glm53_pick_vmm_victims(
 fn step_prefill(
     ctx: &mut WorkerCtx<'_>,
     req: &mut ActiveReq,
-    has_active_decoders: bool,
+    n_decoding: usize,
     slot_busy: &[bool],
     slot_toks: &mut [(Vec<u32>, u64)],
     slot_last_used: &[u64],
 ) -> Result<Option<EndReason>> {
     let slot_idx = req.slot_idx;
     let prompt_len = req.job.prompt_ids.len();
+    let has_active_decoders = n_decoding > 0;
 
     // Lazy start: reset slot & probe prefix_pool / VMM active-lane fork RIGHT before running the
     // first prefill chunk so concurrent shared-prompt bursts inherit slot 0's freshly saved prefix!
@@ -506,7 +715,20 @@ fn step_prefill(
         let mut p0 = 0usize;
         let mut forked_via_vmm = false;
 
-        let pool_match = if ctx.prefix_on && prompt_len >= 64 {
+        if ctx.prefix_on && prompt_len > PREFIX_CACHE_MIN_TOKENS {
+            let _ = ctx.tier.maybe_promote_host_hit(
+                &ctx.engine.dev,
+                ctx.engine.kernels,
+                ctx.tp_coord,
+                ctx.prefix_pool,
+                &req.job.prompt_ids,
+                prompt_len - 1,
+                req.job.vl_digest,
+                ctx.kv_mode,
+            );
+        }
+
+        let pool_match = if ctx.prefix_on && prompt_len > PREFIX_CACHE_MIN_TOKENS {
             let max_match = prompt_len - 1;
             ctx.prefix_pool
                 .lookup_matching(&req.job.prompt_ids, max_match, |&(_, dig, _, _)| {
@@ -516,7 +738,75 @@ fn step_prefill(
             None
         };
 
-        if vmm_lazy {
+        let ckpt_pos = pool_match.map_or(0, |(_, plen)| plen);
+        let slot_len_now = ctx.slots[slot_idx].seq_len;
+        let self_frontier_lcp = if req.job.vis_pos_map.is_none()
+            && slot_len_now >= 64
+            && (!vmm_lazy || ctx.vmm_pool.unwrap().mapped_rows(slot_idx) >= slot_len_now)
+        {
+            ctx.tier
+                .frontier_replay_match(
+                    slot_len_now,
+                    &slot_toks[slot_idx],
+                    &req.job.prompt_ids,
+                    req.job.vl_digest,
+                    ckpt_pos,
+                )
+                .filter(|&lcp| lcp == slot_len_now || n_kda == 0)
+        } else {
+            None
+        };
+
+        if let Some(live_lcp) = self_frontier_lcp {
+            if vmm_lazy {
+                let pool = ctx.vmm_pool.unwrap();
+                let st = ctx.engine.kernels.stream;
+                let need = pool.net_pages_needed(slot_idx, want_rows, live_lcp)?;
+                let victims = glm53_pick_vmm_victims(pool, slot_busy, slot_last_used, slot_idx, None, need)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "kv-vmm: pool exhausted for glm53 prompt of {prompt_len} tokens (need {need} pages, {} free) — raise --kv-pool-gb",
+                            pool.free_pages()
+                        )
+                    })?;
+                for &v in &victims {
+                    slot_toks[v].0.clear();
+                }
+                if let Some(c) = ctx.tp_coord.as_mut() {
+                    c.broadcast(&TpOp::VmmPrepare {
+                        slot_idx,
+                        keep: live_lcp,
+                        want: want_rows,
+                        victims: victims.clone(),
+                    })?;
+                }
+                for &v in &victims {
+                    pool.truncate(v, 0, st)?;
+                    crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                pool.privatize_past(slot_idx, live_lcp, st)?;
+                pool.ensure(slot_idx, want_rows)?;
+            }
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::KeepLivePrefix {
+                    slot_idx,
+                    seq_len: live_lcp,
+                })?;
+            }
+            ctx.engine.flush_kda_journal(&mut ctx.slots[slot_idx], ctx.sc)?;
+            ctx.slots[slot_idx].seq_len = live_lcp;
+            ctx.slots[slot_idx].mtp_seq_len = ctx.slots[slot_idx].mtp_seq_len.min(live_lcp);
+            if let Some((_, _, dslots)) = ctx.drafter_bundle.as_mut() {
+                let ds = &mut dslots[slot_idx];
+                ds.ctx_len = ds.ctx_len.min(live_lcp);
+                ds.hd_committed_pos = ds.hd_committed_pos.min(live_lcp);
+                ds.hd_q_total = 0;
+            }
+            slot_toks[slot_idx].0.truncate(live_lcp);
+            p0 = live_lcp;
+            forked_via_vmm = true;
+            metrics::add(&metrics::PREFIX_HITS, 1);
+        } else if vmm_lazy {
             let pool = ctx.vmm_pool.unwrap();
             let st = ctx.engine.kernels.stream;
             // Candidate active-lane (or warm-idle) zero-copy `/btw` fork source:
@@ -544,13 +834,18 @@ fn step_prefill(
                     if s == slot_idx || slot_toks[s].1 != req.job.vl_digest {
                         continue;
                     }
-                    let lcp = slot_toks[s]
+                    let lcp_raw = slot_toks[s]
                         .0
                         .iter()
                         .zip(&req.job.prompt_ids)
                         .take_while(|(a, b)| a == b)
                         .count()
                         .min(max_usable);
+                    let lcp = if ctx.slots[s].mla_has_kpool4 {
+                        (lcp_raw / 4) * 4
+                    } else {
+                        lcp_raw
+                    };
                     if lcp >= 64 && lcp >= pool_best && best.map_or(true, |b| lcp > b.1) {
                         best = Some((s, lcp));
                     }
@@ -651,6 +946,7 @@ fn step_prefill(
         }
 
         if !forked_via_vmm {
+            slot_toks[slot_idx].0.clear();
             if let Some(c) = ctx.tp_coord.as_mut() {
                 c.broadcast(&TpOp::Reset { slot_idx })?;
             }
@@ -659,37 +955,8 @@ fn step_prefill(
                 dslots[slot_idx].reset();
             }
             if let Some((idx, plen)) = pool_match {
-                ctx.prefix_pool.touch(idx);
-                let mut raw_parts = ctx
-                    .prefix_pool
-                    .row_parts(idx, plen)
-                    .unwrap_or_else(|| vec![(idx, 0, plen)]);
-                raw_parts.reverse();
-                let tp_parts: Vec<(u64, usize, usize)> = raw_parts
-                    .iter()
-                    .map(|&(pi, lo, hi)| (ctx.prefix_pool.get(pi).unwrap().buf.0, lo, hi))
-                    .collect();
-                let key = ctx.prefix_pool.get(idx).unwrap().buf.0;
-                if let Some(c) = ctx.tp_coord.as_mut() {
-                    c.broadcast(&TpOp::RestorePrefix {
-                        slot_idx,
-                        key,
-                        parts: tp_parts,
-                    })?;
-                }
-                for &(pi, lo, hi) in &raw_parts {
-                    let (_, _, psnap, _) = &ctx.prefix_pool.get(pi).unwrap().buf;
-                    ctx.slots[slot_idx].restore_mla_rows(&ctx.engine.dev, ctx.engine.kernels, psnap, lo, hi)?;
-                }
-                let (_, _, snap, dsnap) = &ctx.prefix_pool.get(idx).unwrap().buf;
-                ctx.slots[slot_idx].restore_kda_only(&ctx.engine.dev, ctx.engine.kernels, snap)?;
-                if let Some((_, _, dslots)) = ctx.drafter_bundle.as_mut() {
-                    if let Some(ds) = dsnap {
-                        dslots[slot_idx].restore_snapshot(&ctx.engine.dev, ctx.engine.kernels, ds)?;
-                    } else {
-                        dslots[slot_idx].ctx_len = plen;
-                    }
-                }
+                restore_prefix_pool_entry_to_slot(ctx, slot_idx, idx, plen)?;
+                slot_toks[slot_idx] = (req.job.prompt_ids[..plen].to_vec(), req.job.vl_digest);
                 p0 = plen;
                 metrics::add(&metrics::PREFIX_HITS, 1);
             }
@@ -702,7 +969,7 @@ fn step_prefill(
             && (p0 == prompt_len - 1
                 || (ctx.prefix_on
                     && ctx.prefix_pool.on()
-                    && prompt_len >= 64
+                    && prompt_len > PREFIX_CACHE_MIN_TOKENS
                     && (prompt_len - 1) <= PREFIX_CACHE_MAX_TOKENS));
         req.bulk_end = if req.split_last_tok {
             prompt_len - 1
@@ -720,7 +987,7 @@ fn step_prefill(
         .any(|k| matches!(k, LayerAttnKind::Mla { full_indexer: false, .. }));
     let chunk_cap = if has_shared_indexer { ATTN_SUB_M } else { MAX_M };
     let chunk_mode = crate::kelly_sched::chunked_prefill_mode();
-    let base_cap = crate::kelly_sched::prefill_chunk_size(chunk_mode, chunk_cap, chunk_cap / 2, 0)
+    let base_cap = crate::kelly_sched::prefill_chunk_size(chunk_mode, chunk_cap, chunk_cap / 2, n_decoding)
         .min(chunk_cap)
         .max(1);
     let sarathi_cap = if has_active_decoders {
@@ -729,66 +996,78 @@ fn step_prefill(
         base_cap
     };
     let keep_start = ctx.drafter_bundle.as_ref().map_or(prompt_len, |(d, _, dslots)| {
-        if dslots.get(slot_idx).map_or(false, |s| s.arch_cap > 0) {
-            0
+        let cap = dslots.get(slot_idx).map_or(0, |s| s.arch_cap);
+        if cap > 0 {
+            prompt_len.saturating_sub(cap.max(d.weights.cfg.sliding_window))
         } else {
             prompt_len.saturating_sub(d.weights.cfg.sliding_window)
         }
     });
 
+    let tail_merge: usize = crate::opts::lookup("dsv41-prefill-tail-merge")
+        .and_then(crate::opts::get)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+
     if req.cur_prefill < req.bulk_end {
         crate::thermal::pace();
         let cur = req.cur_prefill;
         let rem = req.bulk_end - cur;
-        let step = rem.min(sarathi_cap);
+        let mut step = if !has_active_decoders && rem <= sarathi_cap.saturating_add(tail_merge) && rem <= chunk_cap {
+            rem
+        } else if has_active_decoders && rem <= sarathi_cap.saturating_add(128) && rem <= chunk_cap {
+            rem
+        } else {
+            rem.min(sarathi_cap)
+        };
+        let mut hit_tail_ckpt = false;
+        if ctx.prefix_on && ctx.tier.tail_ckpt_level > 0 && req.job.vis_pos_map.is_none() {
+            let max_ckpts = ctx.tier.tail_ckpt_level.min(3);
+            if let Some(cp) = req
+                .job
+                .prefix_ckpt_positions
+                .iter()
+                .copied()
+                .take(max_ckpts)
+                .find(|&p| p > cur && p < req.bulk_end)
+            {
+                if cur + step >= cp {
+                    step = cp - cur;
+                    hit_tail_ckpt = true;
+                }
+            }
+        }
         let is_last = !req.split_last_tok && (cur + step == prompt_len);
         let sub_ids = &req.job.prompt_ids[cur..cur + step];
         let sub_pm = req.job.vis_pos_map.as_ref().map(|pm| pm[cur..cur + step].to_vec());
-        let want_taps = ctx.drafter_bundle.is_some() && cur + step > keep_start;
-
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::PrefillChunk {
-                slot_idx,
-                tok_ids: sub_ids.to_vec(),
-                vis_pos_map: sub_pm.clone(),
-                compute_last_logits: is_last,
-                want_taps,
-            })?;
+        if sub_pm.as_ref().is_some_and(|p| p.iter().any(|&v| v >= 0)) {
+            if let Some(ev) = req.vis_ready.take() {
+                ev.wait_on_stream(ctx.engine.kernels.stream)?;
+            }
         }
-        let taps_req = if want_taps {
-            ctx.drafter_bundle.as_ref().map(|(d, dw, _)| TapRequest {
-                layer_ids: &d.weights.cfg.tap_layer_ids,
-                dst_ptr: dp(&dw.taps_bf16),
-            })
-        } else {
-            None
-        };
-        ctx.engine.prefill_chunk(
-            &mut ctx.slots[slot_idx],
-            ctx.sc,
+        let want_taps = ctx.drafter_bundle.is_some() && cur + step > keep_start;
+        let prime_mtp = ctx.mtp_on && ctx.engine.weights.mtp.is_some();
+        run_prefill_chunk_with_taps(
+            ctx,
+            slot_idx,
             sub_ids,
             req.vis_emb.as_ref(),
             sub_pm.as_deref(),
             is_last,
-            taps_req,
+            want_taps,
+            cur,
+            keep_start,
+            prime_mtp,
         )?;
-        if want_taps {
-            if let Some((d, dw, dslots)) = ctx.drafter_bundle.as_mut() {
-                let skip_rows = keep_start.saturating_sub(cur);
-                let inj_m = step - skip_rows;
-                let inj_pos = cur + skip_rows;
-                if let Some(c) = ctx.tp_coord.as_mut() {
-                    c.broadcast(&TpOp::DrafterInject {
-                        slot_idx,
-                        pos_start: inj_pos,
-                        tap_row_off: skip_rows,
-                        m: inj_m,
-                    })?;
-                }
-                d.inject_ctx_slice(dw, &mut dslots[slot_idx], &ctx.engine.xport, inj_pos, skip_rows, inj_m)?;
-            }
-        }
         req.cur_prefill += step;
+        if hit_tail_ckpt {
+            save_prefix_checkpoint(
+                ctx,
+                slot_idx,
+                &req.job.prompt_ids[..req.cur_prefill],
+                req.job.vl_digest,
+            );
+        }
 
         // If more bulk prefill chunks remain, yield now so active decode slots get a Sarathi decode turn!
         if req.cur_prefill < req.bulk_end {
@@ -851,6 +1130,7 @@ fn step_prefill(
             }
         } else {
             let sub_pm = req.job.vis_pos_map.as_ref().map(|pm| vec![pm[last_idx]]);
+            let prime_mtp = ctx.mtp_on && ctx.engine.weights.mtp.is_some();
             if let Some(c) = ctx.tp_coord.as_mut() {
                 c.broadcast(&TpOp::PrefillChunk {
                     slot_idx,
@@ -858,6 +1138,7 @@ fn step_prefill(
                     vis_pos_map: sub_pm.clone(),
                     compute_last_logits: true,
                     want_taps,
+                    prime_mtp,
                 })?;
             }
             let taps_req = if want_taps {
@@ -876,6 +1157,7 @@ fn step_prefill(
                 sub_pm.as_deref(),
                 true,
                 taps_req,
+                prime_mtp,
             )?;
         }
         if want_taps {
@@ -897,27 +1179,24 @@ fn step_prefill(
     }
 
     // Sample & emit first token BEFORE optional prefix save / MTP warmup (`ST-SERV-018`)!
-    if let Some(st) = req.schema_tr.as_ref() {
-        let masks = vec![st.allowed_bitset().map(|a| (*a).clone())];
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::SchemaMask {
-                is_mtp: false,
-                rows: 1,
-                row_masks: masks.clone(),
-            })?;
-        }
-        ctx.engine
-            .apply_schema_mask_rows(ctx.sc, dp(&ctx.sc.logits_local), 1, &masks)?;
-    }
-    if let Some(c) = ctx.tp_coord.as_mut() {
-        c.broadcast(&TpOp::GatherTopk {
-            is_mtp: false,
-            rows: 1,
-        })?;
-    }
-    let mut rows0 = ctx
-        .engine
-        .gather_topk64_rows(ctx.sc, dp(&ctx.sc.logits_local), 1)?;
+    let masks0 = req.schema_tr.as_ref().map(|st| vec![st.allowed_bitset().map(|a| (*a).clone())]);
+    let ban0: Vec<(i32, u32)> = if !crate::request_opts::eos_stop_allowed(
+        req.generated,
+        req.job.min_tokens,
+        req.job.ignore_eos,
+    ) {
+        req.job.eos_ids.iter().map(|&id| (0i32, id)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut rows0 = prepare_and_gather_candidates(
+        ctx,
+        false,
+        1,
+        masks0.as_deref(),
+        &ban0,
+        &[&req.job.sample],
+    )?;
     let pre_pen0 = if req.job.logprobs.is_some() { rows0[0].clone() } else { Vec::new() };
     Glm53Engine::apply_penalties_sparse(&mut rows0[0], Some(&req.token_counts), &[], &req.job.sample);
     let dist0 = build_target_dist(&rows0[0], &req.job.sample);
@@ -965,6 +1244,16 @@ fn step_prefill(
     }
 
     if ctx.mtp_on && ctx.engine.weights.mtp.is_some() {
+        if req.split_last_tok && req.vis_emb.is_none() {
+            let last_tok = req.job.prompt_ids[prompt_len - 1];
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::PrimeMtpBridge {
+                    slot_idx,
+                    tok_id: last_tok,
+                })?;
+            }
+            ctx.engine.prime_mtp_bridge_tok(&mut ctx.slots[slot_idx], ctx.sc, last_tok)?;
+        }
         let prev_h_ptr = dp(&ctx.sc.h_prev);
         if let Some(c) = ctx.tp_coord.as_mut() {
             c.broadcast(&TpOp::MtpForward {
@@ -1009,9 +1298,10 @@ fn build_draft_plan(
             .min(state.max_seq_len.saturating_sub(state.seq_len + 1)),
         req.tb.as_ref(),
     );
+    let gaad_active = crate::batch::gaad::gaad_enabled()
+        && req.schema_tr.as_ref().is_some_and(|st| st.is_armed());
     let can_spec = max_draft_room >= 1
-        && req.job.logprobs.is_none()
-        && req.schema_tr.as_ref().map_or(true, |st| !st.is_armed())
+        && (gaad_active || req.schema_tr.as_ref().map_or(true, |st| !st.is_masking()))
         && req.reprobe.phase != crate::mtp_reprobe::Phase::Off;
     if !can_spec {
         return Ok(plan);
@@ -1019,30 +1309,44 @@ fn build_draft_plan(
 
     let vocab_sz = ctx.engine.weights.cfg.vocab_size;
 
-    // Priority 1: Live Copy-Span cursor OR yield-gated verbatim match
-    if let Some(cs) = req.copy_span.as_mut() {
-        let cap_w = if ctx.copy_prefill_on {
-            crate::copy_prefill::offered_len(
-                1,
-                ctx.copy_prefill_max_rows,
-                k_budget,
-                cs.cursor_left(),
-                max_draft_room,
-            )
-            .max(max_draft_room.min(12))
-        } else {
-            max_draft_room.min(12)
-        };
-        let prop_opt = cs
-            .propose_span(cap_w.min(max_draft_room))
-            .or_else(|| cs.propose_with(cap_w.min(max_draft_room), ctx.copy_rec.as_mut()));
-        if let Some(p) = prop_opt {
-            let valid_len = p.tokens.iter().take_while(|&&t| (t as usize) < vocab_sz).count();
-            if valid_len > 0 {
-                plan.draft_toks = p.tokens[..valid_len].to_vec();
+    // Priority 0 (ST-SPEC-017 GaaD): Deterministic zero-cost JSON FSM forced-token chain (`|V_valid| == 1`).
+    if gaad_active {
+        if let Some(st) = req.schema_tr.as_ref() {
+            let forced = st.forced_chain(max_draft_room);
+            if !forced.is_empty() {
+                plan.draft_toks = forced;
                 plan.draft_qdists = plan.draft_toks.iter().map(|&t| vec![(t, 1.0)]).collect();
-                plan.copy_prop = Some(p);
                 plan.used_copy_span = true;
+            }
+        }
+    }
+
+    // Priority 1: Live Copy-Span cursor OR yield-gated verbatim match
+    if plan.draft_toks.is_empty() {
+        if let Some(cs) = req.copy_span.as_mut() {
+            let cap_w = if ctx.copy_prefill_on {
+                crate::copy_prefill::offered_len(
+                    1,
+                    ctx.copy_prefill_max_rows,
+                    k_budget,
+                    cs.cursor_left(),
+                    max_draft_room,
+                )
+                .max(max_draft_room.min(12))
+            } else {
+                max_draft_room.min(12)
+            };
+            let prop_opt = cs
+                .propose_span(cap_w.min(max_draft_room))
+                .or_else(|| cs.propose_with(cap_w.min(max_draft_room), ctx.copy_rec.as_mut()));
+            if let Some(p) = prop_opt {
+                let valid_len = p.tokens.iter().take_while(|&&t| (t as usize) < vocab_sz).count();
+                if valid_len > 0 {
+                    plan.draft_toks = p.tokens[..valid_len].to_vec();
+                    plan.draft_qdists = plan.draft_toks.iter().map(|&t| vec![(t, 1.0)]).collect();
+                    plan.copy_prop = Some(p);
+                    plan.used_copy_span = true;
+                }
             }
         }
     }
@@ -1086,6 +1390,7 @@ fn build_draft_plan(
                         slot_idx,
                         anchor_token: req.cur_tok,
                         need_top20,
+                        oov_tokens: req.oov_ring.clone(),
                     })?;
                 }
                 let dcfg = DrafterSampleCfg {
@@ -1114,8 +1419,15 @@ fn build_draft_plan(
                     req.job.seed,
                     tree_budget,
                     capture_log,
+                    &req.oov_ring,
                 )?;
                 plan.litetree_capture = prop.litetree_capture;
+                let extra_ms_per_exp = ctx
+                    .engine
+                    .weights
+                    .moe_tier
+                    .as_ref()
+                    .map_or(0.0, |m| m.extra_ms_per_active_expert());
                 if let Some(mut tb) = prop.tree_build {
                     let raw_m = tb.tree.len();
                     if raw_m >= 3 && tb.tree.tokens.iter().all(|&t| (t as usize) < vocab_sz) && tb.tree.validate() {
@@ -1131,7 +1443,14 @@ fn build_draft_plan(
                         let mut best_chain_tps = -1.0f32;
                         for &m_cand in &[4usize, 5, 6, 8] {
                             let m_use = m_cand.min(raw_m);
-                            let cost = glm53_verify_cost_gb(world, ctx.dense_dtype, n_exp, topk_e, m_use);
+                            let cost = glm53_verify_cost_gb_with_extra(
+                                world,
+                                ctx.dense_dtype,
+                                n_exp,
+                                topk_e,
+                                m_use,
+                                extra_ms_per_exp,
+                            );
                             let t_tps = tb.tree_cum_al[m_use - 1] / cost;
                             if t_tps > best_tree_tps {
                                 best_tree_tps = t_tps;
@@ -1156,7 +1475,7 @@ fn build_draft_plan(
                 if plan.tree.is_none() {
                     let lambda = req.ema_round_tok / req.ema_round_ms.max(1.0);
                     let u_mod = req.rng.next_f32();
-                    let (take, q_probs) = choose_adaptive_draft_k(
+                    let (take, q_probs) = choose_adaptive_draft_k_with_extra(
                         ctx.engine.weights.shard.world,
                         ctx.dense_dtype,
                         ctx.engine.weights.cfg.n_routed_experts,
@@ -1168,6 +1487,7 @@ fn build_draft_plan(
                         &req.ema_draft_cal_j,
                         lambda,
                         u_mod,
+                        extra_ms_per_exp,
                     );
                     let valid_take = prop.tokens[..take]
                         .iter()
@@ -1198,15 +1518,14 @@ fn build_draft_plan(
         // Priority 4: Bundled NextN MTP (solo path)
         if plan.draft_toks.is_empty() && plan.tree.is_none() && mtp_ready {
             plan.used_mtp_round = true;
-            if let Some(c) = ctx.tp_coord.as_mut() {
-                c.broadcast(&TpOp::GatherTopk {
-                    is_mtp: true,
-                    rows: 1,
-                })?;
-            }
-            let mut m_rows = ctx
-                .engine
-                .gather_topk64_rows(ctx.sc, dp(&ctx.sc.mtp_logits_local), 1)?;
+            let mut m_rows = prepare_and_gather_candidates(
+                ctx,
+                true,
+                1,
+                None,
+                &[],
+                &[&req.job.sample],
+            )?;
             Glm53Engine::apply_penalties_sparse(&mut m_rows[0], Some(&req.token_counts), &[], &req.job.sample);
             let q0 = build_target_dist(&m_rows[0], &req.job.sample);
             let d0 = sample_from_dist(&q0, req.rng.next_f32());
@@ -1228,16 +1547,17 @@ fn build_draft_plan(
                         next_tokens: vec![prev_d],
                         reuse_last_dsa_sel: false,
                     })?;
-                    c.broadcast(&TpOp::GatherTopk {
-                        is_mtp: true,
-                        rows: 1,
-                    })?;
                 }
                 ctx.engine
                     .forward_mtp(&mut ctx.slots[slot_idx], ctx.sc, pos_s, &[prev_d], prev_h, false)?;
-                let mut mr = ctx
-                    .engine
-                    .gather_topk64_rows(ctx.sc, dp(&ctx.sc.mtp_logits_local), 1)?;
+                let mut mr = prepare_and_gather_candidates(
+                    ctx,
+                    true,
+                    1,
+                    None,
+                    &[],
+                    &[&req.job.sample],
+                )?;
                 Glm53Engine::apply_penalties_sparse(
                     &mut mr[0],
                     Some(&req.token_counts),
@@ -1283,6 +1603,66 @@ fn build_draft_plan(
             plan.draft_qdists = plan.draft_toks.iter().map(|&t| vec![(t, 1.0)]).collect();
             plan.used_copy_span = true;
         }
+    }
+
+    // ST-SPEC-017 GaaD Filter + Trailing Forced Chain Splice + Per-Column Schema Masks
+    if let Some(st) = req.schema_tr.as_ref().filter(|s| s.is_masking()) {
+        if plan.tree.is_some() {
+            plan.tree = None;
+        }
+        let mut sim = st.clone();
+        let mut masks: Vec<Option<Vec<u32>>> = Vec::with_capacity(max_draft_room + 1);
+        masks.push(sim.allowed_bitset().map(|a| (*a).clone()));
+        let mut kept = 0usize;
+        let mut completed = false;
+        for &dt in &plan.draft_toks {
+            if !sim.is_token_allowed(dt) {
+                break;
+            }
+            match sim.step(dt) {
+                crate::json_schema::SchemaStep::Continue => {
+                    kept += 1;
+                    masks.push(sim.allowed_bitset().map(|a| (*a).clone()));
+                }
+                crate::json_schema::SchemaStep::Complete => {
+                    kept += 1;
+                    masks.push(None);
+                    completed = true;
+                    break;
+                }
+                crate::json_schema::SchemaStep::Invalid => break,
+            }
+        }
+        if kept < plan.draft_toks.len() {
+            plan.draft_toks.truncate(kept);
+            plan.draft_qdists.truncate(kept);
+            if kept < plan.draft_q_sel_probs.len() {
+                plan.draft_q_sel_probs.truncate(kept);
+            }
+        }
+        if !completed && plan.draft_toks.len() < max_draft_room && gaad_active && sim.is_armed() {
+            let trail = sim.forced_chain(max_draft_room - plan.draft_toks.len());
+            for ft in trail {
+                if !sim.is_token_allowed(ft) {
+                    break;
+                }
+                match sim.step(ft) {
+                    crate::json_schema::SchemaStep::Continue => {
+                        plan.draft_toks.push(ft);
+                        plan.draft_qdists.push(vec![(ft, 1.0)]);
+                        masks.push(sim.allowed_bitset().map(|a| (*a).clone()));
+                    }
+                    crate::json_schema::SchemaStep::Complete => {
+                        plan.draft_toks.push(ft);
+                        plan.draft_qdists.push(vec![(ft, 1.0)]);
+                        masks.push(None);
+                        break;
+                    }
+                    crate::json_schema::SchemaStep::Invalid => break,
+                }
+            }
+        }
+        plan.verify_masks = masks;
     }
 
     Ok(plan)
@@ -1335,15 +1715,32 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
         if replayed {
             metrics::add(&metrics::GRAPH_REPLAYS, 1);
         }
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::GatherTopk {
-                is_mtp: false,
-                rows: verify_m,
-            })?;
+        let mut ban_tree = Vec::new();
+        for (node_idx, &depth) in tree.depths.iter().enumerate() {
+            if !crate::request_opts::eos_stop_allowed(
+                req.generated + depth as usize,
+                req.job.min_tokens,
+                req.job.ignore_eos,
+            ) {
+                for &eid in &req.job.eos_ids {
+                    ban_tree.push((node_idx as i32, eid));
+                }
+            }
         }
-        let target_rows = ctx
-            .engine
-            .gather_topk64_rows(ctx.sc, dp(&ctx.sc.logits_local), verify_m)?;
+        let cfgs_tree = vec![&req.job.sample; verify_m];
+        let target_rows = prepare_and_gather_candidates(
+            ctx,
+            false,
+            verify_m,
+            None,
+            &ban_tree,
+            &cfgs_tree,
+        )?;
+        let pre_pen_rows = if req.job.logprobs.is_some() {
+            target_rows.clone()
+        } else {
+            Vec::new()
+        };
         if let (Some(lg), Some(cap)) = (ctx.litetree_logger.as_mut(), plan.litetree_capture.as_ref()) {
             let _ = lg.log_step(
                 cap,
@@ -1367,12 +1764,68 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
         let acc = outcome.accepted_drafts;
         let kept = outcome.accepted_path.len();
 
+        let emitted_lps: Option<Vec<crate::request_opts::TokenLogprob>> = if let Some(top_n) = req.job.logprobs {
+            let mut probe_ids = vec![-1i32; verify_m];
+            let mut filtered_emitted = Vec::with_capacity(outcome.emitted.len());
+            let mut sim_tb = req.tb.clone();
+            for (ei, &raw_t) in outcome.emitted.iter().enumerate() {
+                let ft = crate::think_budget::filter_tok(&mut sim_tb, raw_t);
+                filtered_emitted.push(ft);
+                if let Some(&trow) = outcome.accepted_path.get(ei) {
+                    if trow < verify_m {
+                        probe_ids[trow] = ft as i32;
+                    }
+                }
+            }
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::LogSoftmaxStats {
+                    is_mtp: false,
+                    rows: verify_m,
+                    probe_ids: probe_ids.clone(),
+                })?;
+            }
+            let stats = ctx
+                .engine
+                .gather_log_softmax_stats(ctx.sc, dp(&ctx.sc.logits_local), verify_m, &probe_ids)?;
+            let mut lps = Vec::with_capacity(filtered_emitted.len());
+            for (ei, &ft) in filtered_emitted.iter().enumerate() {
+                let trow = outcome.accepted_path[ei];
+                let mut post_pen = pre_pen_rows[trow].clone();
+                Glm53Engine::apply_penalties_sparse(
+                    &mut post_pen,
+                    Some(&req.token_counts),
+                    &filtered_emitted[..ei],
+                    &req.job.sample,
+                );
+                let mut step_counts = req.token_counts.clone();
+                for &prev in &filtered_emitted[..ei] {
+                    *step_counts.entry(prev).or_insert(0) += 1;
+                }
+                lps.push(Glm53Engine::build_exact_logprob(
+                    stats[trow].0,
+                    stats[trow].1,
+                    &pre_pen_rows[trow],
+                    &post_pen,
+                    Some(&step_counts),
+                    &req.job.sample,
+                    ft,
+                    top_n as usize,
+                ));
+            }
+            Some(lps)
+        } else {
+            None
+        };
+
         metrics::add(&metrics::SPEC_ROUNDS, 1);
         metrics::add(&metrics::SPEC_DRAFTED, k_drafts as u64);
         metrics::add(&metrics::SPEC_ACCEPTED, acc as u64);
         metrics::add(&metrics::LITETREE_ROUNDS, 1);
         metrics::add(&metrics::LITETREE_NODES, k_drafts as u64);
         metrics::add(&metrics::LITETREE_ACCEPTED, acc as u64);
+        if let Some(mgr) = ctx.engine.weights.moe_tier.as_ref() {
+            mgr.observe_spec_round(acc, k_drafts);
+        }
         let round_ms = (t_step.elapsed().as_secs_f32() * 1e3).clamp(1.0, 500.0);
         req.ema_round_tok = 0.85 * req.ema_round_tok + 0.15 * (kept as f32);
         req.ema_round_ms = 0.85 * req.ema_round_ms + 0.15 * round_ms;
@@ -1429,7 +1882,8 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
             }
             committed_tokens.push(tok_out);
             req.cur_tok = tok_out;
-            if let Some(end) = req.emit_tok(tok_out) {
+            let lp = emitted_lps.as_ref().and_then(|v| v.get(ei).cloned());
+            if let Some(end) = req.emit_tok_lp(tok_out, lp) {
                 if ei + 1 < kept {
                     req.state_synced_for_prefix = false;
                 }
@@ -1503,27 +1957,28 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
     }
 
     if verify_m == 1 {
-        if let Some(st) = req.schema_tr.as_ref() {
-            let masks = vec![st.allowed_bitset().map(|a| (*a).clone())];
-            if let Some(c) = ctx.tp_coord.as_mut() {
-                c.broadcast(&TpOp::SchemaMask {
-                    is_mtp: false,
-                    rows: 1,
-                    row_masks: masks.clone(),
-                })?;
-            }
-            ctx.engine
-                .apply_schema_mask_rows(ctx.sc, dp(&ctx.sc.logits_local), 1, &masks)?;
-        }
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::GatherTopk {
-                is_mtp: false,
-                rows: 1,
-            })?;
-        }
-        let mut r1 = ctx
-            .engine
-            .gather_topk64_rows(ctx.sc, dp(&ctx.sc.logits_local), 1)?;
+        let masks1 = if !plan.verify_masks.is_empty() {
+            Some(vec![plan.verify_masks[0].clone()])
+        } else {
+            req.schema_tr.as_ref().map(|st| vec![st.allowed_bitset().map(|a| (*a).clone())])
+        };
+        let ban1: Vec<(i32, u32)> = if !crate::request_opts::eos_stop_allowed(
+            req.generated,
+            req.job.min_tokens,
+            req.job.ignore_eos,
+        ) {
+            req.job.eos_ids.iter().map(|&id| (0i32, id)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut r1 = prepare_and_gather_candidates(
+            ctx,
+            false,
+            1,
+            masks1.as_deref(),
+            &ban1,
+            &[&req.job.sample],
+        )?;
         let pre_pen1 = if req.job.logprobs.is_some() { r1[0].clone() } else { Vec::new() };
         Glm53Engine::apply_penalties_sparse(&mut r1[0], Some(&req.token_counts), &[], &req.job.sample);
         let dist = build_target_dist(&r1[0], &req.job.sample);
@@ -1602,15 +2057,33 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
         return Ok(req.emit_tok_lp(req.cur_tok, tok_lp));
     }
 
-    if let Some(c) = ctx.tp_coord.as_mut() {
-        c.broadcast(&TpOp::GatherTopk {
-            is_mtp: false,
-            rows: verify_m,
-        })?;
+    let row_masks_opt = (!plan.verify_masks.is_empty()).then_some(plan.verify_masks.as_slice());
+    let mut ban_multi = Vec::new();
+    for j in 0..verify_m {
+        if !crate::request_opts::eos_stop_allowed(
+            req.generated + j,
+            req.job.min_tokens,
+            req.job.ignore_eos,
+        ) {
+            for &eid in &req.job.eos_ids {
+                ban_multi.push((j as i32, eid));
+            }
+        }
     }
-    let target_rows = ctx
-        .engine
-        .gather_topk64_rows(ctx.sc, dp(&ctx.sc.logits_local), verify_m)?;
+    let cfgs_multi = vec![&req.job.sample; verify_m];
+    let target_rows = prepare_and_gather_candidates(
+        ctx,
+        false,
+        verify_m,
+        row_masks_opt,
+        &ban_multi,
+        &cfgs_multi,
+    )?;
+    let pre_pen_rows = if req.job.logprobs.is_some() {
+        target_rows.clone()
+    } else {
+        Vec::new()
+    };
     if let (Some(lg), Some(cap)) = (ctx.litetree_logger.as_mut(), plan.litetree_capture.as_ref()) {
         let lin_pars: Vec<i32> = (0..verify_m).map(|i| i as i32 - 1).collect();
         let _ = lg.log_step(
@@ -1634,6 +2107,57 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
     let acc = outcome.accepted_drafts;
     let kept = acc + 1;
 
+    // ST-SAMP-006: Collect full-vocab LSE + logprobs across all accepted/resampled columns BEFORE Rollback!
+    let emitted_lps: Option<Vec<crate::request_opts::TokenLogprob>> = if let Some(top_n) = req.job.logprobs {
+        let mut probe_ids = vec![-1i32; verify_m];
+        let mut filtered_emitted = Vec::with_capacity(outcome.emitted.len());
+        let mut sim_tb = req.tb.clone();
+        for (ei, &raw_t) in outcome.emitted.iter().enumerate() {
+            let ft = crate::think_budget::filter_tok(&mut sim_tb, raw_t);
+            filtered_emitted.push(ft);
+            if ei < verify_m {
+                probe_ids[ei] = ft as i32;
+            }
+        }
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::LogSoftmaxStats {
+                is_mtp: false,
+                rows: verify_m,
+                probe_ids: probe_ids.clone(),
+            })?;
+        }
+        let stats = ctx
+            .engine
+            .gather_log_softmax_stats(ctx.sc, dp(&ctx.sc.logits_local), verify_m, &probe_ids)?;
+        let mut lps = Vec::with_capacity(filtered_emitted.len());
+        for (ei, &ft) in filtered_emitted.iter().enumerate() {
+            let mut post_pen = pre_pen_rows[ei].clone();
+            Glm53Engine::apply_penalties_sparse(
+                &mut post_pen,
+                Some(&req.token_counts),
+                &filtered_emitted[..ei],
+                &req.job.sample,
+            );
+            let mut step_counts = req.token_counts.clone();
+            for &prev in &filtered_emitted[..ei] {
+                *step_counts.entry(prev).or_insert(0) += 1;
+            }
+            lps.push(Glm53Engine::build_exact_logprob(
+                stats[ei].0,
+                stats[ei].1,
+                &pre_pen_rows[ei],
+                &post_pen,
+                Some(&step_counts),
+                &req.job.sample,
+                ft,
+                top_n as usize,
+            ));
+        }
+        Some(lps)
+    } else {
+        None
+    };
+
     if plan.used_copy_span {
         metrics::add(&metrics::COPYSPAN_ROUNDS, 1);
         metrics::add(&metrics::COPYSPAN_DRAFTED, k_drafts as u64);
@@ -1642,6 +2166,9 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
         metrics::add(&metrics::SPEC_ROUNDS, 1);
         metrics::add(&metrics::SPEC_DRAFTED, k_drafts as u64);
         metrics::add(&metrics::SPEC_ACCEPTED, acc as u64);
+        if let Some(mgr) = ctx.engine.weights.moe_tier.as_ref() {
+            mgr.observe_spec_round(acc, k_drafts);
+        }
         let round_ms = (t_step.elapsed().as_secs_f32() * 1e3).clamp(1.0, 500.0);
         req.ema_round_tok = 0.85 * req.ema_round_tok + 0.15 * (kept as f32);
         req.ema_round_ms = 0.85 * req.ema_round_ms + 0.15 * round_ms;
@@ -1700,7 +2227,8 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
         }
         committed_tokens.push(tok_out);
         req.cur_tok = tok_out;
-        if let Some(end) = req.emit_tok(tok_out) {
+        let lp = emitted_lps.as_ref().and_then(|v| v.get(ei).cloned());
+        if let Some(end) = req.emit_tok_lp(tok_out, lp) {
             if ei + 1 < kept {
                 req.state_synced_for_prefix = false;
             }
@@ -1744,17 +2272,19 @@ fn step_decode_single(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq) -> Result<Op
     Ok(None)
 }
 
-/// Wave 7B-2: Packed Multi-Slot Batch Decode + Speculative Verify (`B = 2..=8`, `sum(1 + K_s) <= 16`)!
+/// Wave 7B-2 / 32-Lane Speculative Batch Budget (`B = 2..=32`, micro-batched cleanly into `<= MAX_VERIFY_GLM53` groups).
 #[inline]
 pub(super) fn batch_k_cap(b_cnt: usize, batch_spec_on: bool) -> usize {
     if !batch_spec_on || b_cnt == 0 {
         0
     } else {
         match b_cnt {
-            2 => 3,
-            3 => 2,
-            4 => 2,
-            _ => (16usize / b_cnt).saturating_sub(1),
+            2 => 4,
+            3..=4 => 3,
+            5..=8 => (MAX_VERIFY_GLM53 / b_cnt).saturating_sub(1).min(2),
+            9..=16 => (MAX_VERIFY_GLM53 / b_cnt).saturating_sub(1),
+            17..=32 => 1,
+            _ => 0,
         }
     }
 }
@@ -1770,16 +2300,16 @@ fn step_decode_batch(
     let batch_spec_on = crate::opts::lookup("glm53-batch-spec")
         .and_then(crate::opts::get)
         .map(|v| crate::opts::is_on_value(&v))
-        .unwrap_or(true);
+        .unwrap_or(true)
+        && ctx.tier.arm_meter.should_spec(b_cnt);
     let neural_max_b: usize = crate::opts::lookup("glm53-batch-neural-max-b")
         .and_then(crate::opts::get)
         .and_then(|s| s.parse().ok())
-        .unwrap_or(3);
-    // MoE-aware concurrency draft budget: keeps total active rows `M_tot <= 8..10` on 288-expert MoE
-    // so unique routed experts don't saturate DRAM bandwidth (`B=2: K<=3, B=3: K<=2, B>=4: CPU drafters only`)!
+        .unwrap_or(4);
     let k_cap = batch_k_cap(b_cnt, batch_spec_on);
     let allow_neural = batch_spec_on && b_cnt <= neural_max_b && k_cap >= 2;
     let want_taps = ctx.drafter_bundle.is_some();
+    let t_arm = std::time::Instant::now();
 
     let mut live_indices: Vec<usize> = Vec::with_capacity(b_cnt);
     let mut plans: Vec<DraftPlan> = Vec::with_capacity(b_cnt);
@@ -1813,10 +2343,60 @@ fn step_decode_batch(
         return Ok(finished_out);
     }
 
+    // Partition into `sum <= MAX_VERIFY_GLM53 (32)` micro-batches so full 32-lane concurrency
+    // works even when all 32 slots propose speculative tokens (`m_tot > 32`)!
+    let mut c0 = 0usize;
+    let mut delivered_total = 0usize;
+    while c0 < steps.len() {
+        let mut c1 = c0;
+        let mut acc_m = 0usize;
+        while c1 < steps.len() {
+            let sm = steps[c1].tok_ids.len();
+            if c1 > c0 && acc_m + sm > MAX_VERIFY_GLM53 {
+                break;
+            }
+            acc_m += sm;
+            c1 += 1;
+        }
+        let gen_before: usize = live_indices[c0..c1].iter().map(|&ai| active[ai].generated).sum();
+        let sub_done = run_decode_batch_micro(
+            ctx,
+            active,
+            &live_indices[c0..c1],
+            &plans[c0..c1],
+            &steps[c0..c1],
+            &verify_starts[c0..c1],
+            want_taps,
+        )?;
+        let gen_after: usize = live_indices[c0..c1].iter().map(|&ai| active[ai].generated).sum();
+        delivered_total += gen_after.saturating_sub(gen_before);
+        finished_out.extend(sub_done);
+        c0 = c1;
+    }
+    let ran_spec = plans.iter().any(|p| !p.draft_toks.is_empty());
+    ctx.tier.arm_meter.observe(
+        b_cnt,
+        ran_spec,
+        delivered_total,
+        t_arm.elapsed().as_secs_f32() * 1e3,
+    );
+    Ok(finished_out)
+}
+
+fn run_decode_batch_micro(
+    ctx: &mut WorkerCtx<'_>,
+    active: &mut [ActiveReq],
+    live_indices: &[usize],
+    plans: &[DraftPlan],
+    steps: &[BatchSlotStep],
+    verify_starts: &[usize],
+    want_taps: bool,
+) -> Result<Vec<(usize, EndReason)>> {
+    let mut finished_out: Vec<(usize, EndReason)> = Vec::new();
     let m_tot: usize = steps.iter().map(|s| s.tok_ids.len()).sum();
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::DecodeBatch {
-            steps: steps.clone(),
+            steps: steps.to_vec(),
             want_taps,
         })?;
     }
@@ -1832,144 +2412,124 @@ fn step_decode_batch(
     let t_step = std::time::Instant::now();
     let (row_ranges, replayed) = ctx
         .engine
-        .forward_decode_batch(ctx.slots, ctx.sc, &steps, taps_req)?;
+        .forward_decode_batch(ctx.slots, ctx.sc, steps, taps_req)?;
     if replayed {
         metrics::add(&metrics::GRAPH_REPLAYS, 1);
     }
 
-    // Optional JSON Schema FSM bitmasking for any slot with an armed schema tracker (`r_s == 1`)
-    let srefs: Vec<Option<&crate::json_schema::SchemaTracker>> = live_indices
-        .iter()
-        .enumerate()
-        .map(|(bi, &ai)| {
-            if row_ranges[bi].1 == 1 {
-                active[ai].schema_tr.as_ref()
-            } else {
-                None
-            }
-        })
-        .collect();
-    let sbits = crate::json_schema::collect_bitsets_parallel(&srefs);
-    let mut any_schema = false;
+    // Build per-row schema bitmasks (including multi-column `GaaD` masks!), P7.2 EOS bans, and sampling cfgs.
     let mut row_masks: Vec<Option<Vec<u32>>> = vec![None; m_tot];
-    for (bi, bits_opt) in sbits.into_iter().enumerate() {
-        if let Some(bits) = bits_opt {
-            row_masks[row_ranges[bi].0] = Some((*bits).clone());
-            any_schema = true;
+    let mut any_schema = false;
+    let mut unmasked_slots: Vec<usize> = Vec::new();
+    for (bi, &ai) in live_indices.iter().enumerate() {
+        let (row_off, verify_m) = row_ranges[bi];
+        if !plans[bi].verify_masks.is_empty() {
+            for (j, m_opt) in plans[bi].verify_masks.iter().take(verify_m).enumerate() {
+                if m_opt.is_some() {
+                    row_masks[row_off + j] = m_opt.clone();
+                    any_schema = true;
+                }
+            }
+        } else if verify_m == 1 && active[ai].schema_tr.is_some() {
+            unmasked_slots.push(bi);
         }
     }
-    if any_schema {
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::SchemaMask {
-                is_mtp: false,
-                rows: m_tot,
-                row_masks: row_masks.clone(),
-            })?;
+    if !unmasked_slots.is_empty() {
+        let srefs: Vec<Option<&crate::json_schema::SchemaTracker>> = unmasked_slots
+            .iter()
+            .map(|&bi| active[live_indices[bi]].schema_tr.as_ref())
+            .collect();
+        let sbits = crate::json_schema::collect_bitsets_parallel(&srefs);
+        for (&bi, bits_opt) in unmasked_slots.iter().zip(sbits.into_iter()) {
+            if let Some(bits) = bits_opt {
+                row_masks[row_ranges[bi].0] = Some((*bits).clone());
+                any_schema = true;
+            }
         }
-        ctx.engine
-            .apply_schema_mask_rows(ctx.sc, dp(&ctx.sc.logits_local), m_tot, &row_masks)?;
     }
 
-    if let Some(c) = ctx.tp_coord.as_mut() {
-        c.broadcast(&TpOp::GatherTopk {
-            is_mtp: false,
-            rows: m_tot,
-        })?;
-    }
-    let mut all_rows = ctx
-        .engine
-        .gather_topk64_rows(ctx.sc, dp(&ctx.sc.logits_local), m_tot)?;
-    let step_ms = (t_step.elapsed().as_secs_f32() * 1e3).clamp(1.0, 1000.0);
-
-    let mut rollback_items: Vec<BatchRollbackItem> = Vec::new();
-    let mut inject_jobs: Vec<(usize, usize, usize, usize)> = Vec::new(); // (slot_idx, verify_start, row_off, kept)
-    // Pre-sample any `verify_m == 1` slots that requested `logprobs` so we do ONE batched GPU stats pass across `m_tot` rows.
-    let any_batch_lp = live_indices
-        .iter()
-        .enumerate()
-        .any(|(bi, &ai)| row_ranges[bi].1 == 1 && active[ai].job.logprobs.is_some());
-    let mut batch_lp_pre: Vec<Option<(u32, Vec<(f32, u32)>, Vec<(f32, u32)>, usize)>> =
-        vec![None; live_indices.len()];
-    let mut batch_lse_stats: Option<Vec<(f64, Option<f32>)>> = None;
-    if any_batch_lp {
-        let mut probe_ids = vec![-1i32; m_tot];
-        for (bi, &ai) in live_indices.iter().enumerate() {
-            let (row_off, verify_m) = row_ranges[bi];
-            if verify_m == 1 {
-                if let Some(top_n) = active[ai].job.logprobs {
-                    let req = &mut active[ai];
-                    let pre_pen = all_rows[row_off].clone();
-                    let mut r0 = std::mem::take(&mut all_rows[row_off]);
-                    Glm53Engine::apply_penalties_sparse(&mut r0, Some(&req.token_counts), &[], &req.job.sample);
-                    let dist = build_target_dist(&r0, &req.job.sample);
-                    let raw_t = sample_from_dist(&dist, req.rng.next_f32());
-                    req.prev_raw_tokens = vec![raw_t];
-                    let ft = crate::think_budget::filter_tok(&mut req.tb, raw_t);
-                    probe_ids[row_off] = ft as i32;
-                    batch_lp_pre[bi] = Some((ft, pre_pen, r0, top_n as usize));
+    let mut ban_pairs: Vec<(i32, u32)> = Vec::new();
+    let mut row_cfgs: Vec<&crate::glm53::model::RowSampleCfg> = Vec::with_capacity(m_tot);
+    for (bi, &ai) in live_indices.iter().enumerate() {
+        let (row_off, verify_m) = row_ranges[bi];
+        let req = &active[ai];
+        for j in 0..verify_m {
+            row_cfgs.push(&req.job.sample);
+            if !crate::request_opts::eos_stop_allowed(
+                req.generated + j,
+                req.job.min_tokens,
+                req.job.ignore_eos,
+            ) {
+                for &eid in &req.job.eos_ids {
+                    ban_pairs.push(((row_off + j) as i32, eid));
                 }
             }
         }
-        if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::LogSoftmaxStats {
-                is_mtp: false,
-                rows: m_tot,
-                probe_ids: probe_ids.clone(),
-            })?;
-        }
-        batch_lse_stats = Some(ctx.engine.gather_log_softmax_stats(
-            ctx.sc,
-            dp(&ctx.sc.logits_local),
-            m_tot,
-            &probe_ids,
-        )?);
     }
+
+    let mut all_rows = prepare_and_gather_candidates(
+        ctx,
+        false,
+        m_tot,
+        any_schema.then_some(row_masks.as_slice()),
+        &ban_pairs,
+        &row_cfgs,
+    )?;
+    let step_ms = (t_step.elapsed().as_secs_f32() * 1e3).clamp(1.0, 1000.0);
+
+    let mut rollback_items: Vec<BatchRollbackItem> = Vec::new();
+    let mut inject_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // Resolve sampling/verification outcomes for ALL slots first, so ONE single batched `LogSoftmaxStats`
+    // call covers both `verify_m == 1` AND `verify_m > 1` `logprobs` before `RollbackBatch` mutates state!
+    enum BatchSlotResolved {
+        Single {
+            ft: u32,
+            pre_pen: Vec<(f32, u32)>,
+            post_pen: Vec<(f32, u32)>,
+            lp_top_n: Option<usize>,
+        },
+        Spec {
+            acc: usize,
+            emitted_filtered: Vec<u32>,
+            pre_pen_rows: Vec<Vec<(f32, u32)>>,
+            lp_top_n: Option<usize>,
+        },
+    }
+    let mut resolved: Vec<BatchSlotResolved> = Vec::with_capacity(live_indices.len());
+    let mut any_batch_lp = false;
+    let mut probe_ids = vec![-1i32; m_tot];
 
     for (bi, &ai) in live_indices.iter().enumerate() {
         let req = &mut active[ai];
-        let slot_idx = req.slot_idx;
         let (row_off, verify_m) = row_ranges[bi];
-        let verify_start = verify_starts[bi];
         let plan = &plans[bi];
-        let k_drafts = plan.draft_toks.len();
-
+        let lp_top_n = req.job.logprobs.map(|n| n as usize);
+        if lp_top_n.is_some() {
+            any_batch_lp = true;
+        }
         if verify_m == 1 {
-            let tok_lp = if let Some((ft, pre_pen, r0, top_n)) = batch_lp_pre[bi].take() {
-                req.cur_tok = ft;
-                let (base_lse, probe_v) = batch_lse_stats.as_ref().unwrap()[row_off];
-                Some(Glm53Engine::build_exact_logprob(
-                    base_lse,
-                    probe_v,
-                    &pre_pen,
-                    &r0,
-                    Some(&req.token_counts),
-                    &req.job.sample,
-                    ft,
-                    top_n,
-                ))
-            } else {
-                let mut r0 = std::mem::take(&mut all_rows[row_off]);
-                Glm53Engine::apply_penalties_sparse(&mut r0, Some(&req.token_counts), &[], &req.job.sample);
-                let dist = build_target_dist(&r0, &req.job.sample);
-                let raw_t = sample_from_dist(&dist, req.rng.next_f32());
-                req.prev_raw_tokens = vec![raw_t];
-                req.cur_tok = crate::think_budget::filter_tok(&mut req.tb, raw_t);
-                None
-            };
-            if want_taps {
-                inject_jobs.push((slot_idx, verify_start, row_off, 1));
+            let pre_pen = if lp_top_n.is_some() { all_rows[row_off].clone() } else { Vec::new() };
+            let mut r0 = std::mem::take(&mut all_rows[row_off]);
+            Glm53Engine::apply_penalties_sparse(&mut r0, Some(&req.token_counts), &[], &req.job.sample);
+            let dist = build_target_dist(&r0, &req.job.sample);
+            let raw_t = sample_from_dist(&dist, req.rng.next_f32());
+            req.prev_raw_tokens = vec![raw_t];
+            let ft = crate::think_budget::filter_tok(&mut req.tb, raw_t);
+            if lp_top_n.is_some() {
+                probe_ids[row_off] = ft as i32;
             }
-            if let Some(cs) = req.copy_span.as_mut() {
-                cs.commit_follow(&[req.cur_tok]);
-            }
-            if let Some(end) = req.emit_tok_lp(req.cur_tok, tok_lp) {
-                finished_out.push((ai, end));
-            }
+            resolved.push(BatchSlotResolved::Single {
+                ft,
+                pre_pen,
+                post_pen: r0,
+                lp_top_n,
+            });
         } else {
             let mut target_rows = Vec::with_capacity(verify_m);
             for j in 0..verify_m {
                 target_rows.push(std::mem::take(&mut all_rows[row_off + j]));
             }
+            let pre_pen_rows = if lp_top_n.is_some() { target_rows.clone() } else { Vec::new() };
             let outcome = verify_leviathan_rows(
                 target_rows,
                 &plan.draft_toks,
@@ -1978,111 +2538,228 @@ fn step_decode_batch(
                 Some(&req.token_counts),
                 &mut req.rng,
             );
-            let acc = outcome.accepted_drafts;
-            let kept = acc + 1;
-
-            if plan.used_copy_span {
-                metrics::add(&metrics::COPYSPAN_ROUNDS, 1);
-                metrics::add(&metrics::COPYSPAN_DRAFTED, k_drafts as u64);
-                metrics::add(&metrics::COPYSPAN_ACCEPTED, acc as u64);
-            } else {
-                metrics::add(&metrics::SPEC_ROUNDS, 1);
-                metrics::add(&metrics::SPEC_DRAFTED, k_drafts as u64);
-                metrics::add(&metrics::SPEC_ACCEPTED, acc as u64);
-                req.ema_round_tok = 0.85 * req.ema_round_tok + 0.15 * (kept as f32);
-                req.ema_round_ms = 0.85 * req.ema_round_ms + 0.15 * (step_ms / (live_indices.len() as f32));
-                if !plan.draft_q_sel_probs.is_empty() {
-                    let mut pred_acc = 0.0f32;
-                    let mut surv = 1.0f32;
-                    for &qp in &plan.draft_q_sel_probs {
-                        surv *= qp;
-                        pred_acc += surv;
-                    }
-                    let obs_ratio = ((acc as f32) / pred_acc.max(0.25)).clamp(0.25, 1.35);
-                    req.ema_draft_cal = 0.85 * req.ema_draft_cal + 0.15 * obs_ratio;
-                    let n_obs = (acc + 1).min(plan.draft_q_sel_probs.len()).min(16);
-                    for j in 0..n_obs {
-                        let hit = if j < acc { 1.0f32 } else { 0.0f32 };
-                        let rj = (hit / plan.draft_q_sel_probs[j].max(0.10)).clamp(0.25, 1.35);
-                        req.ema_draft_cal_j[j] = 0.85 * req.ema_draft_cal_j[j] + 0.15 * rj;
-                    }
-                }
-            }
-
-            rollback_items.push(BatchRollbackItem {
-                slot_idx,
-                row_off,
-                verify_start,
-                verify_m,
-                accepted_drafts: acc,
-                had_snap: true,
-            });
-            if want_taps {
-                inject_jobs.push((slot_idx, verify_start, row_off, kept.min(DRAFTER_MAX_INJECT)));
-            }
-
             req.prev_raw_tokens = outcome.emitted.clone();
-            let mut committed_tokens = Vec::with_capacity(outcome.emitted.len());
-            let mut ended = None;
-            for (ei, raw_t) in outcome.emitted.into_iter().enumerate() {
-                let tok_out = crate::think_budget::filter_tok(&mut req.tb, raw_t);
-                if ei < acc && tok_out != raw_t {
+            let acc = outcome.accepted_drafts;
+            let mut emitted_filtered = Vec::with_capacity(outcome.emitted.len());
+            for (ei, &raw_t) in outcome.emitted.iter().enumerate() {
+                let ft = crate::think_budget::filter_tok(&mut req.tb, raw_t);
+                if ei < acc && ft != raw_t {
                     req.state_synced_for_prefix = false;
                 }
-                committed_tokens.push(tok_out);
-                req.cur_tok = tok_out;
-                if let Some(end) = req.emit_tok(tok_out) {
-                    if ei + 1 < kept {
-                        req.state_synced_for_prefix = false;
-                    }
-                    ended = Some(end);
-                    break;
+                if lp_top_n.is_some() && ei < verify_m {
+                    probe_ids[row_off + ei] = ft as i32;
+                }
+                emitted_filtered.push(ft);
+            }
+            resolved.push(BatchSlotResolved::Spec {
+                acc,
+                emitted_filtered,
+                pre_pen_rows,
+                lp_top_n,
+            });
+        }
+    }
+
+    let batch_lse_stats: Option<Vec<(f64, Option<f32>)>> = if any_batch_lp {
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::LogSoftmaxStats {
+                is_mtp: false,
+                rows: m_tot,
+                probe_ids: probe_ids.clone(),
+            })?;
+        }
+        Some(ctx.engine.gather_log_softmax_stats(
+            ctx.sc,
+            dp(&ctx.sc.logits_local),
+            m_tot,
+            &probe_ids,
+        )?)
+    } else {
+        None
+    };
+
+    for (bi, res) in resolved.into_iter().enumerate() {
+        let ai = live_indices[bi];
+        let req = &mut active[ai];
+        let slot_idx = req.slot_idx;
+        let (row_off, verify_m) = row_ranges[bi];
+        let verify_start = verify_starts[bi];
+        let plan = &plans[bi];
+        let k_drafts = plan.draft_toks.len();
+
+        match res {
+            BatchSlotResolved::Single {
+                ft,
+                pre_pen,
+                post_pen,
+                lp_top_n,
+            } => {
+                req.cur_tok = ft;
+                let tok_lp = lp_top_n.map(|top_n| {
+                    let (base_lse, probe_v) = batch_lse_stats.as_ref().unwrap()[row_off];
+                    Glm53Engine::build_exact_logprob(
+                        base_lse,
+                        probe_v,
+                        &pre_pen,
+                        &post_pen,
+                        Some(&req.token_counts),
+                        &req.job.sample,
+                        ft,
+                        top_n,
+                    )
+                });
+                if want_taps {
+                    inject_jobs.push((slot_idx, verify_start, row_off, 1));
+                }
+                if let Some(cs) = req.copy_span.as_mut() {
+                    cs.commit_follow(&[req.cur_tok]);
+                }
+                if let Some(end) = req.emit_tok_lp(req.cur_tok, tok_lp) {
+                    finished_out.push((ai, end));
                 }
             }
-            if let Some(cs) = req.copy_span.as_mut() {
-                if plan.copy_prop.is_some() {
-                    cs.commit(plan.copy_prop.as_ref(), acc, &committed_tokens);
+            BatchSlotResolved::Spec {
+                acc,
+                emitted_filtered,
+                pre_pen_rows,
+                lp_top_n,
+            } => {
+                let kept = acc + 1;
+                if plan.used_copy_span {
+                    metrics::add(&metrics::COPYSPAN_ROUNDS, 1);
+                    metrics::add(&metrics::COPYSPAN_DRAFTED, k_drafts as u64);
+                    metrics::add(&metrics::COPYSPAN_ACCEPTED, acc as u64);
                 } else {
-                    cs.commit_follow(&committed_tokens);
-                    if !plan.used_copy_span {
-                        cs.note_neural_round(committed_tokens.len());
+                    metrics::add(&metrics::SPEC_ROUNDS, 1);
+                    metrics::add(&metrics::SPEC_DRAFTED, k_drafts as u64);
+                    metrics::add(&metrics::SPEC_ACCEPTED, acc as u64);
+                    if let Some(mgr) = ctx.engine.weights.moe_tier.as_ref() {
+                        mgr.observe_spec_round(acc, k_drafts);
+                    }
+                    req.ema_round_tok = 0.85 * req.ema_round_tok + 0.15 * (kept as f32);
+                    req.ema_round_ms = 0.85 * req.ema_round_ms + 0.15 * (step_ms / (live_indices.len() as f32));
+                    if !plan.draft_q_sel_probs.is_empty() {
+                        let mut pred_acc = 0.0f32;
+                        let mut surv = 1.0f32;
+                        for &qp in &plan.draft_q_sel_probs {
+                            surv *= qp;
+                            pred_acc += surv;
+                        }
+                        let obs_ratio = ((acc as f32) / pred_acc.max(0.25)).clamp(0.25, 1.35);
+                        req.ema_draft_cal = 0.85 * req.ema_draft_cal + 0.15 * obs_ratio;
+                        let n_obs = (acc + 1).min(plan.draft_q_sel_probs.len()).min(16);
+                        for j in 0..n_obs {
+                            let hit = if j < acc { 1.0f32 } else { 0.0f32 };
+                            let rj = (hit / plan.draft_q_sel_probs[j].max(0.10)).clamp(0.25, 1.35);
+                            req.ema_draft_cal_j[j] = 0.85 * req.ema_draft_cal_j[j] + 0.15 * rj;
+                        }
                     }
                 }
-            }
-            if let Some(end) = ended {
-                finished_out.push((ai, end));
+
+                rollback_items.push(BatchRollbackItem {
+                    slot_idx,
+                    row_off,
+                    verify_start,
+                    verify_m,
+                    accepted_drafts: acc,
+                    had_snap: true,
+                });
+                if want_taps {
+                    inject_jobs.push((slot_idx, verify_start, row_off, kept.min(DRAFTER_MAX_INJECT)));
+                }
+
+                let mut ended = None;
+                for (ei, &tok_out) in emitted_filtered.iter().enumerate() {
+                    let lp = lp_top_n.map(|top_n| {
+                        let (base_lse, probe_v) = batch_lse_stats.as_ref().unwrap()[row_off + ei];
+                        let mut post_pen = pre_pen_rows[ei].clone();
+                        Glm53Engine::apply_penalties_sparse(
+                            &mut post_pen,
+                            Some(&req.token_counts),
+                            &[],
+                            &req.job.sample,
+                        );
+                        Glm53Engine::build_exact_logprob(
+                            base_lse,
+                            probe_v,
+                            &pre_pen_rows[ei],
+                            &post_pen,
+                            Some(&req.token_counts),
+                            &req.job.sample,
+                            tok_out,
+                            top_n,
+                        )
+                    });
+                    req.cur_tok = tok_out;
+                    if let Some(end) = req.emit_tok_lp(tok_out, lp) {
+                        if ei + 1 < kept {
+                            req.state_synced_for_prefix = false;
+                        }
+                        ended = Some(end);
+                        break;
+                    }
+                }
+                if let Some(cs) = req.copy_span.as_mut() {
+                    if plan.copy_prop.is_some() {
+                        cs.commit(plan.copy_prop.as_ref(), acc, &emitted_filtered);
+                    } else {
+                        cs.commit_follow(&emitted_filtered);
+                        if !plan.used_copy_span {
+                            cs.note_neural_round(emitted_filtered.len());
+                        }
+                    }
+                }
+                if let Some(end) = ended {
+                    finished_out.push((ai, end));
+                }
             }
         }
     }
 
-    if !rollback_items.is_empty() {
+    let batch_items: Vec<crate::glm53::drafter::DrafterBatchInjectItem> = if ctx.drafter_bundle.is_some() {
+        inject_jobs
+            .into_iter()
+            .map(|(slot_idx, pos_start, tap_row_off, m)| {
+                crate::glm53::drafter::DrafterBatchInjectItem {
+                    slot_idx,
+                    pos_start,
+                    tap_row_off,
+                    m,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !rollback_items.is_empty() && !batch_items.is_empty() {
         if let Some(c) = ctx.tp_coord.as_mut() {
-            c.broadcast(&TpOp::RollbackBatch {
-                items: rollback_items.clone(),
+            c.broadcast(&TpOp::CommitAndInjectBatch {
+                rollback_items: rollback_items.clone(),
+                inject_items: batch_items.clone(),
             })?;
         }
         ctx.engine.rollback_batch(ctx.slots, ctx.sc, &rollback_items)?;
-    }
-
-    if !inject_jobs.is_empty() {
         if let Some((d, dw, dslots)) = ctx.drafter_bundle.as_mut() {
-            for (slot_idx, verify_start, row_off, inj_m) in inject_jobs {
+            d.inject_ctx_batch(dw, dslots, &ctx.engine.xport, &batch_items)?;
+        }
+    } else {
+        if !rollback_items.is_empty() {
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::RollbackBatch {
+                    items: rollback_items.clone(),
+                })?;
+            }
+            ctx.engine.rollback_batch(ctx.slots, ctx.sc, &rollback_items)?;
+        }
+        if !batch_items.is_empty() {
+            if let Some((d, dw, dslots)) = ctx.drafter_bundle.as_mut() {
                 if let Some(c) = ctx.tp_coord.as_mut() {
-                    c.broadcast(&TpOp::DrafterInject {
-                        slot_idx,
-                        pos_start: verify_start,
-                        tap_row_off: row_off,
-                        m: inj_m,
+                    c.broadcast(&TpOp::DrafterInjectBatch {
+                        items: batch_items.clone(),
                     })?;
                 }
-                d.inject_ctx_slice(
-                    dw,
-                    &mut dslots[slot_idx],
-                    &ctx.engine.xport,
-                    verify_start,
-                    row_off,
-                    inj_m,
-                )?;
+                d.inject_ctx_batch(dw, dslots, &ctx.engine.xport, &batch_items)?;
             }
         }
     }
@@ -2144,6 +2821,234 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
     let mut slot_toks: Vec<(Vec<u32>, u64)> = (0..ctx.max_batch).map(|_| (Vec::new(), 0u64)).collect();
     let mut slot_last_used: Vec<u64> = vec![0u64; ctx.max_batch];
     let mut vmm_clock: u64 = 0;
+    let mut idle_since: Option<std::time::Instant> = None;
+    let mut parked = false;
+    let mut pending_turn: Option<PendingTurnResume> = None;
+
+    let precapture_on = ctx.graphs_on
+        && crate::opts::lookup("graph-precapture")
+            .and_then(crate::opts::get)
+            .map_or(true, |v| crate::opts::is_on_value(&v));
+    if precapture_on && !ctx.slots.is_empty() {
+        let t_pre = std::time::Instant::now();
+        if let Err(e) = (|| -> Result<()> {
+            let want_vmm_pages = if ctx.vmm_pool.is_some_and(|p| p.is_lazy()) {
+                32.min(ctx.max_seq_len)
+            } else {
+                0
+            };
+            let want_taps = ctx.drafter_bundle.is_some();
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::PrecaptureGraphs {
+                    slot_idx: 0,
+                    mtp_on: ctx.mtp_on,
+                    want_taps,
+                    want_vmm_pages,
+                })?;
+            }
+            if want_vmm_pages > 0 {
+                if let Some(pool) = ctx.vmm_pool {
+                    pool.ensure(0, want_vmm_pages)?;
+                }
+            }
+            let taps_req = ctx.drafter_bundle.as_ref().map(|(d, dw, _)| TapRequest {
+                layer_ids: &d.weights.cfg.tap_layer_ids,
+                dst_ptr: dp(&dw.taps_bf16),
+            });
+            ctx.engine.precapture_decode_graphs(
+                &mut ctx.slots[0],
+                ctx.sc,
+                ctx.mtp_on,
+                taps_req,
+            )?;
+            if want_vmm_pages > 0 {
+                if let Some(pool) = ctx.vmm_pool {
+                    let _ = pool.truncate(0, 0, ctx.engine.kernels.stream)?;
+                }
+            }
+            Ok(())
+        })() {
+            crate::boot_report::warn(&format!("glm53 boot graph precapture skipped: {e:#}"));
+        } else {
+            crate::boot_report::notice(&format!(
+                "glm53: boot-precaptured decode/verify{} graphs in {:.2}s",
+                if ctx.mtp_on { "+MTP" } else { "" },
+                t_pre.elapsed().as_secs_f64()
+            ));
+        }
+    }
+
+    // Finalize any remaining packed requests when `--prefill-pack` coalesces multiple short prompts
+    fn step_prefill_packed(
+        ctx: &mut WorkerCtx<'_>,
+        active: &mut [ActiveReq],
+        pack_indices: &[usize],
+        slot_toks: &mut [(Vec<u32>, u64)],
+    ) -> Result<Vec<(usize, EndReason)>> {
+        let vmm_lazy = ctx.vmm_pool.is_some_and(|p| p.is_lazy());
+        for &ai in pack_indices {
+            let sid = active[ai].slot_idx;
+            active[ai].prefill_started = true;
+            active[ai].p0 = 0;
+            active[ai].cur_prefill = active[ai].job.prompt_ids.len();
+            active[ai].bulk_end = active[ai].job.prompt_ids.len();
+            active[ai].split_last_tok = false;
+            crate::metrics::record_prompt_tokens_cached(0);
+            let _ = active[ai].job.tx.send(WorkerEvent::Admitted(0));
+            if vmm_lazy {
+                let pool = ctx.vmm_pool.unwrap();
+                let want_rows = (active[ai].job.prompt_ids.len() + 32).min(ctx.max_seq_len);
+                let cur_pages = pool.mapped_rows(sid);
+                if cur_pages < want_rows {
+                    let st = ctx.engine.kernels.stream;
+                    pool.truncate(sid, 0, st)?;
+                }
+                pool.ensure(sid, want_rows)?;
+            }
+            slot_toks[sid].0.clear();
+            ctx.slots[sid].reset(ctx.engine.kernels, &ctx.engine.weights.shard)?;
+            if let Some((_, _, dslots)) = ctx.drafter_bundle.as_mut() {
+                dslots[sid].reset();
+            }
+        }
+        let wanted_slots: Vec<usize> = pack_indices.iter().map(|&ai| active[ai].slot_idx).collect();
+        let prompt_slices: Vec<&[u32]> = pack_indices
+            .iter()
+            .map(|&ai| active[ai].job.prompt_ids.as_slice())
+            .collect();
+        {
+            let mut slot_opts: Vec<Option<&mut Glm53SequenceState>> = ctx.slots.iter_mut().map(Some).collect();
+            let mut segs: Vec<(&mut Glm53SequenceState, &[u32])> = wanted_slots
+                .iter()
+                .zip(prompt_slices.iter())
+                .map(|(&sid, &toks)| (slot_opts[sid].take().unwrap(), toks))
+                .collect();
+            ctx.engine.prefill_packed_segs(&mut segs, ctx.sc)?;
+        }
+
+        let k_segs = pack_indices.len();
+        let masks: Vec<Option<Vec<u32>>> = pack_indices
+            .iter()
+            .map(|&ai| {
+                active[ai]
+                    .schema_tr
+                    .as_ref()
+                    .and_then(|st| st.allowed_bitset().map(|a| (*a).clone()))
+            })
+            .collect();
+        let mut ban_rows: Vec<(i32, u32)> = Vec::new();
+        for (ri, &ai) in pack_indices.iter().enumerate() {
+            let req = &active[ai];
+            if crate::request_opts::eos_stop_allowed(
+                req.generated,
+                req.job.min_tokens,
+                req.job.ignore_eos,
+            ) {
+                for &eid in &req.job.eos_ids {
+                    ban_rows.push((ri as i32, eid));
+                }
+            }
+        }
+        let cfgs: Vec<&crate::glm53::model::RowSampleCfg> = pack_indices
+            .iter()
+            .map(|&ai| &active[ai].job.sample)
+            .collect();
+        let mut rows = prepare_and_gather_candidates(
+            ctx,
+            false,
+            k_segs,
+            Some(&masks),
+            &ban_rows,
+            &cfgs,
+        )?;
+        let pre_pen_rows: Vec<Vec<(f32, u32)>> = pack_indices
+            .iter()
+            .enumerate()
+            .map(|(ri, &ai)| {
+                if active[ai].job.logprobs.is_some() {
+                    rows[ri].clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut toks_out = Vec::with_capacity(k_segs);
+        let mut probe_rows: Vec<(usize, i32)> = Vec::new();
+        for (ri, &ai) in pack_indices.iter().enumerate() {
+            let req = &mut active[ai];
+            Glm53Engine::apply_penalties_sparse(&mut rows[ri], Some(&req.token_counts), &[], &req.job.sample);
+            let dist = build_target_dist(&rows[ri], &req.job.sample);
+            let raw_first = sample_from_dist(&dist, req.rng.next_f32());
+            req.prev_raw_tokens = vec![raw_first];
+            req.cur_tok = crate::think_budget::filter_tok(&mut req.tb, raw_first);
+            if req.job.logprobs.is_some() {
+                probe_rows.push((ri, req.cur_tok as i32));
+            }
+            toks_out.push(req.cur_tok);
+        }
+        let mut lps: Vec<Option<crate::request_opts::TokenLogprob>> = vec![None; k_segs];
+        if !probe_rows.is_empty() {
+            let probes: Vec<i32> = (0..k_segs)
+                .map(|ri| {
+                    probe_rows
+                        .iter()
+                        .find(|&&(r, _)| r == ri)
+                        .map_or(-1, |&(_, t)| t)
+                })
+                .collect();
+            let stats = ctx.engine.gather_log_softmax_stats(
+                ctx.sc,
+                dp(&ctx.sc.logits_local),
+                k_segs,
+                &probes,
+            )?;
+            for (ri, &ai) in pack_indices.iter().enumerate() {
+                if let Some(top_n) = active[ai].job.logprobs {
+                    lps[ri] = Some(Glm53Engine::build_exact_logprob(
+                        stats[ri].0,
+                        stats[ri].1,
+                        &pre_pen_rows[ri],
+                        &rows[ri],
+                        Some(&active[ai].token_counts),
+                        &active[ai].job.sample,
+                        toks_out[ri],
+                        top_n as usize,
+                    ));
+                }
+            }
+        }
+        let mut finished = Vec::new();
+        for (ri, &ai) in pack_indices.iter().enumerate() {
+            let req = &mut active[ai];
+            let sid = req.slot_idx;
+            if let Some(bg) = req.pending_copy.take() {
+                req.copy_span = Some(bg.join());
+            }
+            if let Some(cs) = req.copy_span.as_mut() {
+                cs.commit_follow(&[req.cur_tok]);
+            }
+            if let Some(end) = req.emit_tok_lp(req.cur_tok, lps[ri].clone()) {
+                finished.push((ai, end));
+            } else {
+                req.phase = ReqPhase::Decode;
+                if ctx.prefix_on {
+                    save_prefix_checkpoint(ctx, sid, &req.job.prompt_ids, req.job.vl_digest);
+                }
+                let sl = ctx.slots[sid].seq_len.min(req.full_ctx.len());
+                slot_toks[sid] = (req.full_ctx[..sl].to_vec(), req.job.vl_digest);
+            }
+        }
+        Ok(finished)
+    }
+
+    let prefill_pack_on = crate::opts::lookup("prefill-pack")
+        .and_then(crate::opts::get)
+        .map_or(false, |v| crate::opts::is_on_value(&v));
+    let can_try_pack = prefill_pack_on
+        && ctx.tp_coord.is_none()
+        && ctx.drafter_bundle.is_none()
+        && !ctx.mtp_on
+        && !ctx.vmm_pool.is_some_and(|p| p.is_lazy());
 
     'sched: loop {
         if fail_all_on_xport_abort(ctx, &mut active, &mut pending, &mut slot_busy, &mut slot_toks) {
@@ -2159,20 +3064,69 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
                 match job_rx.try_recv() {
                     Ok(j) => {
                         pending.push_back((j, std::time::Instant::now()));
+                        idle_since = None;
+                        parked = false;
                         break;
                     }
                     Err(mpsc::error::TryRecvError::Disconnected) => break 'sched,
                     Err(mpsc::error::TryRecvError::Empty) => {
-                        if last_probe.elapsed() >= std::time::Duration::from_millis(250) {
+                        let worked = step_turn_resume_idle(
+                            ctx,
+                            &mut pending_turn,
+                            &slot_busy,
+                            &mut slot_toks,
+                            &mut slot_last_used,
+                            &mut vmm_clock,
+                        );
+                        if matches!(worked, Ok(true)) {
+                            idle_since = Some(std::time::Instant::now());
+                            parked = false;
+                            continue;
+                        }
+                        if idle_since.is_none() {
+                            idle_since = Some(std::time::Instant::now());
+                        }
+                        if !parked
+                            && ctx.tier.idle_park_ms > 0
+                            && idle_since
+                                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(ctx.tier.idle_park_ms))
+                        {
+                            let _ = ctx.engine.kernels.sync();
+                            crate::l2_pin::set_persisting_l2_phase(&ctx.engine.dev, false);
+                            crate::uma_mem::trim(&ctx.engine.dev);
+                            crate::uma_mem::trim_host();
+                            if let Some(c) = ctx.tp_coord.as_mut() {
+                                let _ = c.broadcast(&TpOp::Park);
+                            }
+                            parked = true;
+                        }
+                        if parked && ctx.tp_coord.is_none() && pending_turn.is_none() && !crate::turn_resume::accepting() {
+                            match job_rx.blocking_recv() {
+                                Some(j) => {
+                                    pending.push_back((j, std::time::Instant::now()));
+                                    idle_since = None;
+                                    parked = false;
+                                    break;
+                                }
+                                None => break 'sched,
+                            }
+                        }
+                        if ctx.tp_coord.is_some()
+                            && last_probe.elapsed() >= std::time::Duration::from_millis(250)
+                        {
                             last_probe = std::time::Instant::now();
                             if fail_all_on_xport_abort(ctx, &mut active, &mut pending, &mut slot_busy, &mut slot_toks) {
                                 break 'sched;
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        std::thread::sleep(std::time::Duration::from_millis(if parked { 20 } else { 5 }));
                     }
                 }
             }
+        }
+        if !active.is_empty() || !pending.is_empty() {
+            idle_since = None;
+            parked = false;
         }
         while let Ok(j) = job_rx.try_recv() {
             pending.push_back((j, std::time::Instant::now()));
@@ -2198,24 +3152,53 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
         crate::thermal::pace();
         evict_prefix_if_pressure(ctx);
 
-        // 1. Kelly-Stall Admission into free slots up to `ctx.max_batch`
+        // 1. Conversation/Prefix Affinity (`--lane-reserve`) + Kelly-Stall Admission into free slots up to `ctx.max_batch`
         while !pending.is_empty() && active.len() < ctx.max_batch {
-            let pol = crate::kelly_sched::sched_policy();
-            let now = std::time::Instant::now();
-            let pick = crate::kelly_sched::pick_admission_idx(pending.len(), pol, now, |idx| {
-                let (jb, arrived) = &pending[idx];
-                (jb.prompt_ids.len() + jb.max_new_tokens, *arrived)
-            })
-            .unwrap_or(0);
+            let (pick, opt_slot) = if !ctx.tier.lane_cfg.reserve.is_zero() {
+                ctx.tier.pick_admission_and_slot(
+                    &pending,
+                    &slot_busy,
+                    &slot_toks,
+                    &slot_last_used,
+                    ctx.max_batch,
+                    ctx.prefix_on,
+                )
+            } else {
+                let pol = crate::kelly_sched::sched_policy();
+                let now = std::time::Instant::now();
+                let kelly_pick = crate::kelly_sched::pick_admission_idx(pending.len(), pol, now, |idx| {
+                    let (jb, arrived) = &pending[idx];
+                    (jb.prompt_ids.len() + jb.max_new_tokens, *arrived)
+                })
+                .unwrap_or(0);
+                // Preserve warm-prefix affinity when `prefix_on` finds a >= 64 tok LCP match on a free slot.
+                let free_s = if ctx.prefix_on {
+                    let jb = &pending[kelly_pick].0;
+                    (0..ctx.max_batch)
+                        .filter(|&s| !slot_busy[s] && slot_toks[s].1 == jb.vl_digest && !slot_toks[s].0.is_empty())
+                        .filter_map(|s| {
+                            let lcp = slot_toks[s]
+                                .0
+                                .iter()
+                                .zip(jb.prompt_ids.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count()
+                                .min(jb.prompt_ids.len().saturating_sub(1));
+                            (lcp >= 64).then_some((lcp, s))
+                        })
+                        .max_by_key(|&(lcp, _)| lcp)
+                        .map(|(_, s)| s)
+                        .or_else(|| (0..ctx.max_batch).filter(|&s| !slot_busy[s]).min_by_key(|&s| slot_last_used[s]))
+                } else {
+                    (0..ctx.max_batch).filter(|&s| !slot_busy[s]).min_by_key(|&s| slot_last_used[s])
+                };
+                (kelly_pick, free_s)
+            };
             if pending[pick].0.tx.is_closed() {
                 pending.remove(pick);
                 continue;
             }
-            // Pick oldest-LRU idle slot (preserving warm-idle slots that share a prefix with `pending[pick]`).
-            let mut free_slot = match (0..ctx.max_batch)
-                .filter(|&s| !slot_busy[s])
-                .min_by_key(|&s| slot_last_used[s])
-            {
+            let mut free_slot = match opt_slot {
                 Some(s) => s,
                 None => break,
             };
@@ -2252,7 +3235,6 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
                     slot_busy[free_slot] = true;
                     vmm_clock += 1;
                     slot_last_used[free_slot] = vmm_clock;
-                    slot_toks[free_slot].0.clear();
                     active.push(req);
                 }
                 Err(e) => {
@@ -2266,11 +3248,89 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
             continue;
         }
 
-        // 2. Sarathi-Interleaved Prefill: advance ONE prefill chunk (or finish prefill -> first token)
-        let has_decoders = active.iter().any(|r| r.phase == ReqPhase::Decode);
-        if let Some(pi) = active.iter().position(|r| r.phase == ReqPhase::Prefill) {
+        // 2. Sarathi-Interleaved Prefill (or `--prefill-pack` multi-prompt short coalesce on TP=1)
+        let n_decoding = active.iter().filter(|r| r.phase == ReqPhase::Decode).count();
+        let mut packed_ran = false;
+        if can_try_pack {
+            let mut pack_indices = Vec::new();
+            let mut pack_rows = 0usize;
+            for (i, r) in active.iter().enumerate() {
+                if r.phase == ReqPhase::Prefill
+                    && !r.prefill_started
+                    && r.vis_emb.is_none()
+                    && !r.job.prompt_ids.is_empty()
+                    && r.job.prompt_ids.len() <= MAX_M
+                    && (!ctx.prefix_on
+                        || ctx
+                            .prefix_pool
+                            .lookup_matching(
+                                &r.job.prompt_ids,
+                                r.job.prompt_ids.len().saturating_sub(1),
+                                |&(_, dig, _, _)| dig == r.job.vl_digest,
+                            )
+                            .is_none())
+                    && pack_rows + r.job.prompt_ids.len() <= MAX_M
+                    && pack_indices.len() < MAX_VERIFY_GLM53
+                {
+                    pack_rows += r.job.prompt_ids.len();
+                    pack_indices.push(i);
+                }
+            }
+            if pack_indices.len() >= 2 {
+                packed_ran = true;
+                match step_prefill_packed(ctx, &mut active, &pack_indices, &mut slot_toks) {
+                    Ok(done) => {
+                        for &(ai, end) in done.iter().rev() {
+                            let req = active.remove(ai);
+                            let sid = req.slot_idx;
+                            slot_busy[sid] = false;
+                            vmm_clock += 1;
+                            slot_last_used[sid] = vmm_clock;
+                            let sl = ctx.slots[sid].seq_len.min(req.full_ctx.len());
+                            slot_toks[sid] = (req.full_ctx[..sl].to_vec(), req.job.vl_digest);
+                            finalize_req(ctx, req, Some(end));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("glm53 packed prefill error: {e:#}");
+                        crate::boot_report::error(&msg);
+                        for &ai in pack_indices.iter().rev() {
+                            let req = active.remove(ai);
+                            let sid = req.slot_idx;
+                            slot_busy[sid] = false;
+                            slot_toks[sid].0.clear();
+                            let _ = req.job.tx.send(WorkerEvent::Error(msg.clone()));
+                            finalize_req(ctx, req, None);
+                        }
+                    }
+                }
+                if !active.iter().any(|r| r.phase == ReqPhase::Decode) {
+                    continue;
+                }
+            }
+        }
+        let pf_now = std::time::Instant::now();
+        let pf_cands: Vec<(usize, usize, f64)> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                (r.phase == ReqPhase::Prefill).then(|| {
+                    let rem = if !r.prefill_started {
+                        r.job.prompt_ids.len()
+                    } else {
+                        r.bulk_end.saturating_sub(r.cur_prefill) + usize::from(r.split_last_tok)
+                    };
+                    (i, rem, pf_now.duration_since(r.admitted_at).as_secs_f64())
+                })
+            })
+            .collect();
+        let pf_pol = crate::kelly_sched::sched_policy();
+        if let Some(pi) = (!packed_ran)
+            .then(|| crate::kelly_sched::pick_prefill_lane(&pf_cands, pf_pol))
+            .flatten()
+        {
             let sid = active[pi].slot_idx;
-            match step_prefill(ctx, &mut active[pi], has_decoders, &slot_busy, &mut slot_toks, &slot_last_used) {
+            match step_prefill(ctx, &mut active[pi], n_decoding, &slot_busy, &mut slot_toks, &slot_last_used) {
                 Ok(Some(end)) => {
                     let req = active.remove(pi);
                     slot_busy[sid] = false;
@@ -2439,6 +3499,256 @@ pub(super) fn run_continuous_scheduler(ctx: &mut WorkerCtx<'_>, job_rx: &mut mps
     }
 }
 
+fn restore_prefix_pool_entry_to_slot(
+    ctx: &mut WorkerCtx<'_>,
+    slot_idx: usize,
+    idx: usize,
+    plen: usize,
+) -> Result<()> {
+    ctx.prefix_pool.touch(idx);
+    let mut raw_parts = ctx
+        .prefix_pool
+        .row_parts(idx, plen)
+        .unwrap_or_else(|| vec![(idx, 0, plen)]);
+    raw_parts.reverse();
+    let tp_parts: Vec<(u64, usize, usize)> = raw_parts
+        .iter()
+        .map(|&(pi, lo, hi)| (ctx.prefix_pool.get(pi).unwrap().buf.0, lo, hi))
+        .collect();
+    let key = ctx.prefix_pool.get(idx).unwrap().buf.0;
+    if let Some(c) = ctx.tp_coord.as_mut() {
+        c.broadcast(&TpOp::RestorePrefix {
+            slot_idx,
+            key,
+            parts: tp_parts,
+        })?;
+    }
+    for &(pi, lo, hi) in &raw_parts {
+        let (_, _, psnap, _) = &ctx.prefix_pool.get(pi).unwrap().buf;
+        ctx.slots[slot_idx].restore_mla_rows(&ctx.engine.dev, ctx.engine.kernels, psnap, lo, hi)?;
+    }
+    let (_, _, snap, dsnap) = &ctx.prefix_pool.get(idx).unwrap().buf;
+    ctx.slots[slot_idx].restore_kda_only(&ctx.engine.dev, ctx.engine.kernels, snap)?;
+    if let Some((_, _, dslots)) = ctx.drafter_bundle.as_mut() {
+        if let Some(ds) = dsnap {
+            dslots[slot_idx].restore_snapshot(&ctx.engine.dev, ctx.engine.kernels, ds)?;
+        } else {
+            dslots[slot_idx].ctx_len = plen;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill_chunk_with_taps(
+    ctx: &mut WorkerCtx<'_>,
+    slot_idx: usize,
+    tok_ids: &[u32],
+    vis_emb: Option<&CudaSlice<u16>>,
+    sub_pm: Option<&[i32]>,
+    is_last: bool,
+    want_taps: bool,
+    cur: usize,
+    keep_start: usize,
+    prime_mtp: bool,
+) -> Result<()> {
+    if let Some(c) = ctx.tp_coord.as_mut() {
+        c.broadcast(&TpOp::PrefillChunk {
+            slot_idx,
+            tok_ids: tok_ids.to_vec(),
+            vis_pos_map: sub_pm.map(|s| s.to_vec()),
+            compute_last_logits: is_last,
+            want_taps,
+            prime_mtp,
+        })?;
+    }
+    let taps_req = if want_taps {
+        ctx.drafter_bundle.as_ref().map(|(d, dw, _)| TapRequest {
+            layer_ids: &d.weights.cfg.tap_layer_ids,
+            dst_ptr: dp(&dw.taps_bf16),
+        })
+    } else {
+        None
+    };
+    ctx.engine.prefill_chunk(
+        &mut ctx.slots[slot_idx],
+        ctx.sc,
+        tok_ids,
+        vis_emb,
+        sub_pm,
+        is_last,
+        taps_req,
+        prime_mtp,
+    )?;
+    if want_taps {
+        if let Some((d, dw, dslots)) = ctx.drafter_bundle.as_mut() {
+            let skip_rows = keep_start.saturating_sub(cur);
+            let inj_m = tok_ids.len() - skip_rows;
+            let inj_pos = cur + skip_rows;
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::DrafterInject {
+                    slot_idx,
+                    pos_start: inj_pos,
+                    tap_row_off: skip_rows,
+                    m: inj_m,
+                })?;
+            }
+            d.inject_ctx_slice(dw, &mut dslots[slot_idx], &ctx.engine.xport, inj_pos, skip_rows, inj_m)?;
+        }
+    }
+    Ok(())
+}
+
+struct PendingTurnResume {
+    slot_idx: usize,
+    hint: Vec<u32>,
+    pos: usize,
+    posted_at: std::time::Instant,
+    started: bool,
+}
+
+fn step_turn_resume_idle(
+    ctx: &mut WorkerCtx<'_>,
+    pending_turn: &mut Option<PendingTurnResume>,
+    slot_busy: &[bool],
+    slot_toks: &mut [(Vec<u32>, u64)],
+    slot_last_used: &mut [u64],
+    vmm_clock: &mut u64,
+) -> Result<bool> {
+    if ctx.tier.turn_nt == crate::turn_resume::NtMode::Off || !crate::turn_resume::accepting() {
+        return Ok(false);
+    }
+    for (hint, posted_at) in crate::turn_resume::take() {
+        if hint.len() < 128 || hint.len() + 32 > ctx.max_seq_len {
+            continue;
+        }
+        if ctx.prefix_on && ctx.prefix_pool.contains(&hint) {
+            crate::turn_resume::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        let best_sl = (0..ctx.slots.len())
+            .filter(|&s| !slot_busy[s] && slot_toks[s].1 == 0)
+            .max_by_key(|&s| {
+                slot_toks[s]
+                    .0
+                    .iter()
+                    .zip(hint.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+        let Some(sl) = best_sl else {
+            crate::turn_resume::HINT_NOLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        };
+        *pending_turn = Some(PendingTurnResume {
+            slot_idx: sl,
+            hint,
+            pos: 0,
+            posted_at,
+            started: false,
+        });
+    }
+    if ctx.tier.turn_nt != crate::turn_resume::NtMode::On {
+        return Ok(false);
+    }
+    let Some(mut tj) = pending_turn.take() else {
+        return Ok(false);
+    };
+    if !tj.started && tj.posted_at.elapsed() < std::time::Duration::from_millis(150) {
+        *pending_turn = Some(tj);
+        return Ok(false);
+    }
+    let sl = tj.slot_idx;
+    if sl >= ctx.slots.len() || slot_busy[sl] {
+        return Ok(false);
+    }
+    if !tj.started {
+        let want_rows = (tj.hint.len() + 32).min(ctx.max_seq_len);
+        if let Some(pool) = ctx.vmm_pool.filter(|p| p.is_lazy()) {
+            let need = pool.net_pages_needed(sl, want_rows, 0)?;
+            if pool.free_pages() < need {
+                return Ok(false);
+            }
+            if let Some(c) = ctx.tp_coord.as_mut() {
+                c.broadcast(&TpOp::VmmPrepare {
+                    slot_idx: sl,
+                    keep: 0,
+                    want: want_rows,
+                    victims: Vec::new(),
+                })?;
+            }
+            let st = ctx.engine.kernels.stream;
+            pool.privatize_past(sl, 0, st)?;
+            pool.ensure(sl, want_rows)?;
+        }
+        slot_toks[sl].0.clear();
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::Reset { slot_idx: sl })?;
+        }
+        ctx.slots[sl].reset(ctx.engine.kernels, &ctx.engine.weights.shard)?;
+        if let Some((_, _, dslots)) = ctx.drafter_bundle.as_mut() {
+            dslots[sl].reset();
+        }
+        if ctx.prefix_on {
+            if let Some((idx, plen)) = ctx.prefix_pool.lookup_matching(
+                &tj.hint,
+                tj.hint.len() - 1,
+                |&(_, dig, _, _)| dig == 0,
+            ) {
+                restore_prefix_pool_entry_to_slot(ctx, sl, idx, plen)?;
+                tj.pos = plen;
+            }
+        }
+        tj.started = true;
+        crate::turn_resume::BG_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    if tj.pos < tj.hint.len() {
+        let cur = tj.pos;
+        let end = (cur + ATTN_SUB_M).min(tj.hint.len());
+        let sub_ids = &tj.hint[cur..end];
+        let keep_start = ctx.drafter_bundle.as_ref().map_or(tj.hint.len(), |(d, _, dslots)| {
+            let cap = dslots.get(sl).map_or(0, |s| s.arch_cap);
+            if cap > 0 {
+                tj.hint.len().saturating_sub(cap.max(d.weights.cfg.sliding_window))
+            } else {
+                tj.hint.len().saturating_sub(d.weights.cfg.sliding_window)
+            }
+        });
+        let want_taps = ctx.drafter_bundle.is_some() && end > keep_start;
+        let prime_mtp = ctx.mtp_on && ctx.engine.weights.mtp.is_some();
+        run_prefill_chunk_with_taps(
+            ctx,
+            sl,
+            sub_ids,
+            None,
+            None,
+            false,
+            want_taps,
+            cur,
+            keep_start,
+            prime_mtp,
+        )?;
+        ctx.engine.kernels.sync()?;
+        tj.pos = end;
+        slot_toks[sl] = (tj.hint[..tj.pos].to_vec(), 0);
+        crate::turn_resume::BG_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::turn_resume::BG_TOKENS.fetch_add(sub_ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if tj.pos >= tj.hint.len() {
+            *vmm_clock += 1;
+            slot_last_used[sl] = *vmm_clock;
+            if ctx.prefix_on {
+                save_prefix_checkpoint(ctx, sl, &tj.hint, 0);
+            }
+            crate::turn_resume::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            *pending_turn = Some(tj);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::batch_k_cap;
@@ -2448,11 +3758,15 @@ mod tests {
     fn glm53_32_lane_verify_tree_and_batch_k_caps() {
         assert_eq!(MAX_VERIFY_GLM53, 32);
         assert_eq!(MAX_TREE_GLM53, 16);
-        assert_eq!(batch_k_cap(2, true), 3);
-        assert_eq!(batch_k_cap(4, true), 2);
-        for b in 9..=32 {
-            assert_eq!(batch_k_cap(b, true), 0, "b={b} must stay plain batched <= MAX_VERIFY_GLM53");
-            assert!(b * (1 + batch_k_cap(b, true)) <= MAX_VERIFY_GLM53);
+        assert_eq!(batch_k_cap(2, true), 4);
+        assert_eq!(batch_k_cap(4, true), 3);
+        for b in 9..=16 {
+            let k = batch_k_cap(b, true);
+            assert!(k >= 1, "b={b} must still support k>=1");
+            assert!(b * (1 + k) <= MAX_VERIFY_GLM53);
+        }
+        for b in 17..=32 {
+            assert_eq!(batch_k_cap(b, true), 1, "b={b} micro-batches k=1 cleanly within 32 lanes");
         }
     }
 }

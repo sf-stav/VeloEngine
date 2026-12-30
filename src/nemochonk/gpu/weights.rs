@@ -23,6 +23,14 @@ use cudarc::driver::{CudaDevice, CudaSlice};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Optional boot-time pre-packed Blackwell `cuBLASLt` row-major weights + `128x4` swizzled
+/// scales (`0 B` on `exact` / `bf12`, `~1.78 GiB` on `Nano-95B` `balanced`/`max`), eliminating
+/// per-chunk `b32_to_lt_strip` unpacks and multi-strip launches with `0-ULP` bitwise identity!
+pub struct LtWeightCache {
+    pub q: CudaSlice<u8>,
+    pub sf: CudaSlice<u8>,
+}
+
 /// Device-resident dense matrix:
 ///   - `Bf12`: lossless 0-ULP 12-bit B32 (`-25%` VRAM & DRAM BW, hoisted zero-escape K-loop)
 ///   - `Bf16B32`: exact fragment-native BF16 B32 Tensor-Core (`0` escapes, auto-selected when
@@ -55,14 +63,21 @@ pub enum NemoChonkDenseDev {
         ntiles: usize,
         k: usize,
         n_valid: usize,
+        lt_cache: Option<LtWeightCache>,
     },
-    /// Opt-in 4/6-MSE NVFP4 B32 (`288 B`/16x32 tile + `gs_row`, 2.67x less DRAM BW than bf12).
+    /// Opt-in 4/6-MSE NVFP4 or `WHT16-NVFP4` B32 (`288 B`/16x32 tile + `gs_row`, 2.67x less DRAM BW than bf12).
+    /// When `wht16 == true`, weights are pre-rotated by orthogonal `H_16` per 16-element K-block and share a
+    /// single tensor-wide `tensor_gs` (`gs_row[i] == tensor_gs`), enabling BOTH inline WHT16 decode AND native
+    /// Blackwell `cuBLASLt` `W4A4 NVFP4` prefill (`322 TF/s`)!
     Nvfp4 {
         buf: WeightBuf<u8>,
         gs_row: CudaSlice<f32>,
         ntiles: usize,
         k: usize,
         n_valid: usize,
+        wht16: bool,
+        tensor_gs: f32,
+        lt_cache: Option<LtWeightCache>,
     },
 }
 
@@ -81,7 +96,9 @@ pub struct NemoChonkDraftHeadDev {
 }
 
 /// Default Tekken Frequency-Ranked speculative draft vocabulary target size (`ST-SPEC-047 FR-Spec`).
-pub const NC_FR_VOCAB_TARGET: usize = 32_768;
+/// `49,152` with empirical 40.7M-token Tekken v15 ranking covers 99.32% of on-policy tokens (0.68% OOV)
+/// at only 47.2 MB (2.5 bpw 2-bit Lloyd-Max) — beating 32K across both C1 (+2-6%) and C8..C32!
+pub const NC_FR_VOCAB_TARGET: usize = 49_152;
 
 /// Check whether `tok_id` belongs to the Frequency-Ranked static shortlist bitmask.
 #[inline]
@@ -131,13 +148,67 @@ pub fn extract_oov_local_rows(ring: &[u32], v0: usize, vn: usize) -> [i32; 64] {
     out
 }
 
-/// Build the sorted, 16-aligned Frequency-Ranked Tekken token ID subset (preserving `[0..1000)` byte/
-/// special tokens, lower merge-rank BPE tokens, and `[vocab_size - 512 .. vocab_size)` control tail)
-/// together with its deterministic 64-bit stage-cache fingerprint.
+/// Empirical top-65,536 Tekken v15 (`vocab_size == 262_144`) token IDs ranked by frequency over
+/// 40.74M pure on-policy `NemoChonk-Nano-95B` tokens (Code, Deep Reasoning, JSON/Tools, Prose, Chat),
+/// excluding the always-included `[0..1024)` and `[261_632..262_144)` reserved control ranges.
+/// Lifts 32K shortlist coverage from 83.60% (blind BPE merge order) -> 97.86% (48K: 99.32%, 64K: 99.80%).
+static TEKKEN_V15_FR_RANK_BYTES: &[u8] = include_bytes!("tekken_fr_rank.bin");
+
+/// Build the sorted, 16-aligned Frequency-Ranked Tekken token ID subset (preserving `[0..1024)` byte/
+/// special tokens, `[vocab_size - 512 .. vocab_size)` control tail, and empirically ranked Tekken v15
+/// tokens when `vocab_size == 262_144`) together with its deterministic 64-bit stage-cache fingerprint.
 pub fn build_tekken_fr_rows(target: usize, vocab_size: usize) -> (Vec<u32>, u64) {
     let aligned_target = target.max(16).next_multiple_of(16).min(vocab_size);
     let rows = if vocab_size <= aligned_target {
         (0..vocab_size as u32).collect()
+    } else if vocab_size == 262_144 && TEKKEN_V15_FR_RANK_BYTES.len() >= 4 {
+        let tail_start = vocab_size - 512;
+        let head_res = 1024usize;
+        let need_mid = aligned_target.saturating_sub(head_res + 512);
+        let mut r = Vec::with_capacity(aligned_target);
+        let mut seen = vec![0u32; vocab_size.div_ceil(32)];
+        let mark = |seen: &mut [u32], id: u32| -> bool {
+            let idx = id as usize;
+            let w = idx >> 5;
+            let bit = 1u32 << (idx & 31);
+            let was = (seen[w] & bit) != 0;
+            seen[w] |= bit;
+            !was
+        };
+        for id in 0..head_res as u32 {
+            if mark(&mut seen, id) {
+                r.push(id);
+            }
+        }
+        for id in tail_start as u32..vocab_size as u32 {
+            if mark(&mut seen, id) {
+                r.push(id);
+            }
+        }
+        let mut added_mid = 0usize;
+        for chunk in TEKKEN_V15_FR_RANK_BYTES.chunks_exact(4) {
+            if added_mid >= need_mid {
+                break;
+            }
+            let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if (id as usize) < vocab_size && mark(&mut seen, id) {
+                r.push(id);
+                added_mid += 1;
+            }
+        }
+        // If `target > 65536 + 1536`, fill any remaining slots in ascending BPE merge order.
+        if r.len() < aligned_target {
+            for id in head_res as u32..tail_start as u32 {
+                if r.len() >= aligned_target {
+                    break;
+                }
+                if mark(&mut seen, id) {
+                    r.push(id);
+                }
+            }
+        }
+        r.sort_unstable();
+        r
     } else {
         let tail_start = vocab_size.saturating_sub(512);
         let head_end = aligned_target
@@ -172,13 +243,32 @@ pub fn build_tekken_fr_rows(target: usize, vocab_size: usize) -> (Vec<u32>, u64)
     (rows, h)
 }
 
-/// Resolve the active `FR-Spec` draft vocabulary subset for `vocab_size`, returning `None` under
-/// `--numerics-bitwise` or tiny vocabularies (`<= 32_768`).
+/// Resolve the active `FR-Spec` draft vocabulary subset for `vocab_size`, honoring `--draft-vocab`
+/// (`off|0|false|full` -> full 262K 2-bit Lloyd-Max with 0% OOV blindness, numeric `N` -> top-N,
+/// `on`/default -> `NC_FR_VOCAB_TARGET`), and returning `None` under `--numerics-bitwise`.
 pub fn resolve_nemochonk_fr_vocab(vocab_size: usize) -> Option<(Vec<u32>, u64)> {
-    if crate::numerics::numerics_bitwise() || vocab_size <= NC_FR_VOCAB_TARGET {
+    if crate::numerics::numerics_bitwise() || vocab_size <= 1024 {
         return None;
     }
-    Some(build_tekken_fr_rows(NC_FR_VOCAB_TARGET, vocab_size))
+    let raw = crate::opts::lookup("draft-vocab")
+        .and_then(crate::opts::get)
+        .unwrap_or_else(|| "on".to_string());
+    let s = raw.trim().to_ascii_lowercase();
+    let target = match s.as_str() {
+        "off" | "0" | "false" | "no" | "full" | "all" => return None,
+        "" | "on" | "1" | "true" | "auto" => NC_FR_VOCAB_TARGET,
+        _ => {
+            if let Ok(n) = s.parse::<usize>() {
+                n
+            } else {
+                NC_FR_VOCAB_TARGET
+            }
+        }
+    };
+    if target == 0 || vocab_size <= target {
+        return None;
+    }
+    Some(build_tekken_fr_rows(target, vocab_size))
 }
 
 impl NemoChonkDraftHeadDev {
@@ -449,6 +539,22 @@ impl NemoChonkDenseDev {
                 ntiles,
                 k,
                 n_valid: n,
+                lt_cache: None,
+            };
+            return Ok((dev_m, bytes));
+        }
+        if matches!(dtype, NemoChonkDenseDtype::Balanced) && can_b32 {
+            let (packed, gs_h, ntiles, tensor_gs) = pack_wht16_nvfp4_b32(bf16_rowmajor, n, k);
+            let bytes = (packed.len() + gs_h.len() * 4) as u64;
+            let dev_m = Self::Nvfp4 {
+                buf: WeightBuf::upload(dev, arena, &packed)?,
+                gs_row: dev.htod_sync_copy(&gs_h)?,
+                ntiles,
+                k,
+                n_valid: n,
+                wht16: true,
+                tensor_gs,
+                lt_cache: None,
             };
             return Ok((dev_m, bytes));
         }
@@ -478,6 +584,9 @@ impl NemoChonkDenseDev {
                 ntiles,
                 k,
                 n_valid: n,
+                wht16: false,
+                tensor_gs: 0.0,
+                lt_cache: None,
             };
             return Ok((dev_m, bytes));
         }
@@ -618,10 +727,7 @@ pub struct DenseW2ColDev {
 
 pub struct Mxfp4W2ColDev {
     pub w2_col: WeightBuf<u8>,
-    pub s2_base: CudaSlice<u8>,
-    pub s2_q2: CudaSlice<u8>,
-    pub s2_esc_off: CudaSlice<i32>,
-    pub s2_esc_kv: CudaSlice<u64>,
+    pub s2_raw: CudaSlice<u8>,
 }
 
 pub struct Mxfp4BpW1Dev {
@@ -637,6 +743,7 @@ pub struct Mxfp4BpW1Dev {
 pub(crate) struct ColSparseLoadPolicy {
     pub alive_mask: bool,
     pub moe_w2_col: bool,
+    pub moe_w2_dual: bool,
     pub moe_w1_bp: bool,
     pub dense_w2_col: bool,
 }
@@ -651,6 +758,7 @@ pub(crate) fn resolve_col_sparse_policy(
         return ColSparseLoadPolicy {
             alive_mask: false,
             moe_w2_col: false,
+            moe_w2_dual: false,
             moe_w1_bp: false,
             dense_w2_col: false,
         };
@@ -659,7 +767,7 @@ pub(crate) fn resolve_col_sparse_policy(
         crate::opts::lookup("moe-w1-alive-mask").and_then(crate::opts::get).as_deref(),
         Some("off" | "0" | "false")
     );
-    let is_uma = crate::memwatch::is_integrated_uma();
+    let _is_uma = crate::memwatch::is_integrated_uma();
     let avail0 = crate::memwatch::device_available_bytes().unwrap_or(64u64 << 30);
     let n_moe = cfg.num_moe_layers + usize::from(load_mtp && cfg.mtp.is_some());
     let n_dense = cfg.num_dense_ffn_layers;
@@ -673,21 +781,24 @@ pub(crate) fn resolve_col_sparse_policy(
         + (cfg.vocab_size * cfg.dim * 2) as u64;
     let base_est = dense_non_moe + (n_moe as u64) * moe_bytes_per_layer;
     let dense_col_est = ((n_dense * shard.ff_ns + n_moe * shard.sh_ns) * cfg.dim * 2) as u64;
-    let moe_w2_col_est = (n_moe * shard.n_local_experts * shard.moe_ns * (d_lat / 2 + d_lat / 128)) as u64;
-    let moe_w1_bp_est = (n_moe * shard.n_local_experts * shard.moe_ns * ((d_lat / 32) * 17 + 4)) as u64;
+    let _moe_w2_col_est = (n_moe * shard.n_local_experts * shard.moe_ns * (d_lat / 2 + d_lat / 128)) as u64;
+    let _moe_w1_bp_est = (n_moe * shard.n_local_experts * shard.moe_ns * ((d_lat / 32) * 17 + 4)) as u64;
 
+    // Opt-in ReLU^2 col-sparse Dense/Shared W2 (default off: BF12 TC HMMA wins across C1..C32
+    // unless paired with explicit activation thresholding `--relu2-tau`).
     let dense_w2_col = match crate::opts::lookup("dense-w2-col").and_then(crate::opts::get).as_deref() {
-        Some("off" | "0" | "false") => false,
         Some("on" | "1" | "true") => true,
         _ => false,
     };
-    let moe_w2_col = if cfg.pack_kind != NemoChonkPackKind::Mxfp4Native {
-        false
+    // Opt-in routed MXFP4 column-sparse W2 (default off: MXFP4 TC `mx_down_g` wins across C1..C32
+    // unless explicit `--moe-w2-col inplace|dual|on` is requested).
+    let (moe_w2_col, moe_w2_dual) = if cfg.pack_kind != NemoChonkPackKind::Mxfp4Native {
+        (false, false)
     } else {
         match crate::opts::lookup("moe-w2-col").and_then(crate::opts::get).as_deref() {
-            Some("off" | "0" | "false") => false,
-            Some("dual" | "on" | "1" | "true") => true,
-            _ => false,
+            Some("dual") => (true, true),
+            Some("inplace" | "on" | "1" | "true") => (true, false),
+            _ => (false, false),
         }
     };
     let moe_w1_bp = if cfg.pack_kind != NemoChonkPackKind::Mxfp4Native || d_lat > 1536 {
@@ -695,13 +806,14 @@ pub(crate) fn resolve_col_sparse_policy(
     } else {
         match crate::opts::lookup("moe-w1-bp").and_then(crate::opts::get).as_deref() {
             Some("off" | "0" | "false") => false,
-            Some("on" | "1" | "true") => true,
+            Some("on" | "1" | "true" | "inplace") => true,
             _ => false,
         }
     };
     ColSparseLoadPolicy {
         alive_mask,
         moe_w2_col,
+        moe_w2_dual,
         moe_w1_bp,
         dense_w2_col,
     }
@@ -789,6 +901,7 @@ pub struct MtpDev {
     pub norm_e: CudaSlice<u16>,                     // [D] BF16
     pub norm_h: CudaSlice<u16>,                     // [D] BF16
     pub linear: NemoChonkDenseDev,                  // [D, 2*D]
+    pub fc_3tap: Option<NemoChonkDenseDev>,         // optional [D, 3*D] zero-init residual 3-tap projector
     pub attention_norm: CudaSlice<u16>,             // [D] BF16
     pub dsa: DsaMixerDev,
     pub ffn_norm: CudaSlice<u16>,                   // [D] BF16
@@ -1136,12 +1249,17 @@ fn load_dsa_mixer(
     bytes += b;
 
     let indexer = if has_indexer && idx.has_tensor(&format!("{pfx}.indexer.wq_b.weight")) {
+        let idx_dtype = match dtype {
+            NemoChonkDenseDtype::Bf16 => NemoChonkDenseDtype::Bf16,
+            NemoChonkDenseDtype::Mxfp8 => NemoChonkDenseDtype::Mxfp8,
+            _ => NemoChonkDenseDtype::Bf12,
+        };
         let q_input_norm_w = load_bf16_vec(dev, idx, &format!("{pfx}.indexer.q_input_norm.weight"))?;
         let q_input_norm_b = load_bf16_vec(dev, idx, &format!("{pfx}.indexer.q_input_norm.bias"))?;
         let k_norm_w = load_bf16_vec(dev, idx, &format!("{pfx}.indexer.k_norm.weight"))?;
         let k_norm_b = load_bf16_vec(dev, idx, &format!("{pfx}.indexer.k_norm.bias"))?;
-        let (wq_b, b1) = load_dense_full(dev, arena, idx, &format!("{pfx}.indexer.wq_b.weight"), dtype)?;
-        let (iwk, b2) = load_dense_full(dev, arena, idx, &format!("{pfx}.indexer.wk.weight"), dtype)?;
+        let (wq_b, b1) = load_dense_full(dev, arena, idx, &format!("{pfx}.indexer.wq_b.weight"), idx_dtype)?;
+        let (iwk, b2) = load_dense_full(dev, arena, idx, &format!("{pfx}.indexer.wk.weight"), idx_dtype)?;
         let (wp, b3) = load_dense_full(
             dev,
             arena,
@@ -1228,10 +1346,15 @@ fn load_gdp_mixer(
     let on_off = if o_norm_all.len() == hn * dv { 0 } else { h0 * dv };
     let o_norm_slice = &o_norm_all[on_off..on_off + hn * dv];
 
+    // In `Balanced` mode, keep GDP `wo` at `MXFP8` (while `w_qkvz` uses `WHT16-NVFP4`!).
+    let wo_dtype = match dtype {
+        NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+        other => other,
+    };
     // Under quantized dense formats (`nvfp4` / `mxfp8`), fold `o_norm` into `wo` columns BEFORE
     // quantization so channel variance tightens cleanly; keep strict `0-ULP` separated on `Bf12`/`Bf16`.
     let fold_onorm = matches!(
-        dtype,
+        wo_dtype,
         NemoChonkDenseDtype::Nvfp4Safe | NemoChonkDenseDtype::Mxfp8
     );
     let (wo, b) = if fold_onorm {
@@ -1239,7 +1362,7 @@ fn load_gdp_mixer(
         let cn = hn * dv;
         ensure!(shape.len() == 2 && shape[1] >= cn, "bad GDP wo shape {shape:?}");
         let eff_c0 = if shape[1] == cn { 0 } else { h0 * dv };
-        let nv4_gs = if matches!(dtype, NemoChonkDenseDtype::Nvfp4Safe) && shape[1] > cn {
+        let nv4_gs = if matches!(wo_dtype, NemoChonkDenseDtype::Nvfp4Safe) && shape[1] > cn {
             let mut full_f32: Vec<f32> = bits
                 .iter()
                 .map(|&u| crate::nemochonk::config::bf16_to_f32(u))
@@ -1269,12 +1392,12 @@ fn load_gdp_mixer(
             &sliced,
             shape[0],
             cn,
-            dtype,
+            wo_dtype,
             None,
             nv4_gs.as_deref(),
         )?
     } else {
-        load_dense_cols(dev, arena, idx, &format!("{pfx}.wo.weight"), h0 * dv, hn * dv, dtype)?
+        load_dense_cols(dev, arena, idx, &format!("{pfx}.wo.weight"), h0 * dv, hn * dv, wo_dtype)?
     };
     bytes += b;
 
@@ -1340,17 +1463,15 @@ fn load_mxfp4_experts(
     let d_lat = geom.d_lat;
     let w1_nkb = d_lat / 32;
 
+    let build_w2_mx1 = !pol.moe_w2_col || pol.moe_w2_dual;
     let mut w1_host = vec![0u8; n_loc * w1_eb];
-    let mut w2_host = vec![0u8; n_loc * w2_eb];
+    let mut w2_host = if build_w2_mx1 { vec![0u8; n_loc * w2_eb] } else { Vec::new() };
     let mut alive_host = if pol.alive_mask { vec![0u32; n_loc * nkb] } else { Vec::new() };
 
     let w2_col_eb = geom.ns * (d_lat / 2);
-    let s2_b_eb = nkb * (d_lat / 32);
-    let s2_q2_eb = nkb * (d_lat / 4);
+    let s2_raw_eb = nkb * d_lat;
     let mut w2_col_host = if pol.moe_w2_col { vec![0u8; n_loc * w2_col_eb] } else { Vec::new() };
-    let mut s2_b_host = if pol.moe_w2_col { vec![0u8; n_loc * s2_b_eb] } else { Vec::new() };
-    let mut s2_q2_host = if pol.moe_w2_col { vec![0u8; n_loc * s2_q2_eb] } else { Vec::new() };
-    let mut s2_esc_lists: Vec<Vec<u64>> = if pol.moe_w2_col { vec![Vec::new(); n_loc] } else { Vec::new() };
+    let mut s2_raw_host = if pol.moe_w2_col { vec![0u8; n_loc * s2_raw_eb] } else { Vec::new() };
 
     let bp_p32_eb = geom.ns * w1_nkb * 2;
     let bp_p1_eb = geom.ns * w1_nkb;
@@ -1366,9 +1487,7 @@ fn load_mxfp4_experts(
     let w2_ptr = crate::host_pool::SendMutPtr(w2_host.as_mut_ptr());
     let al_ptr = crate::host_pool::SendMutPtr(alive_host.as_mut_ptr());
     let w2c_ptr = crate::host_pool::SendMutPtr(w2_col_host.as_mut_ptr());
-    let s2b_ptr = crate::host_pool::SendMutPtr(s2_b_host.as_mut_ptr());
-    let s2q_ptr = crate::host_pool::SendMutPtr(s2_q2_host.as_mut_ptr());
-    let esc_ptr = crate::host_pool::SendMutPtr(s2_esc_lists.as_mut_ptr());
+    let s2r_ptr = crate::host_pool::SendMutPtr(s2_raw_host.as_mut_ptr());
     let p32_ptr = crate::host_pool::SendMutPtr(bp_p32_host.as_mut_ptr());
     let p1_ptr = crate::host_pool::SendMutPtr(bp_p1_host.as_mut_ptr());
     let p0_ptr = crate::host_pool::SendMutPtr(bp_p0_host.as_mut_ptr());
@@ -1380,7 +1499,7 @@ fn load_mxfp4_experts(
     let has_err = std::sync::atomic::AtomicBool::new(false);
     crate::host_pool::parallel_for_all_cores(n_loc, 4, 20, |lo, hi| {
         let (w1_p, w2_p) = (&w1_ptr, &w2_ptr);
-        let (al_p, w2c_p, s2b_p, s2q_p, esc_p) = (&al_ptr, &w2c_ptr, &s2b_ptr, &s2q_ptr, &esc_ptr);
+        let (al_p, w2c_p, s2r_p) = (&al_ptr, &w2c_ptr, &s2r_ptr);
         let (p32_p, p1_p, p0_p, s1_p, r2_p, r3_p) = (&p32_ptr, &p1_ptr, &p0_ptr, &s1_ptr, &r2_ptr, &r3_ptr);
         if has_err.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -1421,10 +1540,12 @@ fn load_mxfp4_experts(
                     idx.read_u8_into(&mut w2_raw, &format!("{pfx}.experts.{gid}.w2.weight"))?;
                 let _ = idx
                     .read_u8_into(&mut s2_raw, &format!("{pfx}.experts.{gid}.w2.weight_scale"))?;
-                let dst2 = unsafe {
-                    std::slice::from_raw_parts_mut(w2_p.0.add(local * w2_eb), w2_eb)
-                };
-                pack_nemochonk_mxfp4_w2(dst2, &w2_raw, &s2_raw, &eff_geom)?;
+                if build_w2_mx1 {
+                    let dst2 = unsafe {
+                        std::slice::from_raw_parts_mut(w2_p.0.add(local * w2_eb), w2_eb)
+                    };
+                    pack_nemochonk_mxfp4_w2(dst2, &w2_raw, &s2_raw, &eff_geom)?;
+                }
                 if pol.alive_mask {
                     let am = compute_mxfp4_alive_mask(&w1_raw, &w2_raw, &eff_geom)?;
                     let dst_a = unsafe { std::slice::from_raw_parts_mut(al_p.0.add(local * nkb), nkb) };
@@ -1435,11 +1556,8 @@ fn load_mxfp4_experts(
                     unsafe {
                         std::slice::from_raw_parts_mut(w2c_p.0.add(local * w2_col_eb), w2_col_eb)
                             .copy_from_slice(&col.w2_col);
-                        std::slice::from_raw_parts_mut(s2b_p.0.add(local * s2_b_eb), s2_b_eb)
-                            .copy_from_slice(&col.s2_base);
-                        std::slice::from_raw_parts_mut(s2q_p.0.add(local * s2_q2_eb), s2_q2_eb)
-                            .copy_from_slice(&col.s2_q2);
-                        *esc_p.0.add(local) = col.esc_kv;
+                        std::slice::from_raw_parts_mut(s2r_p.0.add(local * s2_raw_eb), s2_raw_eb)
+                            .copy_from_slice(&col.s2_raw);
                     }
                 }
                 if pol.moe_w1_bp {
@@ -1478,8 +1596,13 @@ fn load_mxfp4_experts(
     let mut bytes = (w1_host.len() + w2_host.len()) as u64;
     let w1_mx1 = WeightBuf::upload(dev, arena, &w1_host)?;
     drop(w1_host);
-    let w2_mx1 = WeightBuf::upload(dev, arena, &w2_host)?;
-    drop(w2_host);
+    let w2_mx1 = if build_w2_mx1 {
+        let wb = WeightBuf::upload(dev, arena, &w2_host)?;
+        drop(w2_host);
+        wb
+    } else {
+        WeightBuf::upload(dev, None, &[0u8])?
+    };
 
     let w1_alive_mask = if pol.alive_mask {
         bytes += (alive_host.len() * 4) as u64;
@@ -1491,28 +1614,13 @@ fn load_mxfp4_experts(
     };
 
     let w2_col = if pol.moe_w2_col {
-        let mut s2_esc_off = Vec::with_capacity(n_loc + 1);
-        let mut s2_esc_kv = Vec::new();
-        s2_esc_off.push(0i32);
-        for v in s2_esc_lists {
-            s2_esc_kv.extend_from_slice(&v);
-            s2_esc_off.push(s2_esc_kv.len() as i32);
-        }
-        if s2_esc_kv.is_empty() {
-            s2_esc_kv.push(0u64);
-        }
-        bytes += (w2_col_host.len() + s2_b_host.len() + s2_q2_host.len()
-            + s2_esc_off.len() * 4 + s2_esc_kv.len() * 8) as u64;
+        bytes += (w2_col_host.len() + s2_raw_host.len()) as u64;
         let dev_col = Mxfp4W2ColDev {
             w2_col: WeightBuf::upload(dev, arena, &w2_col_host)?,
-            s2_base: dev.htod_sync_copy(&s2_b_host)?,
-            s2_q2: dev.htod_sync_copy(&s2_q2_host)?,
-            s2_esc_off: dev.htod_sync_copy(&s2_esc_off)?,
-            s2_esc_kv: dev.htod_sync_copy(&s2_esc_kv)?,
+            s2_raw: dev.htod_sync_copy(&s2_raw_host)?,
         };
         drop(w2_col_host);
-        drop(s2_b_host);
-        drop(s2_q2_host);
+        drop(s2_raw_host);
         Some(dev_col)
     } else {
         None
@@ -1915,6 +2023,7 @@ fn load_shortcut_moe(
     cfg: &NemoChonkConfig,
     shard: &NemoChonkShard,
     dtype: NemoChonkDenseDtype,
+    protect_shared_w1: bool,
     d_exp_layer: usize,
     defer_moe: bool,
     pol: ColSparseLoadPolicy,
@@ -1927,6 +2036,15 @@ fn load_shortcut_moe(
     };
     let lat_dtype = match dtype {
         NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+        NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+        other => other,
+    };
+    let sh_w1_dtype = match dtype {
+        NemoChonkDenseDtype::Balanced if protect_shared_w1 => NemoChonkDenseDtype::Mxfp8,
+        other => other,
+    };
+    let sh_w2_dtype = match dtype {
+        NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
         other => other,
     };
     let (gate_w, bg) = load_dense_full(dev, arena, idx, &format!("{pfx}.gate.weight"), gate_dtype)?;
@@ -2005,7 +2123,7 @@ fn load_shortcut_moe(
         &format!("{pfx}.shared_experts.w1.weight"),
         shard.sh_i0,
         shard.sh_ns,
-        dtype,
+        sh_w1_dtype,
     )?;
     bytes += b;
     let (shared_w2, shared_w2_col, b) = load_dense_cols_with_w2col(
@@ -2015,7 +2133,7 @@ fn load_shortcut_moe(
         &format!("{pfx}.shared_experts.w2.weight"),
         shard.sh_i0,
         shard.sh_ns,
-        dtype,
+        sh_w2_dtype,
         pol.dense_w2_col,
     )?;
     bytes += b;
@@ -2111,6 +2229,177 @@ impl NemoChonkModelDev {
         Ok(())
     }
 
+    /// Re-quantize `draft_head` in-place (~0.4s) when `--draft-vocab` disagrees with a stage-cached
+    /// subset size (e.g., `--draft-vocab off` full 262K vs cached 32K FR-Spec), avoiding a 74 GiB
+    /// stage-cache rebuild.
+    pub fn refresh_draft_head_for_opt(&mut self, dev: &Arc<CudaDevice>, dir: &Path) -> Result<()> {
+        let Some(ref cur) = self.draft_head else {
+            return Ok(());
+        };
+        let want_n = match resolve_nemochonk_fr_vocab(self.cfg.vocab_size) {
+            Some((fr_rows, _)) => fr_rows
+                .iter()
+                .filter(|&&g| {
+                    let gi = g as usize;
+                    gi >= self.shard.v0 && gi < self.shard.v0 + self.shard.vn
+                })
+                .count(),
+            None => self.shard.vn,
+        };
+        let want_filtered = resolve_nemochonk_fr_vocab(self.cfg.vocab_size).is_some();
+        if cur.n_valid == want_n && cur.local_out_rows.is_some() == want_filtered {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        self.draft_head = None;
+        self.ensure_draft_head(dev, dir)?;
+        if self.shard.rank == 0 {
+            crate::boot_report::notice(&format!(
+                "nemochonk draft_head rebuilt for --draft-vocab (local_rows={want_n}, filtered={want_filtered}) in {:.2}s",
+                t0.elapsed().as_secs_f64()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Boot-time GPU pre-pack of eligible trunk `Mxfp8` and `WHT16-NVFP4` dense weights into
+    /// Blackwell `cuBLASLt` row-major + `128x4` swizzled scale layout (`~13 ms` at boot, `0 B`
+    /// on `exact`, `~1.78 GiB` on `Nano-95B` `balanced`/`max` when >= 4 GiB headroom exists).
+    pub fn prepack_cublaslt_weights(&mut self, k: &crate::nemochonk::gpu::NemoChonkKernels) -> Result<()> {
+        if !crate::nemochonk::gpu::NemoChonkKernels::global_prefill_quant()
+            || crate::numerics::numerics_bitwise()
+            || !crate::cublaslt_quant::is_available()
+        {
+            return Ok(());
+        }
+        use crate::cublaslt_quant::{swizzled_sf_bytes, QuantGemmMode};
+        let est_one = |w: &NemoChonkDenseDev| -> usize {
+            match w {
+                NemoChonkDenseDev::Mxfp8 { k: kk, n_valid: nn, lt_cache: None, .. }
+                    if (*kk & 31) == 0 && (*nn & 15) == 0 && *nn >= 32 =>
+                {
+                    (*nn * *kk) + swizzled_sf_bytes(*nn, *kk, QuantGemmMode::Mxfp8)
+                }
+                NemoChonkDenseDev::Nvfp4 { k: kk, n_valid: nn, wht16: true, tensor_gs, lt_cache: None, .. }
+                    if *tensor_gs > 0.0 && (*kk & 31) == 0 && (*nn & 15) == 0 && *nn >= 32 =>
+                {
+                    (*nn * (*kk / 2)) + swizzled_sf_bytes(*nn, *kk, QuantGemmMode::Nvfp4)
+                }
+                _ => 0,
+            }
+        };
+        let mut total_est = 0usize;
+        for blk in &self.blocks {
+            match &blk.mixer {
+                MixerDev::Gdp(g) => {
+                    total_est += est_one(&g.w_qkvz) + est_one(&g.w_ab) + est_one(&g.wo);
+                }
+                MixerDev::Dsa(d) => {
+                    total_est += est_one(&d.w_qkv) + est_one(&d.wo);
+                    if let Some(ref ix) = d.indexer {
+                        total_est += est_one(&ix.wq_b) + est_one(&ix.wk) + est_one(&ix.weights_proj);
+                    }
+                }
+            }
+            match &blk.ffn {
+                FfnDev::Dense { w1, w2, .. } => {
+                    total_est += est_one(w1) + est_one(w2);
+                }
+                FfnDev::ShortcutMoe { moe, .. } => {
+                    total_est += est_one(&moe.gate_w)
+                        + est_one(&moe.down_proj)
+                        + est_one(&moe.up_proj)
+                        + est_one(&moe.shared_w1)
+                        + est_one(&moe.shared_w2);
+                }
+                FfnDev::None => {}
+            }
+        }
+        if total_est == 0 {
+            return Ok(());
+        }
+        const MIN_HEADROOM: u64 = 4u64 << 30;
+        let avail = crate::memwatch::device_available_bytes().unwrap_or(0);
+        if avail < (total_est as u64).saturating_add(MIN_HEADROOM) {
+            if self.shard.rank == 0 {
+                crate::boot_report::notice(&format!(
+                    "nemochonk cuBLASLt weight pre-pack skipped (need {:.2} GiB + 4 GiB headroom, avail {:.2} GiB)",
+                    total_est as f64 / (1024.0 * 1024.0 * 1024.0),
+                    avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                ));
+            }
+            return Ok(());
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut packed_cnt = 0usize;
+        let mut packed_bytes = 0usize;
+        let mut pack_one = |w: &mut NemoChonkDenseDev| -> Result<()> {
+            match w {
+                NemoChonkDenseDev::Mxfp8 { buf, k: kk, n_valid: nn, lt_cache, .. }
+                    if lt_cache.is_none() && (*kk & 31) == 0 && (*nn & 15) == 0 && *nn >= 32 =>
+                {
+                    let (q, sf) = k.prepack_mxfp8_lt(buf.device_ptr_u64(), *kk, *nn)?;
+                    packed_bytes += (*nn * *kk) + swizzled_sf_bytes(*nn, *kk, QuantGemmMode::Mxfp8);
+                    *lt_cache = Some(LtWeightCache { q, sf });
+                    packed_cnt += 1;
+                }
+                NemoChonkDenseDev::Nvfp4 { buf, k: kk, n_valid: nn, wht16: true, tensor_gs, lt_cache, .. }
+                    if lt_cache.is_none() && *tensor_gs > 0.0 && (*kk & 31) == 0 && (*nn & 15) == 0 && *nn >= 32 =>
+                {
+                    let (q, sf) = k.prepack_nvfp4_lt(buf.device_ptr_u64(), *kk, *nn)?;
+                    packed_bytes += (*nn * (*kk / 2)) + swizzled_sf_bytes(*nn, *kk, QuantGemmMode::Nvfp4);
+                    *lt_cache = Some(LtWeightCache { q, sf });
+                    packed_cnt += 1;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        for blk in &mut self.blocks {
+            match &mut blk.mixer {
+                MixerDev::Gdp(g) => {
+                    pack_one(&mut g.w_qkvz)?;
+                    pack_one(&mut g.w_ab)?;
+                    pack_one(&mut g.wo)?;
+                }
+                MixerDev::Dsa(d) => {
+                    pack_one(&mut d.w_qkv)?;
+                    pack_one(&mut d.wo)?;
+                    if let Some(ref mut ix) = d.indexer {
+                        pack_one(&mut ix.wq_b)?;
+                        pack_one(&mut ix.wk)?;
+                        pack_one(&mut ix.weights_proj)?;
+                    }
+                }
+            }
+            match &mut blk.ffn {
+                FfnDev::Dense { w1, w2, .. } => {
+                    pack_one(w1)?;
+                    pack_one(w2)?;
+                }
+                FfnDev::ShortcutMoe { moe, .. } => {
+                    pack_one(&mut moe.gate_w)?;
+                    pack_one(&mut moe.down_proj)?;
+                    pack_one(&mut moe.up_proj)?;
+                    pack_one(&mut moe.shared_w1)?;
+                    pack_one(&mut moe.shared_w2)?;
+                }
+                FfnDev::None => {}
+            }
+        }
+        k.sync()?;
+        self.total_weight_bytes += packed_bytes as u64;
+        if self.shard.rank == 0 && packed_cnt > 0 {
+            crate::boot_report::notice(&format!(
+                "nemochonk pre-packed {packed_cnt} cuBLASLt dense weights ({:.2} GiB) in {:.1} ms (0-ULP prefill fast path)",
+                packed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1e3,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load(
         dev: &Arc<CudaDevice>,
         dir: &Path,
@@ -2172,12 +2461,18 @@ impl NemoChonkModelDev {
         let out_cols = out_e.shape[1];
         let out_r0 = if out_e.shape[0] == shard.vn { 0 } else { shard.v0 };
         let out_bits = idx.read_bf16_rows_u16("output.weight", out_r0, out_r0 + shard.vn)?;
-        // In `nvfp4-safe` keep `output.weight` and `DSA` lossless `bf12`!
+        // In `nvfp4-safe` keep `output.weight` and `DSA` lossless `bf12`; in `balanced` keep
+        // `output.weight` and `DSA` `w_qkv`/`wo` at `MXFP8` (while DSA indexer stays lossless `bf12`!).
         let out_dtype = match dense_dtype {
             NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
             other => other,
         };
-        let dsa_dtype = out_dtype;
+        let dsa_dtype = match dense_dtype {
+            NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+            other => other,
+        };
         let (output, b_out) =
             NemoChonkDenseDev::pack_and_upload(dev, arena.as_ref(), &out_bits, shard.vn, out_cols, out_dtype)?;
         total_bytes += b_out;
@@ -2241,6 +2536,16 @@ impl NemoChonkModelDev {
                     let fpfx = format!("layers.{fi}");
                     let conn = load_wide_conn(dev, &idx, &format!("{fpfx}.ffn_connection"))?;
                     let ffn_norm = load_bf16_vec(dev, &idx, &format!("{fpfx}.ffn_norm.weight"))?;
+                    let w1_dtype = match dense_dtype {
+                        NemoChonkDenseDtype::Balanced if spec.block_idx * 2 >= cfg.blocks.len() => {
+                            NemoChonkDenseDtype::Mxfp8
+                        }
+                        other => other,
+                    };
+                    let w2_dtype = match dense_dtype {
+                        NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+                        other => other,
+                    };
                     let (w1, b1) = load_dense_rows(
                         dev,
                         arena.as_ref(),
@@ -2248,7 +2553,7 @@ impl NemoChonkModelDev {
                         &format!("{fpfx}.ffn.ffn.w1.weight"),
                         shard.ff_i0,
                         shard.ff_ns,
-                        dense_dtype,
+                        w1_dtype,
                     )?;
                     let (w2, w2_col, b2) = load_dense_cols_with_w2col(
                         dev,
@@ -2257,7 +2562,7 @@ impl NemoChonkModelDev {
                         &format!("{fpfx}.ffn.ffn.w2.weight"),
                         shard.ff_i0,
                         shard.ff_ns,
-                        dense_dtype,
+                        w2_dtype,
                         col_pol.dense_w2_col,
                     )?;
                     total_bytes += b1 + b2;
@@ -2285,6 +2590,16 @@ impl NemoChonkModelDev {
                     } else if can_defer_mxfp4 {
                         deferred_mxfp4.push((blocks.len(), fpfx.clone(), d_exp_layer));
                     }
+                    // Protect high-curvature crest `shared_w1` layers at `MXFP8` in `Balanced` mode:
+                    // - Nano (72 ckpt layers, 40 blocks): `L09, L45, L64, L66` + final 2 MoE blocks.
+                    // - Flash (92 ckpt layers, 52 blocks): measured high-kurtosis/RMSE crests
+                    //   `L00, L12, L19, L23, L26, L30` (`kurt 4.10..4.97`, `max/rms` up to `32.3`)
+                    //   + final 2 MoE blocks (`+108 MiB` cluster-wide = `13.5 MiB/rank` at `TP=8`).
+                    let protect_sh_w1 = if cfg.blocks.len() <= 44 {
+                        matches!(fi, 9 | 45 | 64 | 66)
+                    } else {
+                        matches!(fi, 0 | 12 | 19 | 23 | 26 | 30)
+                    } || spec.moe_idx.is_some_and(|mi| mi + 2 >= cfg.num_moe_layers);
                     let (moe, bmoe) = load_shortcut_moe(
                         dev,
                         arena.as_ref(),
@@ -2295,6 +2610,7 @@ impl NemoChonkModelDev {
                         cfg,
                         shard,
                         dense_dtype,
+                        protect_sh_w1,
                         d_exp_layer,
                         can_defer_tfq5 || can_defer_mxfp4,
                         col_pol,
@@ -2328,9 +2644,11 @@ impl NemoChonkModelDev {
 
         // 3. Optional bundled 1-layer MoE MTP module (`--mtp-prec auto|bf12|nvfp4`!)
         let mtp_dtype = mtp_prec.resolve(dense_dtype);
-        // MT-safe guard: `mtp_dtype == Nvfp4Safe` must also keep full-attention MTP DSA lossless `Bf12`.
+        // MT-safe guard: `mtp_dtype == Nvfp4Safe` keeps full-attention MTP DSA lossless `Bf12`;
+        // `Balanced` uses `MXFP8` on MTP DSA while keeping indexer lossless `Bf12`.
         let mtp_dsa_dtype = match mtp_dtype {
             NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
             other => other,
         };
         let mtp = if load_mtp && cfg.mtp.is_some() && idx.has_tensor("mtp_linear.weight") {
@@ -2338,6 +2656,22 @@ impl NemoChonkModelDev {
             let norm_h = load_bf16_vec(dev, &idx, "mtp_norm_h.weight")?;
             let (linear, bl) = load_dense_full(dev, arena.as_ref(), &idx, "mtp_linear.weight", mtp_dtype)?;
             total_bytes += bl;
+            let fc_3tap = if idx.has_tensor("mtp_fc_3tap.weight") {
+                if let Some(ent) = idx.entries.get("mtp_fc_3tap.weight") {
+                    ensure!(
+                        ent.shape == [cfg.dim, 3 * cfg.dim],
+                        "mtp_fc_3tap.weight shape {:?} != expected [{}x{}]",
+                        ent.shape,
+                        cfg.dim,
+                        3 * cfg.dim
+                    );
+                }
+                let (fc3, b3) = load_dense_full(dev, arena.as_ref(), &idx, "mtp_fc_3tap.weight", mtp_dtype)?;
+                total_bytes += b3;
+                Some(fc3)
+            } else {
+                None
+            };
             let attention_norm = load_bf16_vec(dev, &idx, "mtp_layers.0.attention_norm.weight")?;
             let (dsa, bd) = load_dsa_mixer(
                 dev,
@@ -2366,6 +2700,7 @@ impl NemoChonkModelDev {
                 cfg,
                 shard,
                 mtp_dtype,
+                false,
                 cfg.moe.expert_hidden_dim,
                 false,
                 col_pol,
@@ -2376,6 +2711,7 @@ impl NemoChonkModelDev {
                 norm_e,
                 norm_h,
                 linear,
+                fc_3tap,
                 attention_norm,
                 dsa,
                 ffn_norm,
@@ -2540,7 +2876,11 @@ impl NemoChonkModelDev {
             vmm_alloc_gib,
             avail_gb,
             t0.elapsed().as_secs_f64(),
-            if mtp.is_some() { " + MTP(depth=3)" } else { "" },
+            match mtp.as_ref() {
+                Some(m) if m.fc_3tap.is_some() => " + MTP(depth=3, 3-tap)",
+                Some(_) => " + MTP(depth=3)",
+                None => "",
+            },
         );
 
         let (ep_slot_of_e, ep_owner_of_e, ep_mirror_of_e) = if shard.ep_mirror {
@@ -2575,6 +2915,400 @@ impl NemoChonkModelDev {
             blob_tier,
         })
     }
+
+    #[inline]
+    pub fn has_mtp_3tap(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|m| m.fc_3tap.is_some())
+    }
+
+    /// Overlay an optional 3-tap residual MTP patch safetensors onto the loaded bundled `MtpDev`
+    /// (`--mtp-patch <path>`). Preserves frozen `mtp_layers.0` MXFP4/TFQ5 MoE experts and leaves
+    /// all trunk weights untouched (`0.0000` trunk KL, fast ~0.35s overlay after stage-cache hit).
+    pub fn apply_mtp_patch(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        patch_path: &Path,
+        dense_dtype: NemoChonkDenseDtype,
+        mtp_prec: NemoChonkMtpPrec,
+    ) -> Result<()> {
+        let Some(ref mut mtp) = self.mtp else {
+            anyhow::bail!(
+                "--mtp-patch {} requires bundled MTP weights (mtp=on), but model has no MTP module",
+                patch_path.display()
+            );
+        };
+        let t0 = std::time::Instant::now();
+        let pidx = NemoChonkIndex::open_path(patch_path)
+            .with_context(|| format!("opening --mtp-patch {}", patch_path.display()))?;
+        let arena = self.vmm_arena.as_ref();
+        let cfg = &self.cfg;
+        let shard = &self.shard;
+        let mtp_dtype = mtp_prec.resolve(dense_dtype);
+        let mtp_dsa_dtype = match mtp_dtype {
+            NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+            other => other,
+        };
+        let gate_dtype = match mtp_dtype {
+            NemoChonkDenseDtype::Bf16 => NemoChonkDenseDtype::Bf16,
+            _ => NemoChonkDenseDtype::Bf12,
+        };
+        let lat_dtype = match mtp_dtype {
+            NemoChonkDenseDtype::Nvfp4Safe => NemoChonkDenseDtype::Bf12,
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+            other => other,
+        };
+        let sh_w2_dtype = match mtp_dtype {
+            NemoChonkDenseDtype::Balanced => NemoChonkDenseDtype::Mxfp8,
+            other => other,
+        };
+        let mut overlaid = 0usize;
+
+        if pidx.has_tensor("mtp_norm_e.weight") {
+            mtp.norm_e = load_bf16_vec(dev, &pidx, "mtp_norm_e.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_norm_h.weight") {
+            mtp.norm_h = load_bf16_vec(dev, &pidx, "mtp_norm_h.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_norm.weight") {
+            mtp.out_norm = load_bf16_vec(dev, &pidx, "mtp_norm.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_linear.weight") {
+            let (lin, _) = load_dense_full(dev, arena, &pidx, "mtp_linear.weight", mtp_dtype)?;
+            mtp.linear = lin;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_fc_3tap.weight") {
+            if let Some(ent) = pidx.entries.get("mtp_fc_3tap.weight") {
+                ensure!(
+                    ent.shape == [cfg.dim, 3 * cfg.dim],
+                    "mtp_fc_3tap.weight shape {:?} != expected [{}x{}]",
+                    ent.shape,
+                    cfg.dim,
+                    3 * cfg.dim
+                );
+            }
+            let (fc3, b3) = load_dense_full(dev, arena, &pidx, "mtp_fc_3tap.weight", mtp_dtype)?;
+            mtp.fc_3tap = Some(fc3);
+            self.total_weight_bytes += b3;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.attention_norm.weight") {
+            mtp.attention_norm = load_bf16_vec(dev, &pidx, "mtp_layers.0.attention_norm.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.attention.wq.weight")
+            && pidx.has_tensor("mtp_layers.0.attention.wk.weight")
+            && pidx.has_tensor("mtp_layers.0.attention.wv.weight")
+            && pidx.has_tensor("mtp_layers.0.attention.wo.weight")
+        {
+            let prev_indexer = mtp.dsa.indexer.take();
+            let (mut new_dsa, _) = load_dsa_mixer(
+                dev,
+                arena,
+                &pidx,
+                "mtp_layers.0.attention",
+                cfg,
+                shard,
+                mtp_dsa_dtype,
+                false,
+            )?;
+            if new_dsa.indexer.is_none() {
+                new_dsa.indexer = prev_indexer;
+            }
+            mtp.dsa = new_dsa;
+            overlaid += 4;
+        }
+        if pidx.has_tensor("mtp_layers.0.ffn_norm.weight") {
+            mtp.ffn_norm = load_bf16_vec(dev, &pidx, "mtp_layers.0.ffn_norm.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.shortcut_moe_pre_norm.weight") {
+            mtp.shortcut_pre_norm = Some(load_bf16_vec(
+                dev,
+                &pidx,
+                "mtp_layers.0.shortcut_moe_pre_norm.weight",
+            )?);
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.gate.weight") {
+            let (gw, _) = load_dense_full(dev, arena, &pidx, "mtp_layers.0.gate.weight", gate_dtype)?;
+            mtp.moe.gate_w = gw;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.router_biases") {
+            let (rb_f32, _) = pidx.read_as_f32("mtp_layers.0.router_biases")?;
+            mtp.moe.router_biases = dev.htod_sync_copy(&rb_f32)?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.routed_expert_down_proj.weight") {
+            let (dp_w, _) = load_dense_full(
+                dev,
+                arena,
+                &pidx,
+                "mtp_layers.0.routed_expert_down_proj.weight",
+                lat_dtype,
+            )?;
+            mtp.moe.down_proj = dp_w;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.routed_expert_norm.weight") {
+            mtp.moe.routed_norm = load_bf16_vec(dev, &pidx, "mtp_layers.0.routed_expert_norm.weight")?;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.routed_expert_up_proj.weight") {
+            let (up_w, _) = load_dense_cols(
+                dev,
+                arena,
+                &pidx,
+                "mtp_layers.0.routed_expert_up_proj.weight",
+                shard.lat_i0,
+                shard.lat_ns,
+                lat_dtype,
+            )?;
+            mtp.moe.up_proj = up_w;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.shared_experts.w1.weight") {
+            let (w1, _) = load_dense_rows(
+                dev,
+                arena,
+                &pidx,
+                "mtp_layers.0.shared_experts.w1.weight",
+                shard.sh_i0,
+                shard.sh_ns,
+                mtp_dtype,
+            )?;
+            mtp.moe.shared_w1 = w1;
+            overlaid += 1;
+        }
+        if pidx.has_tensor("mtp_layers.0.shared_experts.w2.weight") {
+            let want_col = mtp.moe.shared_w2_col.is_some();
+            let (w2, w2_col, _) = load_dense_cols_with_w2col(
+                dev,
+                arena,
+                &pidx,
+                "mtp_layers.0.shared_experts.w2.weight",
+                shard.sh_i0,
+                shard.sh_ns,
+                sh_w2_dtype,
+                want_col,
+            )?;
+            mtp.moe.shared_w2 = w2;
+            mtp.moe.shared_w2_col = w2_col;
+            overlaid += 1;
+        }
+        pidx.evict_all();
+        ensure!(
+            overlaid > 0,
+            "--mtp-patch {} contained no matching mtp_* tensors",
+            patch_path.display()
+        );
+        if shard.rank == 0 {
+            crate::boot_report::notice(&format!(
+                "nemochonk MTP patch applied from {} ({overlaid} tensors, 3-tap={}, dtype={:?}, 0-KL trunk) in {:.2}s",
+                patch_path.display(),
+                mtp.fc_3tap.is_some(),
+                mtp_dtype,
+                t0.elapsed().as_secs_f64(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Orthogonal 16-point Walsh-Hadamard forward transform (`H_16`, normalized by `1/4`) +
+/// uniform `tensor_gs` discrete-UE4M3 MSE-optimal NVFP4 B32 packer for `--speed-profile balanced`.
+pub fn pack_wht16_nvfp4_b32(
+    bf16_rowmajor: &[u16],
+    n: usize,
+    k: usize,
+) -> (Vec<u8>, Vec<f32>, usize, f32) {
+    assert!(k % 32 == 0, "pack_wht16_nvfp4_b32: k={k} not multiple of 32");
+    assert_eq!(bf16_rowmajor.len(), n * k);
+    let ntiles = n.div_ceil(16);
+    if n == 0 {
+        return (Vec::new(), vec![1.0f32; ntiles * 16], ntiles, 1.0);
+    }
+
+    // Pass 1: convert BF16 -> f32 + apply in-place H_16 per 16-element K-block and find global amax.
+    let mut w_hat = vec![0.0f32; n * k];
+    let mut row_max = vec![0.0f32; n];
+    let wh_ptr = crate::host_pool::SendMutPtr(w_hat.as_mut_ptr());
+    let rm_ptr = crate::host_pool::SendMutPtr(row_max.as_mut_ptr());
+    let nkb = k / 16;
+    crate::host_pool::parallel_for_all_cores(n, 16, 20, |r_lo, r_hi| {
+        let (wh_p, rm_p) = (&wh_ptr, &rm_ptr);
+        let mut blk = [0.0f32; 16];
+        for r in r_lo..r_hi {
+            let src = &bf16_rowmajor[r * k..(r + 1) * k];
+            let mut rmax = 0.0f32;
+            for b in 0..nkb {
+                let base = b * 16;
+                for j in 0..16 {
+                    blk[j] = crate::nemochonk::config::bf16_to_f32(src[base + j]);
+                }
+                // Stage 1 (stride 1)
+                for i in (0..16).step_by(2) {
+                    let (a, bb) = (blk[i], blk[i + 1]);
+                    blk[i] = a + bb;
+                    blk[i + 1] = a - bb;
+                }
+                // Stage 2 (stride 2)
+                for i in (0..16).step_by(4) {
+                    for j in 0..2 {
+                        let (a, bb) = (blk[i + j], blk[i + j + 2]);
+                        blk[i + j] = a + bb;
+                        blk[i + j + 2] = a - bb;
+                    }
+                }
+                // Stage 3 (stride 4)
+                for i in (0..16).step_by(8) {
+                    for j in 0..4 {
+                        let (a, bb) = (blk[i + j], blk[i + j + 4]);
+                        blk[i + j] = a + bb;
+                        blk[i + j + 4] = a - bb;
+                    }
+                }
+                // Stage 4 (stride 8) + normalize by 0.25
+                let dst = unsafe { std::slice::from_raw_parts_mut(wh_p.0.add(r * k + base), 16) };
+                for j in 0..8 {
+                    let u = (blk[j] + blk[j + 8]) * 0.25;
+                    let v = (blk[j] - blk[j + 8]) * 0.25;
+                    dst[j] = u;
+                    dst[j + 8] = v;
+                    rmax = rmax.max(u.abs()).max(v.abs());
+                }
+            }
+            unsafe {
+                *rm_p.0.add(r) = rmax;
+            }
+        }
+    });
+    let amax_all = row_max.iter().copied().fold(0.0f32, f32::max);
+    let tensor_gs = if amax_all == 0.0 {
+        1.0f32
+    } else {
+        (amax_all / (6.0 * 448.0)).max(1e-20)
+    };
+
+    // Pass 2: discrete-UE4M3 MSE-optimal NVFP4 block-16 quantization with uniform `tensor_gs`.
+    let mut e4m3_tab = [0.0f32; 127];
+    for (c, slot) in e4m3_tab.iter_mut().enumerate() {
+        *slot = crate::ergo::pack::e4m3_to_f32(c as u8);
+    }
+    const E2M1_POS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let fast_u_e4m3 = |v: f32| -> u8 {
+        let a = v.clamp(0.0, 448.0);
+        if a == 0.0 || a.is_nan() {
+            return 0;
+        }
+        let mut lo = 0usize;
+        let mut hi = 126usize;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if e4m3_tab[mid] < a {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return 0;
+        }
+        let e_lo = (a - e4m3_tab[lo - 1]).abs();
+        let e_hi = (e4m3_tab[lo] - a).abs();
+        if e_lo < e_hi || (e_lo == e_hi && ((lo - 1) & 1) == 0) {
+            (lo - 1) as u8
+        } else {
+            lo as u8
+        }
+    };
+    let quant_nib = |v: f32, inv_sf: f32| -> (u8, f32) {
+        let s: u8 = if v.is_sign_negative() { 8 } else { 0 };
+        let a = v.abs() * inv_sf;
+        let c: usize = if a < 0.25 {
+            0
+        } else if a < 0.75 {
+            1
+        } else if a < 1.25 {
+            2
+        } else if a < 1.75 {
+            3
+        } else if a < 2.5 {
+            4
+        } else if a < 3.5 {
+            5
+        } else if a < 5.0 {
+            6
+        } else {
+            7
+        };
+        let qv = if s != 0 { -E2M1_POS[c] } else { E2M1_POS[c] };
+        (s | (c as u8), qv)
+    };
+
+    let k_half = k / 2;
+    let mut codes = vec![0u8; n * k_half];
+    let mut scales = vec![0u8; n * nkb];
+    let c_ptr = crate::host_pool::SendMutPtr(codes.as_mut_ptr());
+    let s_ptr = crate::host_pool::SendMutPtr(scales.as_mut_ptr());
+    let inv_6gs = 1.0f32 / (6.0 * tensor_gs);
+    crate::host_pool::parallel_for_all_cores(n, 16, 20, |r_lo, r_hi| {
+        let (c_p, s_p) = (&c_ptr, &s_ptr);
+        for r in r_lo..r_hi {
+            let row_w = &w_hat[r * k..(r + 1) * k];
+            let row_c = unsafe { std::slice::from_raw_parts_mut(c_p.0.add(r * k_half), k_half) };
+            let row_s = unsafe { std::slice::from_raw_parts_mut(s_p.0.add(r * nkb), nkb) };
+            for b in 0..nkb {
+                let blk = &row_w[b * 16..(b + 1) * 16];
+                let mut bmax = 0.0f32;
+                for &v in blk {
+                    bmax = bmax.max(v.abs());
+                }
+                if bmax == 0.0 {
+                    row_s[b] = 0;
+                    continue;
+                }
+                let c_hi = fast_u_e4m3(bmax * inv_6gs);
+                let c_lo = c_hi.saturating_sub(7).max(1);
+                let mut best_c = c_hi;
+                let mut best_err = f32::INFINITY;
+                for cand in c_lo..=c_hi {
+                    let sf = e4m3_tab[cand as usize] * tensor_gs;
+                    if sf <= 0.0 {
+                        continue;
+                    }
+                    let inv_sf = 1.0 / sf;
+                    let mut err = 0.0f32;
+                    for &v in blk {
+                        let (_, qv) = quant_nib(v, inv_sf);
+                        let d = v - qv * sf;
+                        err += d * d;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_c = cand;
+                    }
+                }
+                row_s[b] = best_c;
+                let sf = e4m3_tab[best_c as usize] * tensor_gs;
+                let inv_sf = if sf > 0.0 { 1.0 / sf } else { 0.0 };
+                for p in 0..8 {
+                    let (n0, _) = quant_nib(blk[p * 2], inv_sf);
+                    let (n1, _) = quant_nib(blk[p * 2 + 1], inv_sf);
+                    row_c[b * 8 + p] = (n0 & 0x0F) | ((n1 & 0x0F) << 4);
+                }
+            }
+        }
+    });
+
+    let (packed, ntiles) = crate::ergo::pack::b32_pack_nvfp4(&codes, &scales, n, k);
+    let gs_h = vec![tensor_gs; ntiles * 16];
+    (packed, gs_h, ntiles, tensor_gs)
 }
 
 #[cfg(test)]
@@ -2592,6 +3326,22 @@ mod fr_oov_tests {
         assert!(rows.binary_search(&35).is_ok());
         assert!(rows.binary_search(&1023).is_ok());
         assert!(rows.binary_search(&131_071).is_ok());
+
+        // Tekken v15 (262,144) uses empirical 40.74M-token ranking: sorted, unique, 16-aligned,
+        // preserves [0..1024) & [261632..262144), and reaches high-rank code/JSON tokens > 32,256!
+        for &tgt in &[32_768usize, 49_152, 65_536] {
+            let (r262, t262) = build_tekken_fr_rows(tgt, 262_144);
+            assert_eq!(r262.len(), tgt);
+            assert_eq!(r262.len() % 16, 0);
+            assert_ne!(t262, 0);
+            assert!(r262.windows(2).all(|w| w[0] < w[1]));
+            assert!(r262.binary_search(&0).is_ok());
+            assert!(r262.binary_search(&34).is_ok());
+            assert!(r262.binary_search(&35).is_ok());
+            assert!(r262.binary_search(&1023).is_ok());
+            assert!(r262.binary_search(&262_143).is_ok());
+            assert!(r262.iter().any(|&id| id > 40_000 && id < 261_632));
+        }
     }
 
     #[test]

@@ -199,6 +199,109 @@ GLM53_FP8_DEC(4)
 GLM53_FP8_DEC(8)
 #undef GLM53_FP8_DEC
 
+// BM=32 KS=8 FP8 B32 GEMM (M = 17..=32): reads & dequantizes W8 ONCE across two 16-row MMA tiles!
+// Grid: (ntiles, ceil(M/32), 1), Block: 256 (8 KB SMEM, 0 spills, 3 CTAs/SM).
+extern "C" __global__ void __launch_bounds__(256, 2) glm53_fp8_b32_dec_ks8_m32(
+    const uint8_t* __restrict__ W8, const float* __restrict__ Sc,
+    const uint16_t* __restrict__ X, uint16_t* __restrict__ Y,
+    int M, int K, int ntiles, int N_valid
+) {
+    GLM53_PDL_ENTRY();
+    __shared__ float red[8][32][8];
+
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int tile = (int)blockIdx.x;
+    const int mb   = (int)blockIdx.y * 32;
+    const bool live = (tile < ntiles) && (mb < M);
+    const bool has_hi = live && (mb + 16 < M);
+
+    float acc0_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0_hi[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1_hi[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (live) {
+        const int G  = K >> 5;
+        const int g0 = (warp * G) >> 3;
+        const int g1 = ((warp + 1) * G) >> 3;
+        const uint16_t* xa0 = X + (size_t)min(mb + gid, M - 1) * K + 8 * tig;
+        const uint16_t* xb0 = X + (size_t)min(mb + gid + 8, M - 1) * K + 8 * tig;
+        const uint16_t* xa1 = X + (size_t)min(mb + 16 + gid, M - 1) * K + 8 * tig;
+        const uint16_t* xb1 = X + (size_t)min(mb + 24 + gid, M - 1) * K + 8 * tig;
+        const uint8_t*  wt  = W8 + (size_t)tile * G * 512;
+
+        if (g0 < g1) {
+            uint4 w_cur = glm53_fp8_ldw4(wt + (size_t)g0 * 512 + lane * 16);
+            for (int g = g0; g < g1; ++g) {
+                uint4 w_nxt;
+                if (g + 1 < g1) {
+                    w_nxt = glm53_fp8_ldw4(wt + (size_t)(g + 1) * 512 + lane * 16);
+                }
+                const uint4 a_lo = *reinterpret_cast<const uint4*>(xa0 + g * 32);
+                const uint4 b_lo = *reinterpret_cast<const uint4*>(xb0 + g * 32);
+                const uint4 b0 = glm53_e4m3x8_to_bf16x8(w_cur.x, w_cur.y);
+                const uint4 b1 = glm53_e4m3x8_to_bf16x8(w_cur.z, w_cur.w);
+                glm53_fp8_bf_group(acc0_lo, a_lo, b_lo, b0);
+                glm53_fp8_bf_group(acc1_lo, a_lo, b_lo, b1);
+                if (has_hi) {
+                    const uint4 a_hi = *reinterpret_cast<const uint4*>(xa1 + g * 32);
+                    const uint4 b_hi = *reinterpret_cast<const uint4*>(xb1 + g * 32);
+                    glm53_fp8_bf_group(acc0_hi, a_hi, b_hi, b0);
+                    glm53_fp8_bf_group(acc1_hi, a_hi, b_hi, b1);
+                }
+                w_cur = w_nxt;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        red[warp][lane][r]     = acc0_lo[r];
+        red[warp][lane][4 + r] = acc1_lo[r];
+    }
+    __syncthreads();
+    if (warp == 0 && live) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                s0 = __fadd_rn(s0, red[j][lane][r]);
+                s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+            }
+            acc0_lo[r] = s0;
+            acc1_lo[r] = s1;
+        }
+        glm53_fp8_store_bf16_pair(Y, M, N_valid, mb, tile, gid, tig, Sc, acc0_lo, acc1_lo);
+    }
+    __syncthreads();
+    if (mb + 16 < M) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            red[warp][lane][r]     = acc0_hi[r];
+            red[warp][lane][4 + r] = acc1_hi[r];
+        }
+        __syncthreads();
+        if (warp == 0 && live) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    s0 = __fadd_rn(s0, red[j][lane][r]);
+                    s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+                }
+                acc0_hi[r] = s0;
+                acc1_hi[r] = s1;
+            }
+            glm53_fp8_store_bf16_pair(Y, M, N_valid, mb + 16, tile, gid, tig, Sc, acc0_hi, acc1_hi);
+        }
+    }
+}
+
 // Fused 3-way horizontal KDA `[q_proj, k_proj, v_proj]` FP8 E4M3 B32 (KS=8, blockIdx.z in {0,1,2}).
 // Grid: (ntiles, ceil(M/16), 3), Block: 256 (8 KB SMEM, 0 spills, 3 CTAs/SM).
 extern "C" __global__ void __launch_bounds__(256, 3) glm53_fp8_b32_kda_qkv3(
@@ -577,4 +680,201 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm53_fp8_b32_gemm_tc_pf(
             }
         }
     }
+}
+
+// =============================================================================
+// Direct Grouped FP8 E4M3 B32 MoE Kernels (Block-128 / MXFP8 / BF16 HF checkpoints)
+// Matches `quantize_fp8_b32` 16x32 MMA-tiled weight layout with Inner-TP sharding!
+// =============================================================================
+template <bool IS_W13>
+__device__ __forceinline__ void glm53_fp8_b32_moe_tile16(
+    const uint8_t* __restrict__ W8,
+    const float* __restrict__ Sc,
+    const uint16_t* __restrict__ X,
+    const int* __restrict__ s_pairs,
+    int len, int topk, int K, int N_valid, int ntiles, int tile,
+    float* __restrict__ Out
+) {
+    const int kslot = (int)(threadIdx.x >> 5);
+    const int lane  = (int)(threadIdx.x & 31);
+    const int gid   = lane >> 2;
+    const int tig   = lane & 3;
+    const int G     = K >> 5;
+    const int g0    = (kslot * G) >> 2;
+    const int g1    = ((kslot + 1) * G) >> 2;
+
+    __shared__ float red[4][32][8];
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+    const bool ok0 = (gid < len);
+    const bool ok1 = (gid + 8 < len);
+    const int p0 = ok0 ? s_pairs[gid] : 0;
+    const int p1 = ok1 ? s_pairs[gid + 8] : 0;
+    const int x0 = IS_W13 ? (p0 / topk) : p0;
+    const int x1 = IS_W13 ? (p1 / topk) : p1;
+    const uint16_t* xa = X + (size_t)x0 * K + 8 * tig;
+    const uint16_t* xb = X + (size_t)x1 * K + 8 * tig;
+    const uint8_t*  wt = W8 + (size_t)tile * G * 512 + lane * 16;
+
+    if (tile < ntiles && g0 < g1) {
+        uint4 w_cur = glm53_fp8_ldw4(wt + (size_t)g0 * 512);
+        for (int g = g0; g < g1; ++g) {
+            uint4 w_nxt;
+            if (g + 1 < g1) {
+                w_nxt = glm53_fp8_ldw4(wt + (size_t)(g + 1) * 512);
+            }
+            const uint4 a = ok0 ? *reinterpret_cast<const uint4*>(xa + g * 32) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 b = ok1 ? *reinterpret_cast<const uint4*>(xb + g * 32) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0 = glm53_e4m3x8_to_bf16x8(w_cur.x, w_cur.y);
+            const uint4 w1 = glm53_e4m3x8_to_bf16x8(w_cur.z, w_cur.w);
+            glm53_fp8_bf_group(acc0, a, b, w0);
+            glm53_fp8_bf_group(acc1, a, b, w1);
+            w_cur = w_nxt;
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        red[kslot][lane][i]     = acc0[i];
+        red[kslot][lane][i + 4] = acc1[i];
+    }
+    __syncthreads();
+    if (kslot != 0 || tile >= ntiles) return;
+
+    #pragma unroll
+    for (int w = 1; w < 4; ++w) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc0[i] += red[w][lane][i];
+            acc1[i] += red[w][lane][i + 4];
+        }
+    }
+
+    const int n0 = tile * 16 + 2 * tig;
+    const int n1 = n0 + 8;
+    const float s0x = (n0     < N_valid) ? __ldg(Sc + n0)     : 0.0f;
+    const float s0y = (n0 + 1 < N_valid) ? __ldg(Sc + n0 + 1) : 0.0f;
+    const float s1x = (n1     < N_valid) ? __ldg(Sc + n1)     : 0.0f;
+    const float s1y = (n1 + 1 < N_valid) ? __ldg(Sc + n1 + 1) : 0.0f;
+    if (ok0) {
+        if (n0     < N_valid) Out[(size_t)p0 * N_valid + n0]     = acc0[0] * s0x;
+        if (n0 + 1 < N_valid) Out[(size_t)p0 * N_valid + n0 + 1] = acc0[1] * s0y;
+        if (n1     < N_valid) Out[(size_t)p0 * N_valid + n1]     = acc1[0] * s1x;
+        if (n1 + 1 < N_valid) Out[(size_t)p0 * N_valid + n1 + 1] = acc1[1] * s1y;
+    }
+    if (ok1) {
+        if (n0     < N_valid) Out[(size_t)p1 * N_valid + n0]     = acc0[2] * s0x;
+        if (n0 + 1 < N_valid) Out[(size_t)p1 * N_valid + n0 + 1] = acc0[3] * s0y;
+        if (n1     < N_valid) Out[(size_t)p1 * N_valid + n1]     = acc1[2] * s1x;
+        if (n1 + 1 < N_valid) Out[(size_t)p1 * N_valid + n1 + 1] = acc1[3] * s1y;
+    }
+}
+
+// Grouped w1 + w3 (blockIdx.z: 0=w1 -> G_raw, 1=w3 -> U_raw): grid: (ntiles, max_tiles, 2), block: 128
+extern "C" __global__ __launch_bounds__(128, 3) void glm53_fp8_b32_moe_w13_grouped(
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const float* const* __restrict__ sc1_ptrs,
+    const uint8_t* const* __restrict__ w3_ptrs,
+    const float* const* __restrict__ sc3_ptrs,
+    const int* __restrict__ sorted_pairs,
+    const int* __restrict__ tile_loc,
+    const int* __restrict__ tile_start,
+    const int* __restrict__ tile_len,
+    const int* __restrict__ ntiles_ptr,
+    const uint16_t* __restrict__ X_in,
+    float* __restrict__ G_raw,
+    float* __restrict__ U_raw,
+    int topk, int I_local, int D, int ntiles
+) {
+    GLM53_PDL_ENTRY();
+    const int tid_tile = (int)blockIdx.y;
+    if (tid_tile >= ntiles_ptr[0]) return;
+    const int tile = (int)blockIdx.x;
+    if (tile >= ntiles) return;
+
+    __shared__ int s_pairs[16];
+    const int loc = tile_loc[tid_tile];
+    const int st  = tile_start[tid_tile];
+    const int len = tile_len[tid_tile];
+    if ((int)threadIdx.x < len) s_pairs[threadIdx.x] = sorted_pairs[st + threadIdx.x];
+    __syncthreads();
+
+    const int is_w3 = (int)blockIdx.z;
+    const uint8_t* w8 = (is_w3 ? w3_ptrs : w1_ptrs)[loc];
+    const float*   sc = (is_w3 ? sc3_ptrs : sc1_ptrs)[loc];
+    float*        out = is_w3 ? U_raw : G_raw;
+    glm53_fp8_b32_moe_tile16<true>(w8, sc, X_in, s_pairs, len, topk, D, I_local, ntiles, tile, out);
+}
+
+// Clamped SwiGLU on FP32 G_raw, U_raw -> BF16 mid_bf16: grid: ((I_local + 255) / 256, total_pairs, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_fp8_b32_moe_swiglu(
+    const float* __restrict__ G_raw,
+    const float* __restrict__ U_raw,
+    __nv_bfloat16* __restrict__ mid_bf16,
+    int total_pairs, int I_local, float swiglu_limit
+) {
+    GLM53_PDL_ENTRY();
+    const int col  = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    const int pair = (int)blockIdx.y;
+    if (pair >= total_pairs || col >= I_local) return;
+    const size_t idx = (size_t)pair * I_local + col;
+    const float g = __bfloat162float(__float2bfloat16_rn(G_raw[idx]));
+    const float u = __bfloat162float(__float2bfloat16_rn(U_raw[idx]));
+    mid_bf16[idx] = __float2bfloat16_rn(glm53_swiglu_pair(g, u, swiglu_limit));
+}
+
+// Grouped w2: grid: (ntiles, max_tiles, 1), block: 128
+extern "C" __global__ __launch_bounds__(128, 3) void glm53_fp8_b32_moe_w2_grouped(
+    const uint8_t* const* __restrict__ w2_ptrs,
+    const float* const* __restrict__ sc2_ptrs,
+    const int* __restrict__ sorted_pairs,
+    const int* __restrict__ tile_loc,
+    const int* __restrict__ tile_start,
+    const int* __restrict__ tile_len,
+    const int* __restrict__ ntiles_ptr,
+    const uint16_t* __restrict__ mid_bf16,
+    float* __restrict__ W2_raw,
+    int H, int I_local, int ntiles
+) {
+    GLM53_PDL_ENTRY();
+    const int tid_tile = (int)blockIdx.y;
+    if (tid_tile >= ntiles_ptr[0]) return;
+    const int tile = (int)blockIdx.x;
+    if (tile >= ntiles) return;
+
+    __shared__ int s_pairs[16];
+    const int loc = tile_loc[tid_tile];
+    const int st  = tile_start[tid_tile];
+    const int len = tile_len[tid_tile];
+    if ((int)threadIdx.x < len) s_pairs[threadIdx.x] = sorted_pairs[st + threadIdx.x];
+    __syncthreads();
+
+    glm53_fp8_b32_moe_tile16<false>(
+        w2_ptrs[loc], sc2_ptrs[loc], mid_bf16, s_pairs, len, 1, I_local, H, ntiles, tile, W2_raw);
+}
+
+// Weighted sum across topk + optional shared_bf16 -> BF16 [M, H]: grid: ((H + 255) / 256, M, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_fp8_b32_moe_post_reduce_bf16(
+    const float* __restrict__ w2_raw,
+    const int* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const __nv_bfloat16* __restrict__ shared_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int M, int topk, int H, int e0, int e1
+) {
+    GLM53_PDL_ENTRY();
+    const int col = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    const int row = (int)blockIdx.y;
+    if (row >= M || col >= H) return;
+    float acc = (shared_bf16 != nullptr) ? __bfloat162float(shared_bf16[(size_t)row * H + col]) : 0.0f;
+    const int base_p = row * topk;
+    for (int s = 0; s < topk; ++s) {
+        const int p = base_p + s;
+        const int eid = topk_ids[p];
+        if (eid >= e0 && eid < e1) {
+            acc = __fmaf_rn(w2_raw[(size_t)p * H + col], topk_w[p], acc);
+        }
+    }
+    out_bf16[(size_t)row * H + col] = __float2bfloat16_rn(acc);
 }

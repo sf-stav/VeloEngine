@@ -1839,6 +1839,7 @@ mod tests {
             su_off: 0,
             sv_off: 0,
             weight_xxh64: 0,
+            skip_xxh64: false,
         };
         let ext = ExpertExtent {
             file_idx: 0,

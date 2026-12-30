@@ -7,6 +7,7 @@ use crate::nemochonk::gpu::{dp, NC_MAX_VERIFY, NC_MX_PLAN_BYTES, NC_MX_TT};
 use crate::nemochonk::tp::shard::NemoChonkShard;
 use anyhow::{ensure, Result};
 use cudarc::driver::{CudaDevice, CudaSlice, DevicePtr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub const PREFILL_CHUNK: usize = 4096;
@@ -15,9 +16,39 @@ pub const NC_SOLO_CHUNK_TP4: usize = 8192;
 pub const NC_INTERLEAVE_CHUNK: usize = 2048;
 pub const NC_TAIL_MERGE: usize = 512;
 
+static NC_SOLO_CHUNK_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Propagate head `--prefill-chunk <N>` onto TP worker nodes (whose `std::env::args()` only hold
+/// `--node` flags) before allocating `NemoChonkScratch`.
+pub fn set_prefill_solo_chunk_override(chunk: Option<usize>) {
+    NC_SOLO_CHUNK_OVERRIDE.store(chunk.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Parse `--prefill-chunk` from an explicit argv slice (used by TP head/node sync).
+pub fn parse_prefill_chunk_from_argv(argv: &[String]) -> Option<usize> {
+    let mut out = None;
+    let mut i = 0usize;
+    while i < argv.len() {
+        if argv[i] == "--prefill-chunk" && i + 1 < argv.len() {
+            out = argv[i + 1].parse::<usize>().ok();
+            i += 2;
+        } else if let Some(v) = argv[i].strip_prefix("--prefill-chunk=") {
+            out = v.parse::<usize>().ok();
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Resolve solo prefill chunk size (`ST-PF-004` / `ST-PF-009`): `8192` on `TP >= 4`, `4095` on
 /// `TP <= 3`, or explicit `--prefill-chunk <64..=16384>`.
 pub fn resolve_prefill_solo_chunk(world: usize) -> usize {
+    let ov = NC_SOLO_CHUNK_OVERRIDE.load(Ordering::Relaxed);
+    if ov > 0 {
+        return ov.clamp(64, 16384);
+    }
     let def = if world >= 4 {
         NC_SOLO_CHUNK_TP4
     } else {
@@ -58,6 +89,21 @@ pub const NC_VP_TOPS_CHUNK_STRIDE: usize = (6 + 2 * NC_VP_TOPS_CHUNK_K + 3) & !3
 pub const NC_VP_P_OUT_CAP: usize = 512;
 pub const NC_NUC_LOCAL_CAP: usize = 128;
 pub const NC_NUC_PACK_STRIDE: usize = 2 + 2 * NC_NUC_LOCAL_CAP;
+pub const NC_W4C_CAP: usize = 8192;
+pub const NC_UT_CHUNKS: usize = 16; // 16 chunks x 16 tok = 256 tok sub-chunk (14.4 MiB L2-resident!)
+
+/// GPU-resident Preconditioned Certified LM-Head table (`W6Cert` INT6-b32 for `exact` 0-ULP,
+/// `W4Cert` NVFP4 for opt-in `balanced`/`max`), built directly from active `model.output` + `model.norm`.
+pub struct NemoChonkW4CertDev {
+    pub w4_buf: CudaSlice<u8>,
+    pub gs_row: CudaSlice<f32>,
+    pub rho_seg: CudaSlice<u16>,
+    pub inv_d: CudaSlice<f32>,
+    pub ntiles: usize,
+    pub k: usize,
+    pub n_valid: usize,
+    pub is_w6: bool,
+}
 
 pub struct NemoChonkScratch {
     pub max_m: usize,
@@ -106,6 +152,15 @@ pub struct NemoChonkScratch {
     pub gdp_v: CudaSlice<u16>,         // [max_m, gdp_hn * 3 * 64]
     pub gdp_o: CudaSlice<u16>,         // [max_m, gdp_hn * 64]
     pub gdp_o_norm: CudaSlice<u16>,    // [max_m, gdp_hn * 64]
+    // L2-resident 3-stage parallel UT/WY GDP prefill scratch (`14.4 MiB` on TP=1, fits 100% in 24 MiB L2!)
+    pub gdp_ut_w: CudaSlice<u16>,      // [gdp_hn, NC_UT_CHUNKS, 48, 128]
+    pub gdp_ut_u: CudaSlice<u16>,      // [gdp_hn, NC_UT_CHUNKS, 48, 64]
+    pub gdp_ut_kt: CudaSlice<u16>,     // [gdp_hn, NC_UT_CHUNKS, 128, 48]
+    pub gdp_ut_p: CudaSlice<u16>,      // [gdp_hn, NC_UT_CHUNKS, 16, 48]
+    pub gdp_ut_qd: CudaSlice<u16>,     // [gdp_hn, NC_UT_CHUNKS, 16, 128]
+    pub gdp_ut_s_hist: CudaSlice<u16>, // [gdp_hn, NC_UT_CHUNKS, 64, 128]
+    pub gdp_ut_delta: CudaSlice<u16>,  // [gdp_hn, NC_UT_CHUNKS, 64, 48]
+    pub gdp_ut_exp_end: CudaSlice<f32>,// [gdp_hn, NC_UT_CHUNKS]
 
     // GDP speculative rollback journals (`32-row` rank-3 journal; verify is RO so no `gdp_base_states` copy needed!)
     pub gdp_log_alpha: CudaSlice<f32>,    // [num_gdp, NC_MAX_VERIFY, gdp_hn]
@@ -195,6 +250,15 @@ pub struct NemoChonkScratch {
     pub cs_seed_part: CudaSlice<u64>,     // [128, 4] partial seed bests
     pub cs_x_seg: CudaSlice<f32>,         // [4, 16] input segment norms
     pub cs_best_u64: CudaSlice<u64>,      // [NC_MAX_VERIFY] packed (score_ord, ~id)
+    // Preconditioned `0-ULP` Certified NVFP4 LM-Head workspace (`W4Cert`, BOTH T==0 and T>0!)
+    pub w4_cert: Option<NemoChonkW4CertDev>,
+    pub w4c_x_seg: CudaSlice<f32>,        // [NC_MAX_VERIFY, 4]
+    pub w4c_row_delta: CudaSlice<f32>,    // [NC_MAX_VERIFY]
+    pub w4c_row_topk: CudaSlice<i32>,     // [NC_MAX_VERIFY]
+    pub w4c_cut: CudaSlice<f32>,          // [NC_MAX_VERIFY]
+    pub w4c_surv_ids: CudaSlice<i32>,     // [NC_MAX_VERIFY, NC_W4C_CAP]
+    pub w4c_surv_cnt: CudaSlice<i32>,     // [NC_MAX_VERIFY]
+    pub w4c_surv_ovf: CudaSlice<i32>,     // [NC_MAX_VERIFY]
     pub lse_max: CudaSlice<f32>,          // [NC_MAX_VERIFY]
     pub lse_val: CudaSlice<f32>,          // [NC_MAX_VERIFY]
     pub schema_bitmask: CudaSlice<u32>,   // [(vn + 31) / 32]
@@ -252,7 +316,7 @@ pub struct NemoChonkScratch {
     pub vp_draft_next_toks: CudaSlice<i32>,   // [NC_MAX_VERIFY]
     pub vp_round_toks: CudaSlice<i32>,        // [NC_MAX_VERIFY * 8]
     pub vp_round_tok_cnts: CudaSlice<i32>,    // [NC_MAX_VERIFY]
-    pub reprime_src_rows: CudaSlice<i32>,     // [NC_MAX_VERIFY]
+    pub reprime_src_rows: CudaSlice<i32>,     // [max_m]
     pub pen_hist_slots: Vec<Option<CudaSlice<i32>>>,
     pub pen_hist_vn: usize,
 
@@ -279,6 +343,9 @@ pub struct NemoChonkScratch {
     pub tree_s_buf: CudaSlice<f32>,           // [NC_MAX_TREE_S * gdp_hn * 8192] shared across GDP layers
     pub tree_dsa_kv_ptrs: CudaSlice<u64>,     // [num_dsa + 1]
     pub tree_dsa_idx_ptrs: CudaSlice<u64>,    // [num_dsa + 1]
+    // Optional 3-tap residual MTP fusion scratch (`0 B` unless `--mtp-patch` loads `mtp_fc_3tap`)
+    pub mtp3t_taps: Option<CudaSlice<u16>>,   // [max_m * 3 * D] BF16 (unit-RMSNormed taps 0,1,2)
+    pub mtp_h_fused: Option<CudaSlice<u16>>,  // [max_m * D] BF16 (`h_final + fc_3tap(taps)`)
 }
 
 impl NemoChonkScratch {
@@ -437,6 +504,14 @@ impl NemoChonkScratch {
             gdp_v: dev.alloc_zeros::<u16>(max_m * gdp_hn * 3 * 64)?,
             gdp_o: dev.alloc_zeros::<u16>(max_m * gdp_hn * 64)?,
             gdp_o_norm: dev.alloc_zeros::<u16>(max_m * gdp_hn * 64)?,
+            gdp_ut_w: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 48 * 128)?,
+            gdp_ut_u: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 48 * 64)?,
+            gdp_ut_kt: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 128 * 48)?,
+            gdp_ut_p: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 16 * 48)?,
+            gdp_ut_qd: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 16 * 128)?,
+            gdp_ut_s_hist: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 64 * 128)?,
+            gdp_ut_delta: dev.alloc_zeros::<u16>(gdp_hn * NC_UT_CHUNKS * 64 * 48)?,
+            gdp_ut_exp_end: dev.alloc_zeros::<f32>(gdp_hn * NC_UT_CHUNKS)?,
 
             gdp_log_alpha: dev.alloc_zeros::<f32>(ng * NC_MAX_VERIFY * gdp_hn)?,
             gdp_log_sk: dev.alloc_zeros::<f32>(ng * NC_MAX_VERIFY * gdp_hn * 3 * 128)?,
@@ -519,6 +594,14 @@ impl NemoChonkScratch {
             cs_seed_part: dev.alloc_zeros::<u64>(128 * 4)?,
             cs_x_seg: dev.alloc_zeros::<f32>(4 * 16)?,
             cs_best_u64: dev.alloc_zeros::<u64>(NC_MAX_VERIFY)?,
+            w4_cert: None,
+            w4c_x_seg: dev.alloc_zeros::<f32>(NC_MAX_VERIFY * 4)?,
+            w4c_row_delta: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
+            w4c_row_topk: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            w4c_cut: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
+            w4c_surv_ids: dev.alloc_zeros::<i32>(NC_MAX_VERIFY * NC_W4C_CAP)?,
+            w4c_surv_cnt: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            w4c_surv_ovf: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             lse_max: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             lse_val: dev.alloc_zeros::<f32>(NC_MAX_VERIFY)?,
             schema_bitmask: dev.alloc_zeros::<u32>(shard.vn.div_ceil(32))?,
@@ -574,7 +657,7 @@ impl NemoChonkScratch {
             vp_draft_next_toks: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
             vp_round_toks: dev.alloc_zeros::<i32>(NC_MAX_VERIFY * 8)?,
             vp_round_tok_cnts: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
-            reprime_src_rows: dev.alloc_zeros::<i32>(NC_MAX_VERIFY)?,
+            reprime_src_rows: dev.alloc_zeros::<i32>(max_m)?,
             pen_hist_slots: (0..NC_MAX_SPEC_LANES).map(|_| None).collect(),
             pen_hist_vn: shard.vn,
 
@@ -599,7 +682,27 @@ impl NemoChonkScratch {
             tree_s_buf: dev.alloc_zeros::<f32>((16 * gdp_hn * 8192).max(1))?,
             tree_dsa_kv_ptrs: dev.alloc_zeros::<u64>(nd + 1)?,
             tree_dsa_idx_ptrs: dev.alloc_zeros::<u64>(nd + 1)?,
+            mtp3t_taps: None,
+            mtp_h_fused: None,
         })
+    }
+
+    /// Lazily allocate 3-tap residual MTP scratch (`mtp3t_taps`, `mtp_h_fused`) when `model.has_mtp_3tap()`.
+    pub fn ensure_mtp_3tap(
+        &mut self,
+        dev: &Arc<CudaDevice>,
+        model: &crate::nemochonk::gpu::weights::NemoChonkModelDev,
+    ) -> Result<()> {
+        if !model.has_mtp_3tap() {
+            return Ok(());
+        }
+        if self.mtp3t_taps.is_none() {
+            self.mtp3t_taps = Some(dev.alloc_zeros::<u16>(self.max_m * 3 * self.dim)?);
+        }
+        if self.mtp_h_fused.is_none() {
+            self.mtp_h_fused = Some(dev.alloc_zeros::<u16>(self.max_m * self.dim)?);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -725,7 +828,8 @@ impl NemoChonkScratch {
         up.commit()
     }
 
-    /// Build `[ntiles, 16, 16]` FP16 Cauchy-Schwarz segment norms once at boot for `Bf12` `model.output` (`ST-SAMP-002`).
+    /// Build `[ntiles, 16, 16]` FP16 Cauchy-Schwarz segment norms and GPU-resident `W4Cert`
+    /// preconditioned NVFP4 certified LM-head table once at boot (`ST-SAMP-002` + `W4Cert`).
     pub fn init_output_cs(
         &mut self,
         k: &crate::nemochonk::gpu::NemoChonkKernels,
@@ -739,6 +843,62 @@ impl NemoChonkScratch {
                 return Ok(());
             }
         }
+        // 1. Build preconditioned certified LM-head table (`W6Cert` INT6-b32 for `exact` 0-ULP,
+        //    `W4Cert` NVFP4 for opt-in `balanced`/`max`) directly from active `model.output` (~8 ms).
+        if let Some((ntiles, k_dim, n_valid)) = match &model.output {
+            crate::nemochonk::gpu::weights::NemoChonkDenseDev::Bf12 { ntiles, k, n_valid, .. }
+            | crate::nemochonk::gpu::weights::NemoChonkDenseDev::Bf16B32 { ntiles, k, n_valid, .. }
+            | crate::nemochonk::gpu::weights::NemoChonkDenseDev::Mxfp8 { ntiles, k, n_valid, .. }
+                if *ntiles > 0 && *k >= 32 && (*k % 32 == 0) =>
+            {
+                Some((*ntiles, *k, *n_valid))
+            }
+            _ => None,
+        } {
+            let g_cnt = k_dim / 32;
+            let use_w6 = matches!(
+                crate::nemochonk::config::NemoChonkSpeedProfile::from_opts(),
+                crate::nemochonk::config::NemoChonkSpeedProfile::Exact
+            );
+            let rho_seg = k.dev.alloc_zeros::<u16>(ntiles * 16 * 4)?;
+            let inv_d = k.dev.alloc_zeros::<f32>(k_dim)?;
+            let (w4_buf, gs_row) = if use_w6 {
+                let w6_buf = k.dev.alloc_zeros::<u8>(ntiles * g_cnt * 416)?;
+                let gs_dummy = k.dev.alloc_zeros::<f32>(1)?;
+                k.w6cert_build(
+                    &model.output,
+                    dp(&model.norm),
+                    dp(&w6_buf),
+                    dp(&rho_seg),
+                    dp(&inv_d),
+                )?;
+                (w6_buf, gs_dummy)
+            } else {
+                let w4_buf = k.dev.alloc_zeros::<u8>(ntiles * g_cnt * 288)?;
+                let gs_row = k.dev.alloc_zeros::<f32>(ntiles * 16)?;
+                k.w4cert_build(
+                    &model.output,
+                    dp(&model.norm),
+                    dp(&w4_buf),
+                    dp(&gs_row),
+                    dp(&rho_seg),
+                    dp(&inv_d),
+                )?;
+                (w4_buf, gs_row)
+            };
+            k.sync()?;
+            self.w4_cert = Some(NemoChonkW4CertDev {
+                w4_buf,
+                gs_row,
+                rho_seg,
+                inv_d,
+                ntiles,
+                k: k_dim,
+                n_valid,
+                is_w6: use_w6,
+            });
+        }
+        // 2. Keep legacy `Bf12` segment-norm table for standalone greedy fallback / parity tests
         let crate::nemochonk::gpu::weights::NemoChonkDenseDev::Bf12 {
             buf,
             esc_off,

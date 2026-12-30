@@ -220,20 +220,19 @@ pub(crate) fn run_server(args: &[String]) {
     // NAIVE S5 + Phase 4 BlobTier: TP >= 2 uses RDMA head; TP=1 serves via `run_single` (with EXL3 expert tiering).
     if gb10_inference::naive::config::NaiveConfig::is_naive_dir(&model_path) {
         refuse_bitwise_family("naive");
-        match parse_tp_world(args) {
-            Some(w) if w >= 2 => { run_naive_tp_head(args, &model_path, "serve"); return; }
-            _ => {
-                if let Err(e) = gb10_inference::naive::serve::run_single(args, &model_path) {
-                    gb10_inference::boot_report::error(&format!("naive serve: {e:#}"));
-                    gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
-                }
-                return;
-            }
+        if parse_tp_cluster_world(args).is_some() {
+            run_naive_tp_head(args, &model_path, "serve");
+            return;
         }
+        if let Err(e) = gb10_inference::naive::serve::run_single(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("naive serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
     }
     if gb10_inference::exl3_serve::is_exl3_pack(&model_path) {
         // TP-D: --server --tp 2 on an EXL3 pack = the TP=2 served head (rank 0; node = --node)
-        if parse_tp_world(args).map_or(false, |w| w >= 2) {
+        if parse_tp_cluster_world(args).is_some() {
             run_exl3_tp_serve_head(args, &model_path);
             return;
         }
@@ -282,8 +281,11 @@ pub(crate) fn run_server(args: &[String]) {
     // TP serving (TP item A): sync the model + config to ONE --node, bring up the RDMA link, and
     // run this same server with its BatchScheduler in SPMD lockstep with the node's mirror.
     // `--tp [N]` is the single authority for the rank count (bare --tp = 2; absent = no TP run).
-    let tp_world: Option<u32> = parse_tp_world(args);
+    let tp_world: Option<u32> = parse_tp_cluster_world(args);
     let tp = tp_world.is_some();
+    if !tp && parse_tp_world(args) == Some(1) && parse_arg(args, "--nodes").is_some() {
+        gb10_inference::boot_report::notice("--tp 1: single-GPU serving ignores --nodes");
+    }
     // S9F (TP-DF2 leg): set [df2-tp] BEFORE the model load — the shard-at-load path's Q4
     // assembly reads it in the worker (the round's full-lm_head capture); attach_tp's
     // tp_shard_weights reads it later for the non-shard-at-load path. The node installs the

@@ -143,7 +143,7 @@ impl TierMgr {
         };
 
         let pack_choice = crate::opts::var(crate::opt!("prefill-pack"))
-            .unwrap_or_else(|_| "off".to_string())
+            .unwrap_or_else(|_| "on".to_string())
             .to_ascii_lowercase();
         let pack_on = matches!(pack_choice.as_str(), "on" | "1" | "true");
         let wait_choice = crate::opts::var(crate::opt!("prefill-pack-wait"))
@@ -497,9 +497,9 @@ impl TierMgr {
             crate::uma_mem::trim(dev);
         }
 
-        let floor = crate::memwatch::watchdog_floor_bytes();
-        if crate::memwatch::is_integrated_uma() && floor > 0 {
-            let need = floor.saturating_add(3u64 << 30).saturating_add(est_bytes);
+        let floor_target = crate::prefix_pool::uma_effective_floor_bytes_for_margin(3u64 << 30);
+        if crate::memwatch::is_integrated_uma() && floor_target > 0 {
+            let need = floor_target.saturating_add(est_bytes);
             if crate::memwatch::mem_available_bytes().is_some_and(|av| av < need) {
                 crate::uma_mem::trim(dev);
                 if crate::memwatch::mem_available_bytes().is_some_and(|av2| av2 < need) {

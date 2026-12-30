@@ -2107,6 +2107,9 @@ fn verify_extent_xxh64(layer_id: usize, ext: ExpertExtent, ptr: *const u8, len: 
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     for mi in 0..ext.n_mats as usize {
         let m = ext.mats[mi];
+        if m.skip_xxh64 {
+            continue;
+        }
         let b0 = m.buf_byte_off as usize;
         let b1 = b0 + m.byte_len as usize;
         ensure!(
@@ -2167,6 +2170,7 @@ mod tests {
             su_off: 0,
             sv_off: 0,
             weight_xxh64: 0,
+            skip_xxh64: false,
         };
         let ext3 = ExpertExtent {
             file_idx: 0,

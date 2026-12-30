@@ -563,6 +563,353 @@ extern "C" __global__ __launch_bounds__(128) void glm53_kda_o_norm_sigmoid(
     o[idx] = __float2bfloat16_rn(normed * sig);
 }
 
+// 4. Wave-B2 3-in-1 Fused KDA (`conv1d_silu_qkv` + `recurrent[_journal]` + `o_norm_sigmoid`)!
+//    1 CTA per head `h` (`grid.x = H_local`), `block = 512` (`4` groups of `128` columns),
+//    `65,536 B` dynamic SMEM holds `s_tile[128][128]` with 0 bank conflicts + 0 DRAM roundtrips for
+//    `oq/ok/ov/out` intermediates! Exact 0-ULP bit-for-bit identical to the 3-kernel reference path.
+struct __align__(16) Glm53KdaBatchSlot {
+    uint64_t xq;
+    uint64_t xk;
+    uint64_t xv;
+    uint64_t fb;
+    uint64_t gb;
+    uint64_t beta;
+    uint64_t sq_st;
+    uint64_t sk_st;
+    uint64_t sv_st;
+    uint64_t rec_s;
+    uint64_t out;
+    uint64_t snap_q;
+    uint64_t snap_k;
+    uint64_t snap_v;
+    uint64_t j_sk;
+    uint64_t j_sg;
+    uint64_t j_delta;
+    int32_t  m_rows;
+    int32_t  use_journal;
+};
+
+__device__ __forceinline__ void glm53_kda_conv_rec_onorm_impl(
+        const __nv_bfloat16* __restrict__ xq,
+        const __nv_bfloat16* __restrict__ xk,
+        const __nv_bfloat16* __restrict__ xv,
+        const __nv_bfloat16* __restrict__ raw_f,
+        const __nv_bfloat16* __restrict__ g_gate,
+        const __nv_bfloat16* __restrict__ raw_beta,
+        const float* __restrict__ wq,
+        const float* __restrict__ wk,
+        const float* __restrict__ wv,
+        const float* __restrict__ A_log,
+        const float* __restrict__ dt_bias,
+        const float* __restrict__ o_norm_w,
+        __nv_bfloat16* __restrict__ sq_st,
+        __nv_bfloat16* __restrict__ sk_st,
+        __nv_bfloat16* __restrict__ sv_st,
+        float* __restrict__ state,
+        __nv_bfloat16* __restrict__ out,
+        __nv_bfloat16* __restrict__ snap_q,
+        __nv_bfloat16* __restrict__ snap_k,
+        __nv_bfloat16* __restrict__ snap_v,
+        float* __restrict__ j_sk,
+        float* __restrict__ j_sg,
+        float* __restrict__ j_delta,
+        const int* __restrict__ j_len_ptr,
+        int M, int H_local, int h,
+        float gate_lower_bound, float o_norm_eps, bool use_journal) {
+    extern __shared__ float s_tile[]; // [128 * 128] = 65,536 B
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+    __shared__ float sg[128];
+    __shared__ float sv[128];
+    __shared__ float s_delta[128];
+    __shared__ float s_red[4][128];
+    __shared__ float s_qnorm[4];
+    __shared__ float s_knorm[4];
+
+    const int tid = (int)threadIdx.x; // 0..511
+    const int w   = tid >> 7;         // 0..3 (row group of 32)
+    const int col = tid & 127;        // 0..127
+    const size_t C = (size_t)H_local * 128;
+    const size_t c = (size_t)h * 128 + (size_t)col;
+
+    float* S = state + (size_t)h * 16384;
+    #pragma unroll 4
+    for (int dk = w; dk < 128; dk += 4) {
+        s_tile[(size_t)dk * 128 + col] = S[(size_t)dk * 128 + col];
+    }
+
+    const float a_exp = expf(A_log[h]);
+    const float q_scale = 0.08838834764831845f; // 128^-0.5
+    const int j_len = (use_journal && j_len_ptr != nullptr) ? j_len_ptr[0] : 0;
+
+    float wq0 = 0.f, wq1 = 0.f, wq2 = 0.f, wq3 = 0.f;
+    float wk0 = 0.f, wk1 = 0.f, wk2 = 0.f, wk3 = 0.f;
+    float wv0 = 0.f, wv1 = 0.f, wv2 = 0.f, wv3 = 0.f;
+    float qs0 = 0.f, qs1 = 0.f, qs2 = 0.f;
+    float ks0 = 0.f, ks1 = 0.f, ks2 = 0.f;
+    float vs0 = 0.f, vs1 = 0.f, vs2 = 0.f;
+    float dt_b = 0.f, onw = 1.0f;
+
+    if (w == 0) {
+        wq0 = wq[c * 4 + 0]; wq1 = wq[c * 4 + 1]; wq2 = wq[c * 4 + 2]; wq3 = wq[c * 4 + 3];
+        wk0 = wk[c * 4 + 0]; wk1 = wk[c * 4 + 1]; wk2 = wk[c * 4 + 2]; wk3 = wk[c * 4 + 3];
+        wv0 = wv[c * 4 + 0]; wv1 = wv[c * 4 + 1]; wv2 = wv[c * 4 + 2]; wv3 = wv[c * 4 + 3];
+        qs0 = __bfloat162float(sq_st[0 * C + c]);
+        qs1 = __bfloat162float(sq_st[1 * C + c]);
+        qs2 = __bfloat162float(sq_st[2 * C + c]);
+        ks0 = __bfloat162float(sk_st[0 * C + c]);
+        ks1 = __bfloat162float(sk_st[1 * C + c]);
+        ks2 = __bfloat162float(sk_st[2 * C + c]);
+        vs0 = __bfloat162float(sv_st[0 * C + c]);
+        vs1 = __bfloat162float(sv_st[1 * C + c]);
+        vs2 = __bfloat162float(sv_st[2 * C + c]);
+        dt_b = dt_bias[c];
+        onw = o_norm_w[col];
+    }
+    __syncthreads();
+
+    if (use_journal) {
+        for (int j = 0; j < j_len; ++j) {
+            const size_t joff = (size_t)j * C + (size_t)h * 128;
+            if (w == 0) {
+                sk[col] = j_sk[joff + col];
+                sg[col] = j_sg[joff + col];
+                s_delta[col] = j_delta[joff + col];
+            }
+            __syncthreads();
+            const float delta = s_delta[col];
+            #pragma unroll 4
+            for (int dk = w; dk < 128; dk += 4) {
+                const float s_dec = s_tile[(size_t)dk * 128 + col] * sg[dk];
+                s_tile[(size_t)dk * 128 + col] = fmaf(sk[dk], delta, s_dec);
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int t = 0; t < M; ++t) {
+        const size_t base = (size_t)t * C + (size_t)h * 128;
+        const size_t joff = (size_t)(j_len + t) * C + (size_t)h * 128;
+        float qv_f = 0.f, kv_f = 0.f;
+
+        if (w == 0) {
+            const float q_cur = __bfloat162float(xq[base + col]);
+            const float k_cur = __bfloat162float(xk[base + col]);
+            const float v_cur = __bfloat162float(xv[base + col]);
+            const float qy = fmaf(qs0, wq0, fmaf(qs1, wq1, fmaf(qs2, wq2, q_cur * wq3)));
+            const float ky = fmaf(ks0, wk0, fmaf(ks1, wk1, fmaf(ks2, wk2, k_cur * wk3)));
+            const float vy = fmaf(vs0, wv0, fmaf(vs1, wv1, fmaf(vs2, wv2, v_cur * wv3)));
+            // Match separate conv1d_silu_qkv BF16 store + reload rounding bit-for-bit (`0` ULP)!
+            qv_f = __bfloat162float(__float2bfloat16_rn(qy / (1.0f + expf(-qy))));
+            kv_f = __bfloat162float(__float2bfloat16_rn(ky / (1.0f + expf(-ky))));
+            const float vv_f = __bfloat162float(__float2bfloat16_rn(vy / (1.0f + expf(-vy))));
+
+            qs0 = qs1; qs1 = qs2; qs2 = q_cur;
+            ks0 = ks1; ks1 = ks2; ks2 = k_cur;
+            vs0 = vs1; vs1 = vs2; vs2 = v_cur;
+            if (t + 1 < M) {
+                if (snap_q != nullptr) {
+                    const size_t sc_off = (size_t)t * 3 * C + c;
+                    snap_q[0 * C + sc_off] = __float2bfloat16_rn(qs0);
+                    snap_q[1 * C + sc_off] = __float2bfloat16_rn(qs1);
+                    snap_q[2 * C + sc_off] = __float2bfloat16_rn(qs2);
+                }
+                if (snap_k != nullptr) {
+                    const size_t sc_off = (size_t)t * 3 * C + c;
+                    snap_k[0 * C + sc_off] = __float2bfloat16_rn(ks0);
+                    snap_k[1 * C + sc_off] = __float2bfloat16_rn(ks1);
+                    snap_k[2 * C + sc_off] = __float2bfloat16_rn(ks2);
+                }
+                if (snap_v != nullptr) {
+                    const size_t sc_off = (size_t)t * 3 * C + c;
+                    snap_v[0 * C + sc_off] = __float2bfloat16_rn(vs0);
+                    snap_v[1 * C + sc_off] = __float2bfloat16_rn(vs1);
+                    snap_v[2 * C + sc_off] = __float2bfloat16_rn(vs2);
+                }
+            }
+
+            const float fv = __bfloat162float(raw_f[base + col]) + dt_b;
+            float g_val;
+            if (gate_lower_bound < 0.0f) {
+                g_val = gate_lower_bound / (1.0f + expf(-a_exp * fv));
+            } else {
+                const float sp = (fv > 20.0f) ? fv : log1pf(expf(fv));
+                g_val = -a_exp * sp;
+            }
+            sg[col] = expf(g_val);
+            sv[col] = vv_f;
+
+            const float q2 = glm53_warp_sum(qv_f * qv_f);
+            const float k2 = glm53_warp_sum(kv_f * kv_f);
+            if ((col & 31) == 0) {
+                s_qnorm[col >> 5] = q2;
+                s_knorm[col >> 5] = k2;
+            }
+        }
+        __syncthreads();
+
+        if (w == 0) {
+            // Exact XOR-butterfly order of `glm53_warp_sum` across 4 warps: (0+2) + (1+3)
+            const float qt = (s_qnorm[0] + s_qnorm[2]) + (s_qnorm[1] + s_qnorm[3]);
+            const float kt = (s_knorm[0] + s_knorm[2]) + (s_knorm[1] + s_knorm[3]);
+            const float q_inv = rsqrtf(qt + 1e-6f) * q_scale;
+            const float k_inv = rsqrtf(kt + 1e-6f);
+            sq[col] = qv_f * q_inv;
+            sk[col] = kv_f * k_inv;
+        }
+        __syncthreads();
+
+        float vhat_p = 0.0f;
+        #pragma unroll 4
+        for (int dk = w; dk < 128; dk += 4) {
+            const float s_dec = s_tile[(size_t)dk * 128 + col] * sg[dk];
+            s_tile[(size_t)dk * 128 + col] = s_dec;
+            vhat_p = fmaf(s_dec, sk[dk], vhat_p);
+        }
+        s_red[w][col] = vhat_p;
+        __syncthreads();
+
+        if (w == 0) {
+            const float beta = 1.0f / (1.0f + expf(-__bfloat162float(raw_beta[(size_t)t * H_local + h])));
+            const float v_hat = (s_red[0][col] + s_red[1][col]) + (s_red[2][col] + s_red[3][col]);
+            const float d_val = beta * (sv[col] - v_hat);
+            s_delta[col] = d_val;
+            if (use_journal) {
+                j_sk[joff + col] = sk[col];
+                j_sg[joff + col] = sg[col];
+                j_delta[joff + col] = d_val;
+            }
+        }
+        __syncthreads();
+
+        const float delta = s_delta[col];
+        float o_p = 0.0f;
+        #pragma unroll 4
+        for (int dk = w; dk < 128; dk += 4) {
+            const float s_new = fmaf(sk[dk], delta, s_tile[(size_t)dk * 128 + col]);
+            s_tile[(size_t)dk * 128 + col] = s_new;
+            o_p = fmaf(s_new, sq[dk], o_p);
+        }
+        s_red[w][col] = o_p;
+        __syncthreads();
+
+        if (w == 0) {
+            const float o_val = (s_red[0][col] + s_red[1][col]) + (s_red[2][col] + s_red[3][col]);
+            const float ov = __bfloat162float(__float2bfloat16_rn(o_val));
+            s_red[0][col] = ov;
+            const float w2 = glm53_warp_sum(ov * ov);
+            if ((col & 31) == 0) s_qnorm[col >> 5] = w2;
+        }
+        __syncthreads();
+
+        if (w == 0) {
+            const float tot = (s_qnorm[0] + s_qnorm[2]) + (s_qnorm[1] + s_qnorm[3]);
+            const float inv = rsqrtf(tot * (1.0f / 128.0f) + o_norm_eps);
+            const float normed = s_red[0][col] * inv * onw;
+            const float sig = 1.0f / (1.0f + expf(-__bfloat162float(g_gate[base + col])));
+            out[base + col] = __float2bfloat16_rn(normed * sig);
+        }
+        __syncthreads();
+    }
+
+    if (w == 0) {
+        sq_st[0 * C + c] = __float2bfloat16_rn(qs0);
+        sq_st[1 * C + c] = __float2bfloat16_rn(qs1);
+        sq_st[2 * C + c] = __float2bfloat16_rn(qs2);
+        sk_st[0 * C + c] = __float2bfloat16_rn(ks0);
+        sk_st[1 * C + c] = __float2bfloat16_rn(ks1);
+        sk_st[2 * C + c] = __float2bfloat16_rn(ks2);
+        sv_st[0 * C + c] = __float2bfloat16_rn(vs0);
+        sv_st[1 * C + c] = __float2bfloat16_rn(vs1);
+        sv_st[2 * C + c] = __float2bfloat16_rn(vs2);
+    }
+    if (!use_journal) {
+        #pragma unroll 4
+        for (int dk = w; dk < 128; dk += 4) {
+            S[(size_t)dk * 128 + col] = s_tile[(size_t)dk * 128 + col];
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512) void glm53_kda_conv_rec_fused(
+        const __nv_bfloat16* __restrict__ xq,
+        const __nv_bfloat16* __restrict__ xk,
+        const __nv_bfloat16* __restrict__ xv,
+        const __nv_bfloat16* __restrict__ raw_f,
+        const __nv_bfloat16* __restrict__ g_gate,
+        const __nv_bfloat16* __restrict__ raw_beta,
+        const float* __restrict__ wq,
+        const float* __restrict__ wk,
+        const float* __restrict__ wv,
+        const float* __restrict__ A_log,
+        const float* __restrict__ dt_bias,
+        const float* __restrict__ o_norm_w,
+        __nv_bfloat16* __restrict__ sq_st,
+        __nv_bfloat16* __restrict__ sk_st,
+        __nv_bfloat16* __restrict__ sv_st,
+        float* __restrict__ state,
+        __nv_bfloat16* __restrict__ out,
+        __nv_bfloat16* __restrict__ snap_q,
+        __nv_bfloat16* __restrict__ snap_k,
+        __nv_bfloat16* __restrict__ snap_v,
+        float* __restrict__ j_sk,
+        float* __restrict__ j_sg,
+        float* __restrict__ j_delta,
+        const int* __restrict__ j_len_ptr,
+        int M, int H_local,
+        float gate_lower_bound, float o_norm_eps, int use_journal) {
+    GLM53_PDL_ENTRY();
+    const int h = (int)blockIdx.x;
+    if (h >= H_local) return;
+    glm53_kda_conv_rec_onorm_impl(
+        xq, xk, xv, raw_f, g_gate, raw_beta, wq, wk, wv, A_log, dt_bias, o_norm_w,
+        sq_st, sk_st, sv_st, state, out, snap_q, snap_k, snap_v,
+        j_sk, j_sg, j_delta, j_len_ptr, M, H_local, h,
+        gate_lower_bound, o_norm_eps, use_journal != 0
+    );
+}
+
+extern "C" __global__ __launch_bounds__(512) void glm53_kda_batch_fused(
+        const Glm53KdaBatchSlot* __restrict__ slots,
+        const float* __restrict__ wq,
+        const float* __restrict__ wk,
+        const float* __restrict__ wv,
+        const float* __restrict__ A_log,
+        const float* __restrict__ dt_bias,
+        const float* __restrict__ o_norm_w,
+        const int* __restrict__ j_len_ptr,
+        int n_slots, int H_local,
+        float gate_lower_bound, float o_norm_eps) {
+    GLM53_PDL_ENTRY();
+    const int h = (int)blockIdx.x;
+    const int s = (int)blockIdx.y;
+    if (h >= H_local || s >= n_slots) return;
+    const Glm53KdaBatchSlot sl = slots[s];
+    glm53_kda_conv_rec_onorm_impl(
+        reinterpret_cast<const __nv_bfloat16*>(sl.xq),
+        reinterpret_cast<const __nv_bfloat16*>(sl.xk),
+        reinterpret_cast<const __nv_bfloat16*>(sl.xv),
+        reinterpret_cast<const __nv_bfloat16*>(sl.fb),
+        reinterpret_cast<const __nv_bfloat16*>(sl.gb),
+        reinterpret_cast<const __nv_bfloat16*>(sl.beta),
+        wq, wk, wv, A_log, dt_bias, o_norm_w,
+        reinterpret_cast<__nv_bfloat16*>(sl.sq_st),
+        reinterpret_cast<__nv_bfloat16*>(sl.sk_st),
+        reinterpret_cast<__nv_bfloat16*>(sl.sv_st),
+        reinterpret_cast<float*>(sl.rec_s),
+        reinterpret_cast<__nv_bfloat16*>(sl.out),
+        reinterpret_cast<__nv_bfloat16*>(sl.snap_q),
+        reinterpret_cast<__nv_bfloat16*>(sl.snap_k),
+        reinterpret_cast<__nv_bfloat16*>(sl.snap_v),
+        reinterpret_cast<float*>(sl.j_sk),
+        reinterpret_cast<float*>(sl.j_sg),
+        reinterpret_cast<float*>(sl.j_delta),
+        j_len_ptr,
+        sl.m_rows, H_local, h,
+        gate_lower_bound, o_norm_eps, sl.use_journal != 0
+    );
+}
+
 // =============================================================================
 // Wave W3: Sub-Block Shifted-Exponent Chunkwise Split-FP16 WY Tensor-Core KDA
 //   - C = 64 chunk size, B_sub = 16 sub-block shifted-exponent (rel_L2 <= 1e-5)

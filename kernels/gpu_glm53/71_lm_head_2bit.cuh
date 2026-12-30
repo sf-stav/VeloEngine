@@ -98,21 +98,34 @@ extern "C" __global__ __launch_bounds__(128, 4) void glm53_drafter_lm_head_2bit_
     }
 }
 
-// Single-Pass Strided Top-512 Shortlist Extractor (256 threads x top-2 in registers = 512 cands/row).
-// grid: (M, 1, 1), block: 256
-extern "C" __global__ __launch_bounds__(256) void glm53_drafter_shortlist_512(
-        const __nv_bfloat16* __restrict__ logits_2bit, // [M, N]
-        int* __restrict__ shortlist_ids,               // [M, 512]
+// Single-Pass Strided Top-512 Shortlist Extractor with optional DynOOV-64 tail injection.
+// When `oov_rows != nullptr && oov_rows[0] >= 0`, `224` threads scan ALL `0..N` vocab (`0` blindspots)
+// into `[0..448)`, while threads `224..255` inject up to `64` unique local OOV rows into `[448..512)`.
+// Deduplication across `[0..512)` happens automatically in `glm53_drafter_topk_shortlist`.
+__device__ __forceinline__ void glm53_drafter_shortlist_512_body(
+        const __nv_bfloat16* __restrict__ logits_2bit,
+        int* __restrict__ shortlist_ids,
+        const int* __restrict__ oov_rows,
         int M, int N) {
-    GLM53_PDL_ENTRY();
     const int r = (int)blockIdx.x;
     if (r >= M) return;
     const int tid = (int)threadIdx.x;
-    const __nv_bfloat16* row = logits_2bit + (size_t)r * (size_t)N;
+    const bool has_oov = (oov_rows != nullptr) && (__ldg(&oov_rows[0]) >= 0);
 
+    if (has_oov && tid >= 224) {
+        const int k0 = (tid - 224) * 2;
+        const int id0 = __ldg(&oov_rows[k0 + 0]);
+        const int id1 = __ldg(&oov_rows[k0 + 1]);
+        shortlist_ids[(size_t)r * 512 + 448 + k0 + 0] = (id0 >= 0 && id0 < N) ? id0 : -1;
+        shortlist_ids[(size_t)r * 512 + 448 + k0 + 1] = (id1 >= 0 && id1 < N) ? id1 : -1;
+        return;
+    }
+
+    const int stride = has_oov ? 224 : 256;
+    const __nv_bfloat16* row = logits_2bit + (size_t)r * (size_t)N;
     float v0 = -1e30f, v1 = -1e30f;
     int i0 = -1, i1 = -1;
-    for (int idx = tid; idx < N; idx += 256) {
+    for (int idx = tid; idx < N; idx += stride) {
         const float v = __bfloat162float(__ldg(&row[idx]));
         if (v > v0) {
             v1 = v0; i1 = i0;
@@ -123,6 +136,25 @@ extern "C" __global__ __launch_bounds__(256) void glm53_drafter_shortlist_512(
     }
     shortlist_ids[(size_t)r * 512 + tid * 2 + 0] = i0;
     shortlist_ids[(size_t)r * 512 + tid * 2 + 1] = i1;
+}
+
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_drafter_shortlist_512(
+        const __nv_bfloat16* __restrict__ logits_2bit, // [M, N]
+        int* __restrict__ shortlist_ids,               // [M, 512]
+        int M, int N) {
+    GLM53_PDL_ENTRY();
+    glm53_drafter_shortlist_512_body(logits_2bit, shortlist_ids, nullptr, M, N);
+}
+
+// grid: (M, 1, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void glm53_drafter_shortlist_512_oov(
+        const __nv_bfloat16* __restrict__ logits_2bit, // [M, N]
+        int* __restrict__ shortlist_ids,               // [M, 512]
+        const int* __restrict__ oov_rows,              // [64] local shard IDs (-1 padded)
+        int M, int N) {
+    GLM53_PDL_ENTRY();
+    glm53_drafter_shortlist_512_body(logits_2bit, shortlist_ids, oov_rows, M, N);
 }
 
 // Helper: exact dot of 8 packed FP16 values (`4 x half2` scaled by `sc_h2`) with 8 BF16 activations.

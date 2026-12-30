@@ -324,6 +324,17 @@ impl DrafterConfig {
         }
     }
 
+    pub fn apply_runtime_block_size(&mut self, block_sz: usize) -> Result<()> {
+        ensure!(
+            (2..=16).contains(&block_sz),
+            "glm53 drafter --df2-block {block_sz} out of 2..=16"
+        );
+        if self.kind == DrafterKind::DFlash2 {
+            self.block_size = block_sz;
+        }
+        Ok(())
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "{}({}L H={} {}Q/{}KV hd={} block={}->{} drafts taps={:?} causal={} r={} topk={})",

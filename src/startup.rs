@@ -232,12 +232,21 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
                                     nc.max_position_embeddings
                                 ),
                             );
+                            let nc_prof = crate::nemochonk::config::NemoChonkSpeedProfile::from_args(args)
+                                .unwrap_or(crate::nemochonk::config::NemoChonkSpeedProfile::Exact);
+                            let nc_dense_lbl = val(args, "--dense-dtype").map(str::to_string).unwrap_or_else(|| {
+                                match nc_prof {
+                                    crate::nemochonk::config::NemoChonkSpeedProfile::Exact => "bf12 (default)".to_string(),
+                                    crate::nemochonk::config::NemoChonkSpeedProfile::Balanced => "balanced (WHT16-NVFP4 + MXFP8)".to_string(),
+                                    crate::nemochonk::config::NemoChonkSpeedProfile::Max => "balanced/max (WHT16-NVFP4 + MXFP8)".to_string(),
+                                }
+                            });
                             row(
                                 "weights",
                                 format!(
                                     "{} experts + {} dense{}",
                                     nc.pack_kind.as_str(),
-                                    val(args, "--dense-dtype").unwrap_or("bf12 (default)"),
+                                    nc_dense_lbl,
                                     if nc.mtp.is_some() { " + bundled MTP(depth=3)" } else { "" }
                                 ),
                             );
@@ -305,7 +314,13 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
         } else if isk31 {
             "nvfp4-mla (NVFP4 NoPE MLA + INT8 indexer)"
         } else if isnc {
-            "fp8 (per-128-group E4M3 DSA + FP32 GDP)"
+            let nc_prof = crate::nemochonk::config::NemoChonkSpeedProfile::from_args(args)
+                .unwrap_or(crate::nemochonk::config::NemoChonkSpeedProfile::Exact);
+            if nc_prof.gdp_state_fp16_from_args(args) {
+                "fp8 (per-128-group E4M3 DSA + FP16 RNE GDP)"
+            } else {
+                "fp8 (per-128-group E4M3 DSA + FP32 GDP)"
+            }
         } else {
             "per model"
         })));

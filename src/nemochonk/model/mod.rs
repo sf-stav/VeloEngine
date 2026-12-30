@@ -17,7 +17,7 @@ use crate::nemochonk::gpu::weights::{
 };
 use crate::nemochonk::gpu::{
     dp, dsa_dynamic_splits, NcMxDownArgs, NcMxDownColArgs, NcMxPlanWArgs, NcMxUpArgs,
-    NcMxUpBf16Args, NcMxUpBpArgs, NcMxWideArgs, NcTfq5DownArgs, NcTfq5PrepUpXArgs,
+    NcMxUpBf16Args, NcMxUpBpArgs, NcMxWideArgs, NcMxWideColArgs, NcTfq5DownArgs, NcTfq5PrepUpXArgs,
     NcTfq5UpArgs, NcTfq5WideArgs, NemoChonkKernels, NC_MAX_VERIFY, NC_MX_TT,
 };
 use crate::nemochonk::model::scratch::{
@@ -166,6 +166,64 @@ fn emit_df2_final_tap(
     Ok(())
 }
 
+/// Canonical 3-tap residual MTP tap capture at pre-mixer `tap0` (slot 0) and `tap1` (slot 1)
+/// from `model.cfg.mtp3t_tap_blocks()` (`(3, 21)` on Nano-95B, `(3, 27)` on Flash-422B).
+#[inline]
+fn emit_mtp3t_pre_mixer_tap(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    sc: &NemoChonkScratch,
+    block_idx: usize,
+    m: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<()> {
+    if !model.has_mtp_3tap() && sc.mtp3t_taps.is_none() {
+        return Ok(());
+    }
+    let (t0_blk, t1_blk) = model.cfg.mtp3t_tap_blocks();
+    let tap_slot = if block_idx == t0_blk {
+        0usize
+    } else if block_idx == t1_blk {
+        1usize
+    } else {
+        return Ok(());
+    };
+    if let Some(ref taps) = sc.mtp3t_taps {
+        k.mtp3t_pack_unit_rmsnorm(dp(&sc.x_attn), dp(taps), m, dim, tap_slot, eps)?;
+    }
+    Ok(())
+}
+
+/// Complete 3-tap residual MTP fusion for `[row_off .. row_off + row_cnt)`:
+/// `mtp_h_fused = h_final + fc_3tap(concat(t0, t1, unit_rmsnorm(h_final)))`.
+#[inline]
+fn emit_mtp3t_final_and_fuse(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    sc: &NemoChonkScratch,
+    row_off: usize,
+    row_cnt: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<()> {
+    let Some(ref mtp) = model.mtp else { return Ok(()); };
+    let Some(ref fc3) = mtp.fc_3tap else { return Ok(()); };
+    let (Some(ref taps), Some(ref hf)) = (&sc.mtp3t_taps, &sc.mtp_h_fused) else {
+        return Ok(());
+    };
+    if row_cnt == 0 {
+        return Ok(());
+    }
+    let h_src = dp(&sc.h_final) + (row_off * dim * 2) as u64;
+    let tap_ptr = dp(taps) + (row_off * 3 * dim * 2) as u64;
+    let hf_dst = dp(hf) + (row_off * dim * 2) as u64;
+    k.mtp3t_pack_unit_rmsnorm(h_src, tap_ptr, row_cnt, dim, 2, eps)?;
+    k.dense_gemm(fc3, tap_ptr, hf_dst, row_cnt, 3 * dim)?;
+    k.bf16_add_inplace(hf_dst, h_src, row_cnt * dim)?;
+    Ok(())
+}
+
 /// Key for single-slot and multi-lane CUDA graphs (`GraphCache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NcGraphKey {
@@ -187,6 +245,7 @@ pub enum NcGraphKey {
         use_sparse_idx: bool,
         logits_rows: usize,
         df2_taps: u8,
+        w4_cert: u8,
     },
     BatchedTrunk {
         m_tot: usize,
@@ -198,6 +257,7 @@ pub enum NcGraphKey {
         shared_prefix: usize,
         df2_taps: u8,
         cs_argmax: bool,
+        w4_cert: u8,
     },
     BatchedMtp {
         batch_b: usize,
@@ -453,6 +513,8 @@ fn run_gdp_mixer_opt_tree(
     };
     let raw_a_ptr = dp(&sc.gdp_ab);
     let raw_b_ptr = dp(&sc.gdp_ab) + (hn * 2) as u64;
+    let z_ptr = dp(&sc.gdp_qkvz) + (hn * 704 * 2) as u64;
+    let mut fused_gate_norm_done = false;
     if tree_mode {
         k.gdp_recurrent_tree(
             dp(&sc.gdp_q),
@@ -476,6 +538,70 @@ fn run_gdp_mixer_opt_tree(
             dp(&sc.tree_save_mask),
             dp(&sc.tree_s_buf),
         )?;
+    } else if !record_journal && m >= 256 && NemoChonkKernels::global_prefill_quant() {
+        // L2-resident 3-Stage All-48-SM Parallel UT/WY GDP Prefill + Fused Mamba-2 Gate+Norm!
+        // `n_ch_sub = 16` for `hn <= 24` (`11.5 MiB` live Stage 1->2, `10.6 MiB` live Stage 2->3 — 100% L2-resident on 24 MiB L2!),
+        // `8` for `hn > 24` (e.g., Flash-422B TP=1).
+        let n_ch_sub = if hn > 24 { 8 } else { crate::nemochonk::model::scratch::NC_UT_CHUNKS };
+        let sub_max = n_ch_sub * 16;
+        let mut t_sub0 = 0usize;
+        while t_sub0 < m {
+            let m_sub = (m - t_sub0).min(sub_max);
+            k.gdp_ut_prep(
+                dp(&sc.gdp_q),
+                dp(&sc.gdp_k),
+                dp(&sc.gdp_v),
+                raw_a_ptr,
+                raw_b_ptr,
+                dp(&gdp.a_log),
+                dp(&gdp.dt_bias),
+                dp(&sc.gdp_ut_w),
+                dp(&sc.gdp_ut_u),
+                dp(&sc.gdp_ut_kt),
+                dp(&sc.gdp_ut_p),
+                dp(&sc.gdp_ut_qd),
+                dp(&sc.gdp_ut_exp_end),
+                t_sub0,
+                m_sub,
+                hn,
+                n_ch_sub,
+                model.cfg.gdp.decay_lower_bound,
+                ab_stride,
+                ab_stride,
+            )?;
+            k.gdp_ut_scan(
+                dp(&sc.gdp_ut_w),
+                dp(&sc.gdp_ut_u),
+                dp(&sc.gdp_ut_kt),
+                dp(&sc.gdp_ut_exp_end),
+                dp(&sc.gdp_ut_s_hist),
+                dp(&sc.gdp_ut_delta),
+                state.gdp_state_ptr(gdp_idx),
+                t_sub0,
+                m_sub,
+                hn,
+                n_ch_sub,
+                0,
+                0,
+            )?;
+            k.gdp_ut_out_gate_norm(
+                dp(&sc.gdp_ut_qd),
+                dp(&sc.gdp_ut_p),
+                dp(&sc.gdp_ut_s_hist),
+                dp(&sc.gdp_ut_delta),
+                z_ptr,
+                dp(&gdp.o_norm),
+                dp(&sc.gdp_o_norm),
+                t_sub0,
+                m_sub,
+                hn,
+                n_ch_sub,
+                model.cfg.norm_eps,
+                qkvz_stride,
+            )?;
+            t_sub0 += m_sub;
+        }
+        fused_gate_norm_done = true;
     } else if !record_journal && m >= 16 {
         // ST-ATTN-043 / ST-ATTN-065 Tensor-Core Chunked WY/UT Rank-3 Householder Prefill (`M >= 16`)!
         k.gdp_prefill_wy_tc(
@@ -537,17 +663,18 @@ fn run_gdp_mixer_opt_tree(
         )?;
     }
 
-    let z_ptr = dp(&sc.gdp_qkvz) + (hn * 704 * 2) as u64;
-    k.gdp_mamba2_gate_norm(
-        dp(&sc.gdp_o),
-        z_ptr,
-        dp(&gdp.o_norm),
-        dp(&sc.gdp_o_norm),
-        m,
-        hn,
-        model.cfg.norm_eps,
-        qkvz_stride,
-    )?;
+    if !fused_gate_norm_done {
+        k.gdp_mamba2_gate_norm(
+            dp(&sc.gdp_o),
+            z_ptr,
+            dp(&gdp.o_norm),
+            dp(&sc.gdp_o_norm),
+            m,
+            hn,
+            model.cfg.norm_eps,
+            qkvz_stride,
+        )?;
+    }
     if u_attn_f32 {
         k.dense_gemm_f32(&gdp.wo, dp(&sc.gdp_o_norm), u_attn, m, hn * 64, false)?;
     } else {
@@ -1359,6 +1486,63 @@ fn run_dsa_mixer_opt_tree(
     Ok(())
 }
 
+/// Run `w1` (with `clamped_relu2`) -> `w2` pair, fusing `clamped_relu2` directly into the
+/// `W8A8 MXFP8` `cuBLASLt` input quantizer on wide prefill (`m >= 33`) so `ffn_h` avoids an extra
+/// read+write BF16 round-trip (`0-ULP` identical to `clamped_relu2_bf16` + `bf16_to_mxfp8_lt`!).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_dense_relu2_pair(
+    k: &NemoChonkKernels,
+    w1: &NemoChonkDenseDev,
+    w2: &NemoChonkDenseDev,
+    w2_col: Option<&DenseW2ColDev>,
+    x_bf16: u64,
+    ffn_h: u64,
+    y_ptr: u64,
+    m: usize,
+    k_in: usize,
+    k_mid: usize,
+    dim: usize,
+    clamp_c: f32,
+    out_f32: bool,
+    add_inplace: bool,
+) -> Result<()> {
+    if m >= 33
+        && NemoChonkKernels::global_prefill_quant()
+        && !crate::numerics::numerics_bitwise()
+        && crate::cublaslt_quant::is_available()
+        && (k_mid & 31) == 0
+        && (dim & 15) == 0
+        && (ffn_h & 15) == 0
+        && matches!(
+            w1,
+            NemoChonkDenseDev::Mxfp8 { .. }
+                | NemoChonkDenseDev::Nvfp4 { wht16: true, .. }
+        )
+        && matches!(w2, NemoChonkDenseDev::Mxfp8 { .. })
+    {
+        k.dense_gemm(w1, x_bf16, ffn_h, m, k_in)?;
+        if k.dense_mxfp8_cublaslt_after_relu2(
+            w2,
+            ffn_h,
+            y_ptr,
+            m,
+            k_mid,
+            clamp_c,
+            out_f32,
+            add_inplace,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        k.clamped_relu2_bf16(ffn_h, ffn_h, m * k_mid, clamp_c)?;
+        return run_dense_w2(k, w2, w2_col, ffn_h, y_ptr, m, k_mid, dim, out_f32, add_inplace);
+    }
+    k.dense_gemm_relu2(w1, x_bf16, ffn_h, m, k_in, clamp_c)?;
+    run_dense_w2(k, w2, w2_col, ffn_h, y_ptr, m, k_mid, dim, out_f32, add_inplace)
+}
+
 /// Dispatch ReLU^2 down-projection (`Dense.w2`, `ShortcutMoe.shared_w2`, `Mtp.moe.shared_w2`)
 /// to zero-skipping column-sparse BF16 (`M <= 8`) when available, otherwise lossless BF12/BF16 TC GEMM.
 #[inline]
@@ -1375,7 +1559,7 @@ fn run_dense_w2(
     out_f32: bool,
     add_inplace: bool,
 ) -> Result<()> {
-    if m <= 8 && k_in >= 32 && !crate::numerics::numerics_bitwise() {
+    if m <= 6 && k_in >= 32 && !crate::numerics::numerics_bitwise() {
         if let Some(col) = w2_col {
             return k.dense_w2_col_sparse(
                 col.buf.device_ptr_u64(),
@@ -1397,6 +1581,250 @@ fn run_dense_w2(
     }
 }
 
+/// Resolve edge-protected adaptive `k_min` for MoE layer `moe_layer_idx`:
+/// - `None` (MTP layer) -> `0` (full `top_k`, never prune drafter!)
+/// - Edge layers `{0..4, n_moe-4..n_moe-1}` -> protected at `(top_k - 1).max(cfg_k_min)` (`9` for Nano/Flash)
+/// - Interior layers `{5..n_moe-5}` -> `cfg_k_min` (`6` in `--speed-profile max`, `0` in `exact`/`balanced`)
+#[inline]
+fn resolve_moe_layer_k_min(
+    model: &NemoChonkModelDev,
+    moe_layer_idx: Option<usize>,
+    top_k: usize,
+) -> usize {
+    let cfg_k_min = NemoChonkKernels::global_moe_k_min();
+    if cfg_k_min == 0 || cfg_k_min >= top_k || crate::numerics::numerics_bitwise() {
+        return 0;
+    }
+    let Some(mi) = moe_layer_idx else {
+        return 0;
+    };
+    let n_moe = model.cfg.num_moe_layers;
+    if mi < 5 || mi + 4 >= n_moe {
+        (top_k - 1).max(cfg_k_min)
+    } else {
+        cfg_k_min
+    }
+}
+
+/// Wide prefill (`m > 32`) Stage 1: router + top-k + latent `down_proj` on `main_stream`
+/// (isolated from `side_stream` so `strip_bf16` is never shared across streams!).
+#[allow(clippy::too_many_arguments)]
+fn run_routed_experts_wide_prep(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    moe: &ShortcutMoeDev,
+    x_routed: u64,
+    sc: &mut NemoChonkScratch,
+    m: usize,
+    moe_layer_idx: Option<usize>,
+) -> Result<()> {
+    let dim = model.cfg.dim;
+    let e_total = model.cfg.moe.num_experts;
+    let top_k = model.cfg.moe.topk;
+    let routed_scale = model.cfg.moe.routed_scale;
+    let bias_mode = match model.cfg.moe.router_bias_space {
+        RouterBiasSpace::Score => 0i32,
+        RouterBiasSpace::Logit => 1i32,
+    };
+    let eff_k_min = resolve_moe_layer_k_min(model, moe_layer_idx, top_k);
+    k.dense_gemm_f32(&moe.gate_w, x_routed, dp(&sc.moe_logits), m, dim, false)?;
+    k.dense_gemm(&moe.down_proj, x_routed, dp(&sc.moe_z_in), m, dim)?;
+    k.router_sigmoid_topk_kmin(
+        dp(&sc.moe_logits),
+        dp(&moe.router_biases),
+        dp(&sc.moe_ids),
+        dp(&sc.moe_rw),
+        m,
+        e_total,
+        top_k,
+        routed_scale,
+        bias_mode,
+        eff_k_min,
+    )?;
+    if k.ep_rankcast_prefill && m >= 64 && !model.shard.ep_mirror {
+        let (ep_groups, e_per_group) = match model.shard.moe_layout {
+            crate::nemochonk::tp::shard::NemoChonkMoeLayout::Ep if model.shard.world > 1 => {
+                (model.shard.world, e_total.div_ceil(model.shard.world))
+            }
+            crate::nemochonk::tp::shard::NemoChonkMoeLayout::Ep2d if model.shard.world >= 4 => {
+                let g = model.shard.world / 2;
+                (g, e_total.div_ceil(g))
+            }
+            _ => (1, e_total),
+        };
+        k.router_rankcast_prefill(
+            dp(&sc.moe_logits),
+            dp(&moe.router_biases),
+            dp(&sc.moe_ids),
+            dp(&sc.moe_rw),
+            m,
+            e_total,
+            top_k,
+            routed_scale,
+            bias_mode,
+            ep_groups,
+            e_per_group,
+        )?;
+    }
+    Ok(())
+}
+
+/// Wide prefill (`m > 32`) Stage 2: MXFP4 `mx_plan_w` + `mx_act_quant` + `mx_up_w` + `mx_down_w_col`
+/// + `moe_combine_rmsnorm_bf16` (uses strictly private `sc.moe_*`/`sc.wide_*`/`sc.mx_*` buffers —
+/// safe to overlap on `side_stream` concurrently with DSA + WideRes + Shared FFN!).
+#[allow(clippy::too_many_arguments)]
+fn run_routed_experts_wide_experts_mxfp4_tp1(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    moe: &ShortcutMoeDev,
+    sc: &mut NemoChonkScratch,
+    m: usize,
+) -> Result<()> {
+    let d_lat = model.cfg.moe.expert_latent_dim;
+    let top_k = model.cfg.moe.topk;
+    let clamp_c = model.cfg.clamped_relu2_scale;
+    let e_first = model.shard.e_first;
+    let n_local = model.shard.n_local_experts;
+    let slot_of_e_ptr = model.ep_slot_of_e.as_ref().map_or(0u64, dp);
+    let owner_of_e_ptr = model.ep_owner_of_e.as_ref().map_or(0u64, dp);
+    let mirror_of_e_ptr = model.ep_mirror_of_e.as_ref().map_or(0u64, dp);
+    let plan_tt = NC_MX_TT;
+    let max_tiles = n_local + (m * top_k) / plan_tt + 8;
+    k.mx_plan_w(NcMxPlanWArgs {
+        ids: dp(&sc.moe_ids),
+        cnt: dp(&sc.wide_cnt),
+        off: dp(&sc.wide_off),
+        list: dp(&sc.wide_list),
+        tile_e: dp(&sc.wide_tile_e),
+        tile_s: dp(&sc.wide_tile_s),
+        n_tiles: dp(&sc.wide_n_tiles),
+        slot_of_e: slot_of_e_ptr,
+        owner_of_e: owner_of_e_ptr,
+        mirror_of_e: mirror_of_e_ptr,
+        route_local_slot: dp(&sc.moe_local_slot),
+        rows: m as i32,
+        top_k: top_k as i32,
+        e_first: e_first as i32,
+        n_local: n_local as i32,
+        max_tiles: max_tiles as i32,
+        tt: plan_tt as i32,
+        my_rank: model.shard.rank as i32,
+        world: model.shard.world as i32,
+    })?;
+    if let NemoChonkMoeWeightsDev::Mxfp4 {
+        w1_mx1,
+        w2_mx1,
+        geom,
+        w2_col,
+        ..
+    } = &moe.experts
+    {
+        k.mx_act_quant(
+            true,
+            dp(&sc.moe_z_in),
+            d_lat,
+            m,
+            d_lat,
+            dp(&sc.mx_xq),
+            d_lat,
+            dp(&sc.mx_xs),
+            d_lat / 32,
+        )?;
+        let mt1 = crate::ergo::pack::mx_mtile_bytes(d_lat / 32) as u64;
+        let mt2 = crate::ergo::pack::mx_mtile_bytes(geom.ns / 32) as u64;
+        let ldhs = (geom.ns / 32).next_multiple_of(4) as i32;
+        let up_args = NcMxWideArgs {
+            w: w1_mx1.device_ptr_u64(),
+            e_stride: geom.w1_bytes() as u64,
+            mt_stride: mt1,
+            aq: dp(&sc.mx_xq),
+            as_: dp(&sc.mx_xs),
+            list: dp(&sc.wide_list),
+            off: dp(&sc.wide_off),
+            tile_e: dp(&sc.wide_tile_e),
+            tile_s: dp(&sc.wide_tile_s),
+            n_tiles: dp(&sc.wide_n_tiles),
+            hq: dp(&sc.mx_hq),
+            hs: dp(&sc.mx_hs),
+            route_out: 0,
+            e_offs: 0,
+            top_k: top_k as i32,
+            nkb: (d_lat / 32) as i32,
+            slice: geom.ns as i32,
+            dim: d_lat as i32,
+            lda: d_lat as i32,
+            ldas: (d_lat / 32) as i32,
+            ldh: geom.ns as i32,
+            ldhs,
+            clamp_c,
+            pad0: 0,
+        };
+        k.mx_up_w(up_args, max_tiles)?;
+        if let Some(c_w2) = w2_col.as_ref().filter(|_| w2_mx1.len() <= 1) {
+            k.mx_down_w_col(
+                NcMxWideColArgs {
+                    w2_col: c_w2.w2_col.device_ptr_u64(),
+                    s2_raw: dp(&c_w2.s2_raw),
+                    aq: dp(&sc.mx_hq),
+                    as_: dp(&sc.mx_hs),
+                    list: dp(&sc.wide_list),
+                    off: dp(&sc.wide_off),
+                    tile_e: dp(&sc.wide_tile_e),
+                    tile_s: dp(&sc.wide_tile_s),
+                    n_tiles: dp(&sc.wide_n_tiles),
+                    route_out: dp(&sc.moe_route_out),
+                    nkb: (geom.ns / 32) as i32,
+                    slice: geom.ns as i32,
+                    dim: d_lat as i32,
+                    lda: geom.ns as i32,
+                    ldas: ldhs,
+                    pad0: 0,
+                },
+                max_tiles,
+            )?;
+        } else {
+            let dn_args = NcMxWideArgs {
+                w: w2_mx1.device_ptr_u64(),
+                e_stride: geom.w2_bytes() as u64,
+                mt_stride: mt2,
+                aq: dp(&sc.mx_hq),
+                as_: dp(&sc.mx_hs),
+                list: dp(&sc.wide_list),
+                off: dp(&sc.wide_off),
+                tile_e: dp(&sc.wide_tile_e),
+                tile_s: dp(&sc.wide_tile_s),
+                n_tiles: dp(&sc.wide_n_tiles),
+                hq: 0,
+                hs: 0,
+                route_out: dp(&sc.moe_route_out),
+                e_offs: 0,
+                top_k: top_k as i32,
+                nkb: (geom.ns / 32) as i32,
+                slice: geom.ns as i32,
+                dim: d_lat as i32,
+                lda: geom.ns as i32,
+                ldas: ldhs,
+                ldh: 0,
+                ldhs: 0,
+                clamp_c,
+                pad0: 0,
+            };
+            k.mx_down_w(dn_args, max_tiles)?;
+        }
+        k.moe_combine_rmsnorm_bf16(
+            dp(&sc.moe_route_out),
+            dp(&sc.moe_rw),
+            dp(&moe.routed_norm),
+            dp(&sc.moe_z_norm),
+            m,
+            top_k,
+            d_lat,
+            model.cfg.norm_eps,
+        )?;
+    }
+    Ok(())
+}
+
 /// Compute local routed LatentMoE partial sum into `z_f32_dst [m, D_lat]` on `TP > 1` (writing
 /// directly into the planar `sc.ar_f32 + m*D` tail for zero-pack single-AllReduce!), or directly
 /// into `sc.moe_z_norm [m, D_lat]` via fused `moe_combine_rmsnorm_bf16` when `world == 1`.
@@ -1410,6 +1838,7 @@ fn run_routed_experts_local(
     sc: &mut NemoChonkScratch,
     m: usize,
     record_journal: bool,
+    moe_layer_idx: Option<usize>,
 ) -> Result<()> {
     let dim = model.cfg.dim;
     let d_lat = model.cfg.moe.expert_latent_dim;
@@ -1445,6 +1874,8 @@ fn run_routed_experts_local(
         (0usize, 0usize)
     };
 
+    let eff_k_min = resolve_moe_layer_k_min(model, moe_layer_idx, top_k);
+
     if !wide {
         // Grouped decode/verify path (`m <= 32`)
         k.router_topk_and_plan_global(
@@ -1468,6 +1899,7 @@ fn run_routed_experts_local(
             model.shard.world,
             moe_budget,
             moe_keep,
+            eff_k_min,
         )?;
         match &moe.experts {
             NemoChonkMoeWeightsDev::Mxfp4 {
@@ -1486,21 +1918,114 @@ fn run_routed_experts_local(
                 // 4-byte aligned scale stride so 4-wide UE8M0 loads stay aligned when `geom.ns % 128 != 0`
                 // (e.g. TP=3/6 stock Flash or TP=8 pruned L12/L16 with ns=224).
                 let ldhs = (geom.ns / 32).next_multiple_of(4) as i32;
+                let has_w2_mx1 = w2_mx1.len() > 1;
                 let use_col = tier_layer.is_none()
+                    && m <= NC_MAX_VERIFY
                     && !crate::numerics::numerics_bitwise()
                     && w2_col.is_some()
                     && sc.mx_h_bf16.is_some()
                     && sc.mx_active_mask.is_some();
-                if use_col {
+                let use_wide_col_tc = !use_col && !has_w2_mx1 && tier_layer.is_none() && w2_col.is_some();
+                if use_wide_col_tc {
+                    // M = 9..32 with in-place w2_col (no w2_mx1): use 100% Tensor-Core `mx_up_w + mx_down_w_col`!
+                    let c_w2 = w2_col.as_ref().expect("w2_col checked");
+                    let max_tiles = n_local + (m * top_k) / NC_MX_TT + 8;
+                    k.mx_plan_w(NcMxPlanWArgs {
+                        ids: dp(&sc.moe_ids),
+                        cnt: dp(&sc.wide_cnt),
+                        off: dp(&sc.wide_off),
+                        list: dp(&sc.wide_list),
+                        tile_e: dp(&sc.wide_tile_e),
+                        tile_s: dp(&sc.wide_tile_s),
+                        n_tiles: dp(&sc.wide_n_tiles),
+                        slot_of_e: slot_of_e_ptr,
+                        owner_of_e: owner_of_e_ptr,
+                        mirror_of_e: mirror_of_e_ptr,
+                        route_local_slot: dp(&sc.moe_local_slot),
+                        rows: m as i32,
+                        top_k: top_k as i32,
+                        e_first: e_first as i32,
+                        n_local: n_local as i32,
+                        max_tiles: max_tiles as i32,
+                        tt: NC_MX_TT as i32,
+                        my_rank: model.shard.rank as i32,
+                        world: model.shard.world as i32,
+                    })?;
+                    k.mx_act_quant(
+                        true,
+                        dp(&sc.moe_z_in),
+                        d_lat,
+                        m,
+                        d_lat,
+                        dp(&sc.mx_xq),
+                        d_lat,
+                        dp(&sc.mx_xs),
+                        d_lat / 32,
+                    )?;
+                    k.mx_up_w(
+                        NcMxWideArgs {
+                            w: w1_mx1.device_ptr_u64(),
+                            e_stride: geom.w1_bytes() as u64,
+                            mt_stride: mt1,
+                            aq: dp(&sc.mx_xq),
+                            as_: dp(&sc.mx_xs),
+                            list: dp(&sc.wide_list),
+                            off: dp(&sc.wide_off),
+                            tile_e: dp(&sc.wide_tile_e),
+                            tile_s: dp(&sc.wide_tile_s),
+                            n_tiles: dp(&sc.wide_n_tiles),
+                            hq: dp(&sc.mx_hq),
+                            hs: dp(&sc.mx_hs),
+                            route_out: 0,
+                            e_offs: 0,
+                            top_k: top_k as i32,
+                            nkb: (d_lat / 32) as i32,
+                            slice: geom.ns as i32,
+                            dim: d_lat as i32,
+                            lda: d_lat as i32,
+                            ldas: (d_lat / 32) as i32,
+                            ldh: geom.ns as i32,
+                            ldhs,
+                            clamp_c,
+                            pad0: 0,
+                        },
+                        max_tiles,
+                    )?;
+                    k.mx_down_w_col(
+                        NcMxWideColArgs {
+                            w2_col: c_w2.w2_col.device_ptr_u64(),
+                            s2_raw: dp(&c_w2.s2_raw),
+                            aq: dp(&sc.mx_hq),
+                            as_: dp(&sc.mx_hs),
+                            list: dp(&sc.wide_list),
+                            off: dp(&sc.wide_off),
+                            tile_e: dp(&sc.wide_tile_e),
+                            tile_s: dp(&sc.wide_tile_s),
+                            n_tiles: dp(&sc.wide_n_tiles),
+                            route_out: dp(&sc.moe_route_out),
+                            nkb: (geom.ns / 32) as i32,
+                            slice: geom.ns as i32,
+                            dim: d_lat as i32,
+                            lda: geom.ns as i32,
+                            ldas: ldhs,
+                            pad0: 0,
+                        },
+                        max_tiles,
+                    )?;
+                } else if use_col {
                     let c_w2 = w2_col.as_ref().expect("w2_col checked");
                     let h_bf16_ptr = dp(sc.mx_h_bf16.as_ref().expect("mx_h_bf16 checked"));
                     let active_mask_ptr = dp(sc.mx_active_mask.as_ref().expect("mx_active_mask checked"));
                     let alive_ptr = w1_alive_mask.as_ref().map_or(0u64, dp);
                     if let Some(bp) = w1_bp.as_ref().filter(|_| m <= 8 && d_lat <= 1536) {
+                        let default_conf = match crate::opts::lookup("moe-w1-bp").and_then(crate::opts::get).as_deref() {
+                            Some("inplace") => 0.45f32,
+                            _ => 1.008f32,
+                        };
                         let conf_c = crate::opts::lookup("moe-w1-conf")
                             .and_then(crate::opts::get)
                             .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(1.008f32);
+                            .unwrap_or(default_conf);
                         k.mx_up_bp_bf16(NcMxUpBpArgs {
                             p32: bp.p32.device_ptr_u64(),
                             p1: bp.p1.device_ptr_u64(),
@@ -1521,6 +2046,8 @@ fn run_routed_experts_local(
                             ldh: geom.ns as i32,
                             clamp_c,
                             conf_c,
+                            relu2_tau: NemoChonkKernels::global_relu2_tau(),
+                            pad_tau: 0,
                         })?;
                     } else {
                         k.mx_act_quant(
@@ -1555,15 +2082,14 @@ fn run_routed_experts_local(
                             ldxs: (d_lat / 32) as i32,
                             ldh: geom.ns as i32,
                             clamp_c,
+                            relu2_tau: NemoChonkKernels::global_relu2_tau(),
+                            pad_tau: 0,
                         })?;
                     }
                     k.mx_down_col_det(
                         NcMxDownColArgs {
                             w2_col: c_w2.w2_col.device_ptr_u64(),
-                            s2_base: dp(&c_w2.s2_base),
-                            s2_q2: dp(&c_w2.s2_q2),
-                            s2_esc_off: dp(&c_w2.s2_esc_off),
-                            s2_esc_kv: dp(&c_w2.s2_esc_kv),
+                            s2_raw: dp(&c_w2.s2_raw),
                             h_bf16: h_bf16_ptr,
                             active_mask: active_mask_ptr,
                             plan: dp(&sc.mx_plan),
@@ -1766,7 +2292,7 @@ fn run_routed_experts_local(
         }
     } else {
         // Wide prefill path (`m > 32`)
-        k.router_sigmoid_topk(
+        k.router_sigmoid_topk_kmin(
             dp(&sc.moe_logits),
             dp(&moe.router_biases),
             dp(&sc.moe_ids),
@@ -1776,6 +2302,7 @@ fn run_routed_experts_local(
             top_k,
             routed_scale,
             bias_mode,
+            eff_k_min,
         )?;
         if k.ep_rankcast_prefill && m >= 64 && !model.shard.ep_mirror {
             let (ep_groups, e_per_group) = match model.shard.moe_layout {
@@ -1802,7 +2329,8 @@ fn run_routed_experts_local(
                 e_per_group,
             )?;
         }
-        let max_tiles = n_local + (m * top_k) / NC_MX_TT + 8;
+        let plan_tt = NC_MX_TT;
+        let max_tiles = n_local + (m * top_k) / plan_tt + 8;
         k.mx_plan_w(NcMxPlanWArgs {
             ids: dp(&sc.moe_ids),
             cnt: dp(&sc.wide_cnt),
@@ -1820,7 +2348,7 @@ fn run_routed_experts_local(
             e_first: e_first as i32,
             n_local: n_local as i32,
             max_tiles: max_tiles as i32,
-            tt: NC_MX_TT as i32,
+            tt: plan_tt as i32,
             my_rank: model.shard.rank as i32,
             world: model.shard.world as i32,
         })?;
@@ -1829,6 +2357,7 @@ fn run_routed_experts_local(
                 w1_mx1,
                 w2_mx1,
                 geom,
+                w2_col,
                 tier_layer,
                 ..
             } => {
@@ -1846,38 +2375,58 @@ fn run_routed_experts_local(
                 let mt1 = crate::ergo::pack::mx_mtile_bytes(d_lat / 32) as u64;
                 let mt2 = crate::ergo::pack::mx_mtile_bytes(geom.ns / 32) as u64;
                 let ldhs = (geom.ns / 32).next_multiple_of(4) as i32;
-                let run_wide = |w1_p: u64, w2_p: u64, uo_p: u64, do_p: u64| -> Result<()> {
-                    k.mx_up_w(
-                        NcMxWideArgs {
-                            w: w1_p,
-                            e_stride: geom.w1_bytes() as u64,
-                            mt_stride: mt1,
-                            aq: dp(&sc.mx_xq),
-                            as_: dp(&sc.mx_xs),
-                            list: dp(&sc.wide_list),
-                            off: dp(&sc.wide_off),
-                            tile_e: dp(&sc.wide_tile_e),
-                            tile_s: dp(&sc.wide_tile_s),
-                            n_tiles: dp(&sc.wide_n_tiles),
-                            hq: dp(&sc.mx_hq),
-                            hs: dp(&sc.mx_hs),
-                            route_out: 0,
-                            e_offs: uo_p,
-                            top_k: top_k as i32,
-                            nkb: (d_lat / 32) as i32,
-                            slice: geom.ns as i32,
-                            dim: d_lat as i32,
-                            lda: d_lat as i32,
-                            ldas: (d_lat / 32) as i32,
-                            ldh: geom.ns as i32,
-                            ldhs,
-                            clamp_c,
-                            pad0: 0,
-                        },
-                        max_tiles,
-                    )?;
-                    k.mx_down_w(
-                        NcMxWideArgs {
+                let run_wide = |w1_p: u64, w2_p: u64, uo_p: u64, do_p: u64, use_col_w2: Option<&crate::nemochonk::gpu::weights::Mxfp4W2ColDev>| -> Result<()> {
+                    let up_args = NcMxWideArgs {
+                        w: w1_p,
+                        e_stride: geom.w1_bytes() as u64,
+                        mt_stride: mt1,
+                        aq: dp(&sc.mx_xq),
+                        as_: dp(&sc.mx_xs),
+                        list: dp(&sc.wide_list),
+                        off: dp(&sc.wide_off),
+                        tile_e: dp(&sc.wide_tile_e),
+                        tile_s: dp(&sc.wide_tile_s),
+                        n_tiles: dp(&sc.wide_n_tiles),
+                        hq: dp(&sc.mx_hq),
+                        hs: dp(&sc.mx_hs),
+                        route_out: 0,
+                        e_offs: uo_p,
+                        top_k: top_k as i32,
+                        nkb: (d_lat / 32) as i32,
+                        slice: geom.ns as i32,
+                        dim: d_lat as i32,
+                        lda: d_lat as i32,
+                        ldas: (d_lat / 32) as i32,
+                        ldh: geom.ns as i32,
+                        ldhs,
+                        clamp_c,
+                        pad0: 0,
+                    };
+                    k.mx_up_w(up_args, max_tiles)?;
+                    if let Some(c_w2) = use_col_w2 {
+                        k.mx_down_w_col(
+                            NcMxWideColArgs {
+                                w2_col: c_w2.w2_col.device_ptr_u64(),
+                                s2_raw: dp(&c_w2.s2_raw),
+                                aq: dp(&sc.mx_hq),
+                                as_: dp(&sc.mx_hs),
+                                list: dp(&sc.wide_list),
+                                off: dp(&sc.wide_off),
+                                tile_e: dp(&sc.wide_tile_e),
+                                tile_s: dp(&sc.wide_tile_s),
+                                n_tiles: dp(&sc.wide_n_tiles),
+                                route_out: dp(&sc.moe_route_out),
+                                nkb: (geom.ns / 32) as i32,
+                                slice: geom.ns as i32,
+                                dim: d_lat as i32,
+                                lda: geom.ns as i32,
+                                ldas: ldhs,
+                                pad0: 0,
+                            },
+                            max_tiles,
+                        )
+                    } else {
+                        let dn_args = NcMxWideArgs {
                             w: w2_p,
                             e_stride: geom.w2_bytes() as u64,
                             mt_stride: mt2,
@@ -1902,9 +2451,9 @@ fn run_routed_experts_local(
                             ldhs: 0,
                             clamp_c,
                             pad0: 0,
-                        },
-                        max_tiles,
-                    )
+                        };
+                        k.mx_down_w(dn_args, max_tiles)
+                    }
                 };
                 if let (Some(mgr), Some(tl)) = (model.blob_tier.as_ref(), *tier_layer) {
                     let grant = mgr.acquire_prefill_layer(tl, k.cur_stream())?;
@@ -1913,12 +2462,19 @@ fn run_routed_experts_local(
                         grant.weights_base_ptr,
                         grant.up_offs_ptr,
                         grant.dn_offs_ptr,
+                        None,
                     );
                     let rel = mgr.release_prefill_layer(grant.vram_buf_slot, k.cur_stream());
                     res?;
                     rel?;
                 } else {
-                    run_wide(w1_mx1.device_ptr_u64(), w2_mx1.device_ptr_u64(), 0, 0)?;
+                    run_wide(
+                        w1_mx1.device_ptr_u64(),
+                        w2_mx1.device_ptr_u64(),
+                        0,
+                        0,
+                        w2_col.as_ref().filter(|_| w2_mx1.len() <= 1),
+                    )?;
                 }
             }
             NemoChonkMoeWeightsDev::Tfq5 {
@@ -2562,8 +3118,11 @@ fn forward_trunk_core_range(
     let sp_rw_ptr = dp(&sc.r_wide) + (sp_r0 * 3 * dim * 2) as u64;
 
     let end_blk = block_hi.min(model.blocks.len());
-    let skip_tail_ffn =
-        end_blk == model.blocks.len() && logits_rows == 0 && hook.is_none() && df2_taps.is_none();
+    let skip_tail_ffn = end_blk == model.blocks.len()
+        && logits_rows == 0
+        && hook.is_none()
+        && df2_taps.is_none()
+        && model.mtp.is_none();
     let tail_row_only = end_blk == model.blocks.len()
         && run_final_readout
         && !use_sp
@@ -2572,6 +3131,7 @@ fn forward_trunk_core_range(
         && m > 1
         && hook.is_none()
         && df2_taps.is_none()
+        && model.mtp.is_none()
         && !tree_mode;
     let mut consumer_primed = false;
     for li in block_lo..end_blk {
@@ -2591,6 +3151,7 @@ fn forward_trunk_core_range(
         let prev_primed = consumer_primed;
         consumer_primed = false;
         emit_df2_pre_mixer_tap(k, sc, blk.mixer_ckpt_idx, m, dim, df2_taps)?;
+        emit_mtp3t_pre_mixer_tap(k, model, sc, blk.block_idx, m, dim, eps)?;
 
         // 2. Run Mixer (`GDP` or `DSA`) + (on `ShortcutMoe` blocks) sibling Routed MoE!
         //    - When `use_sp`: sequence-parallel prefill uses FP32 mixer outputs + 1-RTT BF16 reduce-scatter
@@ -2608,7 +3169,7 @@ fn forward_trunk_core_range(
         };
         let can_fork = match &blk.ffn {
             FfnDev::ShortcutMoe { moe, .. } => {
-                m <= 16
+                m <= 32
                     && !is_last_skip
                     && !is_tail_row
                     && !matches!(
@@ -2618,8 +3179,30 @@ fn forward_trunk_core_range(
             }
             _ => false,
         };
+        // Deadlock-free wide prefill dual-stream (`m > 32`, `TP=1`, non-tiered MXFP4):
+        // - DSA + ShortcutMoe: prep router+down on `main_stream`, fork MXFP4 experts onto `side_stream`
+        //   concurrently with `DSA -> wide_write -> wide_read_norm -> shared_w1 -> shared_w2`!
+        // - GDP + ShortcutMoe: run `GDP` first (never co-schedule WY with `side_stream`), then prep
+        //   router+down and fork MXFP4 experts concurrently with `wide_write -> wide_read_norm -> shared_w1 -> shared_w2`!
+        let wide_dual_moe = match &blk.ffn {
+            FfnDev::ShortcutMoe { moe, .. } => {
+                !tp_dist
+                    && m > 32
+                    && !is_last_skip
+                    && !is_tail_row
+                    && !use_sp
+                    && !crate::numerics::numerics_bitwise()
+                    && matches!(
+                        moe.experts,
+                        NemoChonkMoeWeightsDev::Mxfp4 { tier_layer: None, .. }
+                    )
+            }
+            _ => false,
+        };
+        let wide_fork_before_mixer = wide_dual_moe && matches!(blk.mixer, MixerDev::Dsa(_));
 
         // Fork 1 (`ST-GRAPH-006`): launch Routed MoE on `side_stream` in parallel with Mixer on `main_stream`!
+        let moe_li = model.cfg.blocks[li].moe_idx;
         if can_fork {
             if let FfnDev::ShortcutMoe { moe, .. } = &blk.ffn {
                 let z_dst = if tp_dist {
@@ -2628,8 +3211,13 @@ fn forward_trunk_core_range(
                     dp(&sc.moe_z_f32)
                 };
                 k.run_on_side(|| {
-                    run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m, record_journal)
+                    run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m, record_journal, moe_li)
                 })?;
+            }
+        } else if wide_fork_before_mixer {
+            if let FfnDev::ShortcutMoe { moe, .. } = &blk.ffn {
+                run_routed_experts_wide_prep(k, model, moe, dp(&sc.x_sc), sc, m, moe_li)?;
+                k.run_on_side(|| run_routed_experts_wide_experts_mxfp4_tp1(k, model, moe, sc, m))?;
             }
         }
 
@@ -2676,7 +3264,7 @@ fn forward_trunk_core_range(
                     use_sparse_idx,
                     idx_prune,
                     tree_anc_mask,
-                    can_fork,
+                    can_fork || wide_fork_before_mixer,
                 )?;
             }
         }
@@ -2741,6 +3329,67 @@ fn forward_trunk_core_range(
             ..
         } = &blk.ffn
         {
+            if wide_dual_moe {
+                // Wide prefill dual-stream TP=1:
+                // - If GDP mixer ran first, prep router+down on `main_stream` and fork MXFP4 experts now.
+                // - Overlap `wide_write -> wide_read_norm -> shared_w1 -> shared_w2` on `main_stream`
+                //   while `side_stream` completes MXFP4 experts + `moe_combine_rmsnorm` -> `sc.moe_z_norm`!
+                if !wide_fork_before_mixer {
+                    run_routed_experts_wide_prep(k, model, moe, dp(&sc.x_sc), sc, m_ffn, moe_li)?;
+                    k.run_on_side(|| run_routed_experts_wide_experts_mxfp4_tp1(k, model, moe, sc, m_ffn))?;
+                }
+                k.wide_write(
+                    dp(&sc.r_wide),
+                    dp(&sc.u_attn),
+                    0,
+                    dp(&blk.attn_conn.write_logit),
+                    dp(&blk.attn_conn.retention_logit),
+                    m_ffn,
+                    dim,
+                    max_forget,
+                )?;
+                k.wide_read_norm(
+                    dp(&sc.r_wide),
+                    dp(&conn.read_logit),
+                    dp(ffn_norm),
+                    dp(&sc.x_attn),
+                    m_ffn,
+                    dim,
+                    eps,
+                )?;
+                run_dense_relu2_pair(
+                    k,
+                    &moe.shared_w1,
+                    &moe.shared_w2,
+                    moe.shared_w2_col.as_ref(),
+                    dp(&sc.x_attn),
+                    dp(&sc.ffn_h),
+                    dp(&sc.u_shared),
+                    m_ffn,
+                    dim,
+                    model.shard.sh_ns,
+                    dim,
+                    clamp_c,
+                    false,
+                    false,
+                )?;
+                k.join_side()?;
+                k.dense_gemm(&moe.up_proj, dp(&sc.moe_z_norm), dp(&sc.u_routed), m_ffn, d_lat)?;
+                consumer_primed = finish_bf16_write_and_next_consumer(
+                    k,
+                    xport,
+                    dp(&sc.r_wide),
+                    dp(&sc.u_routed),
+                    dp(&sc.u_shared),
+                    conn,
+                    next_trunk_consumer_at(model, sc, li, tail_h_row),
+                    next_trunk_prefetch_weight(model, li),
+                    m_ffn,
+                    dim,
+                    max_forget,
+                    eps,
+                )?;
+            } else {
             if can_fork {
                 k.join_side()?;
             } else {
@@ -2754,7 +3403,7 @@ fn forward_trunk_core_range(
                 } else {
                     dp(&sc.moe_z_f32)
                 };
-                run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_ffn, record_journal)?;
+                run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_ffn, record_journal, moe_li)?;
             }
             if use_sp {
                 xport.sp_reduce_scatter_bf16_finish(k.stream())?;
@@ -2801,8 +3450,22 @@ fn forward_trunk_core_range(
                 )?;
                 let z_shard_ptr = dp(&sc.moe_z_norm) + (model.shard.lat_i0 * 2) as u64;
                 k.dense_gemm_f32(&moe.up_proj, z_shard_ptr, dp(&sc.ar_f32), m, d_lat, false)?;
-                k.dense_gemm_relu2(&moe.shared_w1, dp(&sc.x_attn), dp(&sc.ffn_h), m, dim, clamp_c)?;
-                k.dense_gemm_f32(&moe.shared_w2, dp(&sc.ffn_h), dp(&sc.ar_f32), m, model.shard.sh_ns, true)?;
+                run_dense_relu2_pair(
+                    k,
+                    &moe.shared_w1,
+                    &moe.shared_w2,
+                    None,
+                    dp(&sc.x_attn),
+                    dp(&sc.ffn_h),
+                    dp(&sc.ar_f32),
+                    m,
+                    dim,
+                    model.shard.sh_ns,
+                    dim,
+                    clamp_c,
+                    true,
+                    true,
+                )?;
                 xport.sp_reduce_scatter_bf16(&k.dev, k.stream(), dp(&sc.ar_f32), dim, &sp_blocks)?;
                 k.wide_write_f32(
                     sp_rw_ptr,
@@ -2867,16 +3530,19 @@ fn forward_trunk_core_range(
                         dim,
                         eps,
                     )?;
-                    k.dense_gemm_relu2(&moe.shared_w1, dp(&sc.x_attn), dp(&sc.ffn_h), m_ffn, dim, clamp_c)?;
-                    run_dense_w2(
+                    run_dense_relu2_pair(
                         k,
+                        &moe.shared_w1,
                         &moe.shared_w2,
                         moe.shared_w2_col.as_ref(),
+                        dp(&sc.x_attn),
                         dp(&sc.ffn_h),
                         dp(&sc.u_shared),
                         m_ffn,
+                        dim,
                         model.shard.sh_ns,
                         dim,
+                        clamp_c,
                         false,
                         false,
                     )?;
@@ -2989,16 +3655,19 @@ fn forward_trunk_core_range(
                     dim,
                     eps,
                 )?;
-                k.dense_gemm_relu2(&moe.shared_w1, dp(&sc.x_attn), dp(&sc.ffn_h), m_ffn, dim, clamp_c)?;
-                run_dense_w2(
+                run_dense_relu2_pair(
                     k,
+                    &moe.shared_w1,
                     &moe.shared_w2,
                     moe.shared_w2_col.as_ref(),
+                    dp(&sc.x_attn),
                     dp(&sc.ffn_h),
                     dp(&sc.u_shared),
                     m_ffn,
+                    dim,
                     model.shard.sh_ns,
                     dim,
+                    clamp_c,
                     false,
                     false,
                 )?;
@@ -3021,6 +3690,7 @@ fn forward_trunk_core_range(
                     max_forget,
                     eps,
                 )?;
+            }
             }
         } else if use_sp {
             xport.sp_reduce_scatter_bf16(&k.dev, k.stream(), dp(&sc.ar_f32), dim, &sp_blocks)?;
@@ -3045,8 +3715,22 @@ fn forward_trunk_core_range(
                     eps,
                 )?;
                 xport.sp_all_gather_multi(&k.dev, k.stream(), &[(dp(&sc.x_attn), dim * 2)], &sp_blocks)?;
-                k.dense_gemm_relu2(w1, dp(&sc.x_attn), dp(&sc.ffn_h), m, dim, clamp_c)?;
-                k.dense_gemm_f32(w2, dp(&sc.ffn_h), dp(&sc.ar_f32), m, model.shard.ff_ns, false)?;
+                run_dense_relu2_pair(
+                    k,
+                    w1,
+                    w2,
+                    None,
+                    dp(&sc.x_attn),
+                    dp(&sc.ffn_h),
+                    dp(&sc.ar_f32),
+                    m,
+                    dim,
+                    model.shard.ff_ns,
+                    dim,
+                    clamp_c,
+                    true,
+                    false,
+                )?;
                 xport.sp_reduce_scatter_bf16(&k.dev, k.stream(), dp(&sc.ar_f32), dim, &sp_blocks)?;
                 k.wide_write_f32(
                     sp_rw_ptr,
@@ -3130,17 +3814,20 @@ fn forward_trunk_core_range(
                 ..
             } = &blk.ffn
             {
-                k.dense_gemm_relu2(w1, dp(&sc.x_attn), dp(&sc.ffn_h), m_ffn, dim, clamp_c)?;
                 if bf16_wire || !tp_dist {
-                    run_dense_w2(
+                    run_dense_relu2_pair(
                         k,
+                        w1,
                         w2,
                         w2_col.as_ref(),
+                        dp(&sc.x_attn),
                         dp(&sc.ffn_h),
                         dp(&sc.u_shared),
                         m_ffn,
+                        dim,
                         model.shard.ff_ns,
                         dim,
+                        clamp_c,
                         false,
                         false,
                     )?;
@@ -3159,15 +3846,19 @@ fn forward_trunk_core_range(
                         eps,
                     )?;
                 } else {
-                    run_dense_w2(
+                    run_dense_relu2_pair(
                         k,
+                        w1,
                         w2,
                         w2_col.as_ref(),
+                        dp(&sc.x_attn),
                         dp(&sc.ffn_h),
                         dp(&sc.ar_f32),
                         m_ffn,
+                        dim,
                         model.shard.ff_ns,
                         dim,
+                        clamp_c,
                         true,
                         false,
                     )?;
@@ -3266,11 +3957,16 @@ fn forward_trunk_core_range(
             } else {
                 xport.sp_all_gather_multi(&k.dev, k.stream(), &[(dp(&sc.h_final), dim * 2)], &sp_blocks)?;
             }
-        } else if logits_rows > 0 {
+        } else if logits_rows > 0 || model.mtp.is_some() {
             xport.sp_all_gather_multi(&k.dev, k.stream(), &[(dp(&sc.h_final), dim * 2)], &sp_blocks)?;
         }
     }
     emit_df2_final_tap(k, model, sc, m, dim, df2_taps)?;
+    if tail_row_only {
+        emit_mtp3t_final_and_fuse(k, model, sc, logits_row_off, 1, dim, eps)?;
+    } else {
+        emit_mtp3t_final_and_fuse(k, model, sc, 0, m, dim, eps)?;
+    }
 
     if logits_rows > 0 {
         ensure!(logits_rows <= NC_MAX_VERIFY && logits_row_off + logits_rows <= m);
@@ -3310,6 +4006,252 @@ pub fn forward_trunk_tokens(
         slot_tag,
         hook,
         None,
+    )
+}
+
+/// Per-step plan for Preconditioned `0-ULP` Certified NVFP4 LM-Head (`W4Cert`),
+/// supporting BOTH `T == 0` AND `T > 0` (`M = 1..=32`, `TP = 1..=8`, with or without penalties).
+#[derive(Clone, Debug)]
+pub struct W4CertPlan {
+    pub row_deltas: Vec<f32>,
+    pub row_topks: Vec<i32>,
+    pub has_pen: bool,
+    pub lane_hist_ptrs: Vec<u64>,
+    pub lane_rep_pen: Vec<f32>,
+    pub lane_freq_pen: Vec<f32>,
+    pub lane_pres_pen: Vec<f32>,
+}
+
+/// Compute exact `0-ULP` certified cutoff `(delta, top_k)` for one lane's sampling config.
+/// Returns `None` if the sampling parameters require exact full-vocab partition function `Z`
+/// (e.g., `top_p < 1.0` without `top_k` in strict `exact` mode, or non-monotone penalties).
+#[inline]
+fn w4cert_lane_cut(
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    top_k: usize,
+    rep_pen: f32,
+    freq_pen: f32,
+    pres_pen: f32,
+) -> Option<(f32, i32)> {
+    // Non-monotone penalties could increase logits of seen tokens beyond `z_hat + rad`
+    if (rep_pen > 0.0 && rep_pen < 1.0 - 1e-6) || freq_pen < -1e-6 || pres_pen < -1e-6 {
+        return None;
+    }
+    if temp <= 0.0 {
+        return Some((0.0, 0));
+    }
+    if top_k > 0 && top_k <= 64 {
+        return Some((0.0, top_k as i32));
+    }
+    if min_p > 0.0 && min_p < 1.0 {
+        let exact_strict = matches!(
+            crate::nemochonk::config::NemoChonkSpeedProfile::from_opts(),
+            crate::nemochonk::config::NemoChonkSpeedProfile::Exact
+        );
+        if !exact_strict || top_p <= 0.0 || top_p >= 1.0 - 1e-6 {
+            let delta = (-temp * min_p.ln()).max(0.0) + 1e-4;
+            return Some((delta, 0));
+        }
+    }
+    None
+}
+
+/// Build `W4CertPlan` for pure greedy decode/verify (`m in 1..=32`, no masks, no logprobs).
+pub fn build_w4cert_plan_greedy(
+    sc: &NemoChonkScratch,
+    m: usize,
+    no_masks: bool,
+    want_lp: bool,
+) -> Option<W4CertPlan> {
+    if !(1..=NC_MAX_VERIFY).contains(&m)
+        || !no_masks
+        || want_lp
+        || sc.w4_cert.is_none()
+        || crate::numerics::numerics_bitwise()
+    {
+        return None;
+    }
+    Some(W4CertPlan {
+        row_deltas: vec![0.0; m],
+        row_topks: vec![0; m],
+        has_pen: false,
+        lane_hist_ptrs: Vec::new(),
+        lane_rep_pen: Vec::new(),
+        lane_freq_pen: Vec::new(),
+        lane_pres_pen: Vec::new(),
+    })
+}
+
+/// Build `W4CertPlan` for `T >= 0` VP lanes (`M = 1..=32`, with or without standard penalties).
+pub fn build_w4cert_plan_vp(
+    sc: &NemoChonkScratch,
+    lanes: &[crate::nemochonk::tp::TpVpLaneIn],
+    m_tot: usize,
+    no_masks: bool,
+    want_lp: bool,
+) -> Option<W4CertPlan> {
+    if !(1..=NC_MAX_VERIFY).contains(&m_tot)
+        || lanes.is_empty()
+        || !no_masks
+        || want_lp
+        || sc.w4_cert.is_none()
+        || crate::numerics::numerics_bitwise()
+    {
+        return None;
+    }
+    let mut row_deltas = vec![0.0f32; m_tot];
+    let mut row_topks = vec![0i32; m_tot];
+    let mut lane_hist_ptrs = Vec::with_capacity(lanes.len());
+    let mut lane_rep_pen = Vec::with_capacity(lanes.len());
+    let mut lane_freq_pen = Vec::with_capacity(lanes.len());
+    let mut lane_pres_pen = Vec::with_capacity(lanes.len());
+    let mut has_pen = false;
+    for ln in lanes {
+        let (delta, tk) = w4cert_lane_cut(
+            ln.temp,
+            ln.top_p,
+            ln.min_p,
+            ln.top_k,
+            ln.rep_pen,
+            ln.freq_pen,
+            ln.pres_pen,
+        )?;
+        let r1 = (ln.r0 + ln.rlen).min(m_tot);
+        for r in ln.r0..r1 {
+            row_deltas[r] = delta;
+            row_topks[r] = tk;
+        }
+        let hp = sc.pen_hist_ptr_opt(ln.slot_idx);
+        let pen_on = hp != 0
+            && ((ln.rep_pen > 0.0 && (ln.rep_pen - 1.0).abs() > 1e-6)
+                || ln.freq_pen.abs() > 1e-6
+                || ln.pres_pen.abs() > 1e-6);
+        if pen_on {
+            has_pen = true;
+        }
+        lane_hist_ptrs.push(hp);
+        lane_rep_pen.push(if ln.rep_pen > 0.0 { ln.rep_pen } else { 1.0 });
+        lane_freq_pen.push(ln.freq_pen);
+        lane_pres_pen.push(ln.pres_pen);
+    }
+    Some(W4CertPlan {
+        row_deltas,
+        row_topks,
+        has_pen,
+        lane_hist_ptrs,
+        lane_rep_pen,
+        lane_freq_pen,
+        lane_pres_pen,
+    })
+}
+
+/// Build `W4CertPlan` for single-lane Tree-DFlash2 verify (`m in 1..=32`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_w4cert_plan_tree(
+    sc: &NemoChonkScratch,
+    slot_idx: usize,
+    m: usize,
+    pure_greedy: bool,
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    top_k: usize,
+    rep_pen: f32,
+    freq_pen: f32,
+    pres_pen: f32,
+    no_masks: bool,
+    want_lp: bool,
+) -> Option<W4CertPlan> {
+    if pure_greedy {
+        return build_w4cert_plan_greedy(sc, m, no_masks, want_lp);
+    }
+    if !(1..=NC_MAX_VERIFY).contains(&m)
+        || !no_masks
+        || want_lp
+        || sc.w4_cert.is_none()
+        || crate::numerics::numerics_bitwise()
+    {
+        return None;
+    }
+    let (delta, tk) = w4cert_lane_cut(temp, top_p, min_p, top_k, rep_pen, freq_pen, pres_pen)?;
+    let hp = sc.pen_hist_ptr_opt(slot_idx);
+    let has_pen = hp != 0
+        && ((rep_pen > 0.0 && (rep_pen - 1.0).abs() > 1e-6)
+            || freq_pen.abs() > 1e-6
+            || pres_pen.abs() > 1e-6);
+    Some(W4CertPlan {
+        row_deltas: vec![delta; m],
+        row_topks: vec![tk; m],
+        has_pen,
+        lane_hist_ptrs: vec![hp],
+        lane_rep_pen: vec![if rep_pen > 0.0 { rep_pen } else { 1.0 }],
+        lane_freq_pen: vec![freq_pen],
+        lane_pres_pen: vec![pres_pen],
+    })
+}
+
+/// Launch GPU `W4Cert` certified LM-head inside CUDA Graph or eager stream (`M = 1..=32`).
+pub fn run_w4cert_lm_head(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    sc: &NemoChonkScratch,
+    m_tot: usize,
+    has_pen: bool,
+    tree_anc_mask_ptr: u64,
+) -> Result<()> {
+    let w4c = sc
+        .w4_cert
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("run_w4cert_lm_head called without sc.w4_cert"))?;
+    let (hp, rt, rl, rp, fp, pp) = if has_pen {
+        (
+            dp(&sc.vp_hist_ptrs),
+            dp(&sc.tok_ids),
+            dp(&sc.batch_row_lane),
+            dp(&sc.vp_rep_pens),
+            dp(&sc.vp_freq_pens),
+            dp(&sc.vp_pres_pens),
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0)
+    };
+    // W6Cert (`INT6-b32`) runs strict `rad_scale = 1.0` (0-ULP; median CS rad = 2.23 on Nano
+    // dim=3072 and 2.12 on Flash dim=5632 -> 0% overflow). W4Cert (`NVFP4`) uses calibrated
+    // `rad_scale = 0.18` (10.0σ / 1.70 logits on Nano; 13.5σ / 1.63 logits on Flash dim=5632
+    // because Flash norm.weight RMS=1.447 < Nano 1.944 -> 0% overflow, 0.00000 KL vs MXFP8).
+    let rad_scale = if w4c.is_w6 { 1.0f32 } else { 0.18f32 };
+    k.w4cert_lm_head_f32(
+        &model.output,
+        dp(&w4c.w4_buf),
+        dp(&w4c.gs_row),
+        dp(&w4c.rho_seg),
+        dp(&w4c.inv_d),
+        w4c.is_w6,
+        rad_scale,
+        dp(&sc.h_final),
+        dp(&sc.logits_f32),
+        dp(&sc.w4c_x_seg),
+        dp(&sc.topk_chunk_cands),
+        dp(&sc.topk_ids),
+        dp(&sc.topk_vals),
+        dp(&sc.w4c_row_delta),
+        dp(&sc.w4c_row_topk),
+        dp(&sc.w4c_cut),
+        dp(&sc.w4c_surv_ids),
+        dp(&sc.w4c_surv_cnt),
+        dp(&sc.w4c_surv_ovf),
+        m_tot,
+        model.shard.v0,
+        crate::nemochonk::model::scratch::NC_W4C_CAP,
+        hp,
+        rt,
+        rl,
+        rp,
+        fp,
+        pp,
+        if has_pen { tree_anc_mask_ptr } else { 0 },
     )
 }
 
@@ -3432,6 +4374,41 @@ pub fn forward_trunk_tokens_with_taps_ex(
     df2_taps: Option<Df2TapSpec<'_>>,
     cs_argmax: bool,
 ) -> Result<()> {
+    forward_trunk_tokens_with_taps_w4c(
+        k,
+        model,
+        xport,
+        state,
+        sc,
+        tokens,
+        record_journal,
+        all_row_logits,
+        graphs,
+        slot_tag,
+        hook,
+        df2_taps,
+        cs_argmax,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_trunk_tokens_with_taps_w4c(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    xport: &NemoChonkXport,
+    state: &mut NemoChonkState,
+    sc: &mut NemoChonkScratch,
+    tokens: &[i32],
+    record_journal: bool,
+    all_row_logits: bool,
+    graphs: Option<&mut GraphCache<NcGraphKey, ()>>,
+    slot_tag: usize,
+    hook: Option<&mut ParityHook<'_>>,
+    df2_taps: Option<Df2TapSpec<'_>>,
+    cs_argmax: bool,
+    w4_cert: Option<&W4CertPlan>,
+) -> Result<()> {
     forward_trunk_tokens_with_taps_inner_ex(
         k,
         model,
@@ -3447,6 +4424,7 @@ pub fn forward_trunk_tokens_with_taps_ex(
         df2_taps,
         false,
         cs_argmax,
+        w4_cert,
     )
 }
 
@@ -3481,6 +4459,7 @@ fn forward_trunk_tokens_with_taps_inner(
         df2_taps,
         immediate_capture,
         false,
+        None,
     )
 }
 
@@ -3500,6 +4479,7 @@ fn forward_trunk_tokens_with_taps_inner_ex(
     df2_taps: Option<Df2TapSpec<'_>>,
     immediate_capture: bool,
     cs_argmax: bool,
+    w4_cert: Option<&W4CertPlan>,
 ) -> Result<()> {
     ensure!(!tokens.is_empty(), "empty tokens in forward_trunk_tokens");
     let dim = model.cfg.dim;
@@ -3507,7 +4487,7 @@ fn forward_trunk_tokens_with_taps_inner_ex(
 
     if hook.is_none()
         && tokens.len() <= NC_MAX_VERIFY
-        && (graphs.is_some() || cs_argmax)
+        && (graphs.is_some() || cs_argmax || w4_cert.is_some())
         && (tokens.len() == 1 || all_row_logits)
     {
         let m = tokens.len();
@@ -3516,7 +4496,7 @@ fn forward_trunk_tokens_with_taps_inner_ex(
             row_start: 0,
             row_len: m,
         };
-        return forward_trunk_batched_lanes_with_taps_ex(
+        return forward_trunk_batched_lanes_with_taps_w4c(
             k,
             model,
             xport,
@@ -3528,6 +4508,7 @@ fn forward_trunk_tokens_with_taps_inner_ex(
             graphs,
             df2_taps,
             cs_argmax,
+            w4_cert,
         );
     }
 
@@ -3715,6 +4696,27 @@ pub fn save_h_final_row_to_slot(
     let dim = sc.dim;
     let src = dp(&sc.h_final) + (row_idx * dim * 2) as u64;
     k.ptx.dtod_async(dp(&state.slot_h_final), src, dim * 2)?;
+    if let Some(ref hf) = sc.mtp_h_fused {
+        let msrc = dp(hf) + (row_idx * dim * 2) as u64;
+        k.ptx.dtod_async(dp(&state.slot_h_mtp), msrc, dim * 2)?;
+    }
+    Ok(())
+}
+
+/// Copy only the 3-tap fused MTP hidden row into `state.slot_h_mtp` when `slot_h_final` was
+/// already copied inside a fused GPU verify kernel (`save_h_done == true`). Zero-op without 3-tap.
+#[inline]
+pub fn save_h_mtp_row_to_slot(
+    k: &NemoChonkKernels,
+    state: &NemoChonkState,
+    sc: &NemoChonkScratch,
+    row_idx: usize,
+) -> Result<()> {
+    if let Some(ref hf) = sc.mtp_h_fused {
+        let dim = sc.dim;
+        let msrc = dp(hf) + (row_idx * dim * 2) as u64;
+        k.ptx.dtod_async(dp(&state.slot_h_mtp), msrc, dim * 2)?;
+    }
     Ok(())
 }
 
@@ -3780,13 +4782,71 @@ fn forward_mtp_core(
     k.dense_gemm(&mtp.linear, dp(&sc.mtp_concat), dp(&sc.mtp_x), m, 2 * dim)?;
 
     // 3. Attention norm + DSA (exact BF16 KV `kv_mode = 1`!)
+    //    Bit-exact KV-only refresh when `!compute_last_logits`: write K/V (+ optional indexer K/bounds)
+    //    into `mtp_cache` and skip MQA attention, `wo`, TP AllReduce, and MoE FFN!
+    k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.attention_norm), dp(&sc.x_attn), m, dim, eps)?;
+    if !compute_last_logits {
+        let dsa_hn = model.shard.dsa_hn;
+        let qkv_stride = (dsa_hn + 2) * 256;
+        k.dense_gemm(&mtp.dsa.w_qkv, dp(&sc.x_attn), dp(&sc.dsa_qkv), m, dim)?;
+        let q_ptr = dp(&sc.dsa_qkv);
+        let k_ptr = q_ptr + (dsa_hn * 256 * 2) as u64;
+        let v_ptr = k_ptr + (256 * 2) as u64;
+        let k_idx_ptr = if let Some(ref idx_w) = mtp.dsa.indexer {
+            k.dense_gemm(&idx_w.wk, dp(&sc.x_attn), dp(&sc.dsa_idx_k_raw), m, dim)?;
+            k.layernorm_bf16(
+                dp(&sc.dsa_idx_k_raw),
+                dp(&idx_w.k_norm_w),
+                dp(&idx_w.k_norm_b),
+                dp(&sc.dsa_idx_k_norm),
+                m,
+                128,
+                mtp_cfg.dsa.norm_eps,
+            )?;
+            dp(&sc.dsa_idx_k_norm)
+        } else {
+            0u64
+        };
+        k.dsa_kv_write(
+            k_ptr,
+            v_ptr,
+            k_idx_ptr,
+            mtp_cache.kv_ptr(),
+            mtp_cache.idx_k_ptr(),
+            pos_ptr,
+            m,
+            start_pos,
+            1, // exact BF16 KV for MTP
+            qkv_stride,
+            qkv_stride,
+        )?;
+        let pb_ptr = mtp_cache.idx_pb_ptr();
+        if mtp.dsa.indexer.is_some() && pb_ptr != 0 {
+            if pos_ptr != 0 {
+                k.dsa_page_bounds_build_dyn(mtp_cache.idx_k_ptr(), pb_ptr, pos_ptr, sc.idx_max_pages)?;
+            } else {
+                let first_p = start_pos / DSA_PAGE_SIZE;
+                let end_p = (start_pos + m) / DSA_PAGE_SIZE;
+                if end_p > first_p {
+                    k.dsa_page_bounds_build_range(
+                        mtp_cache.idx_k_ptr(),
+                        pb_ptr,
+                        first_p,
+                        end_p - first_p,
+                        sc.idx_max_pages,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let bf16_wire = tp_dist && xport.supports_bf16_native();
     let (u_attn_ptr, u_attn_f32) = if tp_dist && !bf16_wire {
         (dp(&sc.ar_f32), true)
     } else {
         (dp(&sc.u_attn), false)
     };
-    k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.attention_norm), dp(&sc.x_attn), m, dim, eps)?;
     run_dsa_mixer(
         k,
         model,
@@ -3806,10 +4866,6 @@ fn forward_mtp_core(
         use_sparse_idx,
         pos_ptr != 0 && use_sparse_idx && start_pos + m >= DSA_IDX_PRUNE_MIN_SEQ,
     )?;
-
-    if !compute_last_logits {
-        return Ok(());
-    }
 
     run_mtp_ffn_tail(
         k,
@@ -3928,8 +4984,21 @@ pub fn forward_mtp_step(
 ) -> Result<()> {
     let m = tok_ids_shifted.len();
     let start_pos = state.mtp_seq_len;
+    let eff_h_ptr = if let Some(ref hf) = sc.mtp_h_fused {
+        let h_base = dp(&sc.h_final);
+        let h_end = h_base + (cudarc::driver::DeviceSlice::len(&sc.h_final) * 2) as u64;
+        if h_in_ptr >= h_base && h_in_ptr < h_end {
+            dp(hf) + (h_in_ptr - h_base)
+        } else if h_in_ptr == dp(&state.slot_h_final) {
+            dp(&state.slot_h_mtp)
+        } else {
+            h_in_ptr
+        }
+    } else {
+        h_in_ptr
+    };
     k.ptx.htod_async(tok_ids_shifted, dp(&sc.tok_ids))?;
-    forward_mtp_core(k, model, xport, state, sc, m, start_pos, 0, false, h_in_ptr, compute_last_logits, false)?;
+    forward_mtp_core(k, model, xport, state, sc, m, start_pos, 0, false, eff_h_ptr, compute_last_logits, false)?;
     state.mtp_seq_len += m;
     Ok(())
 }
@@ -3937,7 +5006,7 @@ pub fn forward_mtp_step(
 /// CUDA-Graphed single-token MTP step (`m == 1`, zero recapture via `sc.d_mtp_pos`).
 /// Uses `ST-SAMP-014` Two-Stage NVFP4 Draft Head + exact `bf12` Top-256 re-rank inside the graph
 /// when `compute_last_logits && model.draft_head.is_some()` (call `draft_sample_from_rerank` after!).
-/// `mtp_mode`: `1` = read `sc.mtp_h`, `2` = read `state.slot_h_final`.
+/// `mtp_mode`: `1` = read `sc.mtp_h`, `2` = read `state.slot_h_final` (or `slot_h_mtp` when 3-tap is active).
 #[allow(clippy::too_many_arguments)]
 pub fn forward_mtp_step_graphed(
     k: &NemoChonkKernels,
@@ -3952,7 +5021,11 @@ pub fn forward_mtp_step_graphed(
     slot_tag: usize,
 ) -> Result<()> {
     let h_in_ptr = if mtp_mode == 2 {
-        dp(&state.slot_h_final)
+        if model.has_mtp_3tap() {
+            dp(&state.slot_h_mtp)
+        } else {
+            dp(&state.slot_h_final)
+        }
     } else {
         dp(&sc.mtp_h)
     };
@@ -4302,6 +5375,28 @@ pub fn forward_trunk_tree_with_taps(
     slot_tag: usize,
     df2_taps: Option<Df2TapSpec<'_>>,
 ) -> Result<()> {
+    forward_trunk_tree_with_taps_w4c(
+        k, model, xport, state, sc, tokens, parents, anc_masks, save_mask, graphs, slot_tag,
+        df2_taps, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_trunk_tree_with_taps_w4c(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    xport: &NemoChonkXport,
+    state: &mut NemoChonkState,
+    sc: &mut NemoChonkScratch,
+    tokens: &[i32],
+    parents: &[i32],
+    anc_masks: &[u32],
+    save_mask: u32,
+    graphs: Option<&mut GraphCache<NcGraphKey, ()>>,
+    slot_tag: usize,
+    df2_taps: Option<Df2TapSpec<'_>>,
+    w4_cert: Option<&W4CertPlan>,
+) -> Result<()> {
     let m = tokens.len();
     ensure!(
         m >= 1 && m <= NC_MAX_SPEC_LANES && parents.len() == m && anc_masks.len() == m,
@@ -4309,6 +5404,7 @@ pub fn forward_trunk_tree_with_taps(
     );
     let dim = model.cfg.dim;
     let tap_mode_id: u8 = df2_taps.map_or(0, |ts| ts.kind as u8);
+    let w4c_mode: u8 = w4_cert.map_or(0, |p| if p.has_pen { 2 } else { 1 });
     let start_pos = state.seq_len;
     let use_sparse = start_pos + m > model.cfg.dsa.topk;
     {
@@ -4319,9 +5415,22 @@ pub fn forward_trunk_tree_with_taps(
         up.push_slice(dp(&sc.tree_parents), parents)?;
         up.push_slice(dp(&sc.tree_anc_masks), anc_masks)?;
         up.push_slice(dp(&sc.tree_save_mask), &[save_mask])?;
+        if let Some(w4c) = w4_cert {
+            up.push_slice(dp(&sc.w4c_row_delta), &w4c.row_deltas[..m])?;
+            up.push_slice(dp(&sc.w4c_row_topk), &w4c.row_topks[..m])?;
+            if w4c.has_pen {
+                let zeros = [0i32; NC_MAX_SPEC_LANES];
+                up.push_slice(dp(&sc.batch_row_lane), &zeros[..m])?;
+                up.push_slice(dp(&sc.vp_hist_ptrs), &w4c.lane_hist_ptrs[..1])?;
+                up.push_slice(dp(&sc.vp_rep_pens), &w4c.lane_rep_pen[..1])?;
+                up.push_slice(dp(&sc.vp_freq_pens), &w4c.lane_freq_pen[..1])?;
+                up.push_slice(dp(&sc.vp_pres_pens), &w4c.lane_pres_pen[..1])?;
+            }
+        }
         up.commit()?;
     }
 
+    let core_logits_rows = if w4_cert.is_some() { 0 } else { m };
     if let Some(gc) = graphs {
         use cudarc::driver::sys;
         let key = NcGraphKey::SingleTree {
@@ -4330,6 +5439,7 @@ pub fn forward_trunk_tree_with_taps(
             use_sparse_idx: use_sparse,
             logits_rows: m,
             df2_taps: tap_mode_id,
+            w4_cert: w4c_mode,
         };
         let pos_ptr = sc.d_pos_ptr();
         if let Some((exec, _)) = gc.get_for_replay(&key) {
@@ -4361,11 +5471,15 @@ pub fn forward_trunk_tree_with_taps(
                 use_sparse,
                 false,
                 0,
-                m,
+                core_logits_rows,
                 None,
                 df2_taps,
                 true,
-            )
+            )?;
+            if let Some(w4c) = w4_cert {
+                run_w4cert_lm_head(k, model, sc, m, w4c.has_pen, dp(&sc.tree_anc_masks))?;
+            }
+            Ok(())
         })?;
         state.seq_len += m;
         return Ok(());
@@ -4393,11 +5507,14 @@ pub fn forward_trunk_tree_with_taps(
         use_sparse,
         false,
         0,
-        m,
+        core_logits_rows,
         None,
         df2_taps,
         true,
     )?;
+    if let Some(w4c) = w4_cert {
+        run_w4cert_lm_head(k, model, sc, m, w4c.has_pen, dp(&sc.tree_anc_masks))?;
+    }
     state.seq_len += m;
     Ok(())
 }
@@ -5741,6 +6858,27 @@ pub fn forward_trunk_batched_lanes_with_taps_ex(
     df2_taps: Option<Df2TapSpec<'_>>,
     cs_argmax: bool,
 ) -> Result<()> {
+    forward_trunk_batched_lanes_with_taps_w4c(
+        k, model, xport, slots, sc, lanes, tokens, record_journal, graphs, df2_taps, cs_argmax,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_trunk_batched_lanes_with_taps_w4c(
+    k: &NemoChonkKernels,
+    model: &NemoChonkModelDev,
+    xport: &NemoChonkXport,
+    slots: &mut [NemoChonkState],
+    sc: &mut NemoChonkScratch,
+    lanes: &[BatchedLaneDesc],
+    tokens: &[i32],
+    record_journal: bool,
+    graphs: Option<&mut GraphCache<NcGraphKey, ()>>,
+    df2_taps: Option<Df2TapSpec<'_>>,
+    cs_argmax: bool,
+    w4_cert: Option<&W4CertPlan>,
+) -> Result<()> {
     let batch_b = lanes.len();
     let m_tot = tokens.len();
     ensure!(
@@ -5830,6 +6968,16 @@ pub fn forward_trunk_batched_lanes_with_taps_ex(
             up.push_slice(dp(&sc.batch_dsa_idx_ptrs), &dsa_ix)?;
             up.push_slice(dp(&sc.batch_dsa_pb_ptrs), &dsa_pb)?;
         }
+        if let Some(w4c) = w4_cert {
+            up.push_slice(dp(&sc.w4c_row_delta), &w4c.row_deltas[..m_tot])?;
+            up.push_slice(dp(&sc.w4c_row_topk), &w4c.row_topks[..m_tot])?;
+            if w4c.has_pen {
+                up.push_slice(dp(&sc.vp_hist_ptrs), &w4c.lane_hist_ptrs[..batch_b])?;
+                up.push_slice(dp(&sc.vp_rep_pens), &w4c.lane_rep_pen[..batch_b])?;
+                up.push_slice(dp(&sc.vp_freq_pens), &w4c.lane_freq_pen[..batch_b])?;
+                up.push_slice(dp(&sc.vp_pres_pens), &w4c.lane_pres_pen[..batch_b])?;
+            }
+        }
         up.commit()?;
     }
 
@@ -5839,6 +6987,7 @@ pub fn forward_trunk_batched_lanes_with_taps_ex(
         && (raw_shared == 0 || batch_b <= 8 || max_slen >= 2 * raw_shared);
     let shared_prefix = if idx_prune && batch_b <= 2 { 0 } else { raw_shared };
     let tap_mode_id: u8 = df2_taps.map_or(0, |ts| ts.kind as u8);
+    let w4c_mode: u8 = w4_cert.map_or(0, |p| if p.has_pen { 2 } else { 1 });
     let key = NcGraphKey::BatchedTrunk {
         m_tot,
         batch_b,
@@ -5849,7 +6998,9 @@ pub fn forward_trunk_batched_lanes_with_taps_ex(
         shared_prefix,
         df2_taps: tap_mode_id,
         cs_argmax,
+        w4_cert: w4c_mode,
     };
+    let run_full_lm = !cs_argmax && w4_cert.is_none();
     run_batched_graphed(k, graphs, key, || {
         forward_trunk_batched_lanes_body_ex(
             k,
@@ -5865,10 +7016,12 @@ pub fn forward_trunk_batched_lanes_with_taps_ex(
             shared_prefix,
             record_journal,
             df2_taps,
-            !cs_argmax,
+            run_full_lm,
             false,
         )?;
-        if cs_argmax {
+        if let Some(w4c) = w4_cert {
+            run_w4cert_lm_head(k, model, sc, m_tot, w4c.has_pen, 0)?;
+        } else if cs_argmax {
             run_cs_greedy_argmax(k, model, xport, sc, m_tot)?;
         }
         Ok(())
@@ -6019,7 +7172,7 @@ pub fn forward_trunk_batched_lanes_prefill(
         false,
         df2_taps,
         false,
-        done_lane_indices.is_empty() && df2_taps.is_none(),
+        done_lane_indices.is_empty() && df2_taps.is_none() && model.mtp.is_none(),
     )?;
 
     if !done_lane_indices.is_empty() {
@@ -6030,14 +7183,14 @@ pub fn forward_trunk_batched_lanes_prefill(
             save_h_final_row_to_slot(k, &slots[ln.slot_idx], sc, tail_row)?;
             src_rows.push(tail_row);
         }
+        // Gather finished lanes' tail rows into `sc.x_attn` rather than compacting `sc.h_final`
+        // in place so full `[0..m_tot)` `sc.h_final` (and `sc.mtp_h_fused`) stays intact for MTP KV priming.
         for (dst_i, &src_row) in src_rows.iter().enumerate() {
-            if src_row != dst_i {
-                let dst = dp(&sc.h_final) + (dst_i * dim * 2) as u64;
-                let src = dp(&sc.h_final) + (src_row * dim * 2) as u64;
-                k.ptx.dtod_async(dst, src, dim * 2)?;
-            }
+            let dst = dp(&sc.x_attn) + (dst_i * dim * 2) as u64;
+            let src = dp(&sc.h_final) + (src_row * dim * 2) as u64;
+            k.ptx.dtod_async(dst, src, dim * 2)?;
         }
-        k.lm_head_f32(&model.output, dp(&sc.h_final), dp(&sc.logits_f32), src_rows.len())?;
+        k.lm_head_f32(&model.output, dp(&sc.x_attn), dp(&sc.logits_f32), src_rows.len())?;
     }
 
     for ln in lanes {
@@ -6139,6 +7292,7 @@ fn forward_trunk_batched_lanes_body_ex(
         }
         consumer_primed = false;
         emit_df2_pre_mixer_tap(k, sc, blk.mixer_ckpt_idx, m_tot, dim, df2_taps)?;
+        emit_mtp3t_pre_mixer_tap(k, model, sc, blk.block_idx, m_tot, dim, eps)?;
 
         let is_shortcut_moe = matches!(blk.ffn, FfnDev::ShortcutMoe { .. });
         let use_bf16_attn_ar = bf16_wire && !is_shortcut_moe;
@@ -6149,7 +7303,7 @@ fn forward_trunk_batched_lanes_body_ex(
         };
         let can_fork = match &blk.ffn {
             FfnDev::ShortcutMoe { moe, .. } => {
-                m_tot <= 16
+                m_tot <= 32
                     && !is_last_skip
                     && !matches!(
                         moe.down_proj,
@@ -6159,6 +7313,7 @@ fn forward_trunk_batched_lanes_body_ex(
             _ => false,
         };
 
+        let moe_li = model.cfg.blocks[li].moe_idx;
         if can_fork {
             if let FfnDev::ShortcutMoe { moe, .. } = &blk.ffn {
                 let z_dst = if tp_dist {
@@ -6167,7 +7322,7 @@ fn forward_trunk_batched_lanes_body_ex(
                     dp(&sc.moe_z_f32)
                 };
                 k.run_on_side(|| {
-                    run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_tot, record_journal)
+                    run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_tot, record_journal, moe_li)
                 })?;
             }
         }
@@ -6233,7 +7388,7 @@ fn forward_trunk_batched_lanes_body_ex(
                 } else {
                     dp(&sc.moe_z_f32)
                 };
-                run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_tot, record_journal)?;
+                run_routed_experts_local(k, model, moe, dp(&sc.x_sc), z_dst, sc, m_tot, record_journal, moe_li)?;
             }
             if tp_dist {
                 if m_tot <= 32 {
@@ -6561,6 +7716,7 @@ fn forward_trunk_batched_lanes_body_ex(
         )?;
     }
     emit_df2_final_tap(k, model, sc, m_tot, dim, df2_taps)?;
+    emit_mtp3t_final_and_fuse(k, model, sc, 0, m_tot, dim, eps)?;
     if run_lm_head {
         k.lm_head_f32(&model.output, dp(&sc.h_final), dp(&sc.logits_f32), m_tot)?;
     }
@@ -6736,10 +7892,15 @@ fn forward_mtp_batched_lanes_inner(
     let need_reprime = !matches!(h_src, MtpBatchedHSrc::ScratchMtpH);
     let mut h_ptrs = [0u64; NC_MAX_VERIFY];
     let mut src_rows = [0i32; NC_MAX_VERIFY];
+    let use_3tap = model.has_mtp_3tap();
     match h_src {
         MtpBatchedHSrc::SlotH => {
             for (b, &sidx) in slot_idxs.iter().enumerate() {
-                h_ptrs[b] = dp(&slots[sidx].slot_h_final);
+                h_ptrs[b] = if use_3tap {
+                    dp(&slots[sidx].slot_h_mtp)
+                } else {
+                    dp(&slots[sidx].slot_h_final)
+                };
                 src_rows[b] = -((b as i32) + 1);
             }
         }
@@ -6774,8 +7935,13 @@ fn forward_mtp_batched_lanes_inner(
     }
 
     if need_reprime {
+        let h_gather_base = if use_3tap {
+            sc.mtp_h_fused.as_ref().map_or(dp(&sc.h_final), dp)
+        } else {
+            dp(&sc.h_final)
+        };
         k.gather_reprime_h_bf16(
-            dp(&sc.h_final),
+            h_gather_base,
             dp(&sc.vp_slot_h_ptrs),
             dp(&sc.reprime_src_rows),
             dp(&sc.mtp_h),
@@ -6853,13 +8019,64 @@ fn forward_mtp_batched_lanes_body(
     )?;
     k.dense_gemm(&mtp.linear, dp(&sc.mtp_concat), dp(&sc.mtp_x), batch_b, 2 * dim)?;
 
+    k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.attention_norm), dp(&sc.x_attn), batch_b, dim, eps)?;
+    if !compute_logits {
+        let dsa_hn = model.shard.dsa_hn;
+        let qkv_stride = (dsa_hn + 2) * 256;
+        k.dense_gemm(&mtp.dsa.w_qkv, dp(&sc.x_attn), dp(&sc.dsa_qkv), batch_b, dim)?;
+        let q_ptr = dp(&sc.dsa_qkv);
+        let k_ptr = q_ptr + (dsa_hn * 256 * 2) as u64;
+        let v_ptr = k_ptr + (256 * 2) as u64;
+        let k_idx_ptr = if let Some(ref idx_w) = mtp.dsa.indexer {
+            k.dense_gemm(&idx_w.wk, dp(&sc.x_attn), dp(&sc.dsa_idx_k_raw), batch_b, dim)?;
+            k.layernorm_bf16(
+                dp(&sc.dsa_idx_k_raw),
+                dp(&idx_w.k_norm_w),
+                dp(&idx_w.k_norm_b),
+                dp(&sc.dsa_idx_k_norm),
+                batch_b,
+                128,
+                mtp_cfg.dsa.norm_eps,
+            )?;
+            dp(&sc.dsa_idx_k_norm)
+        } else {
+            0u64
+        };
+        let kv_ptrs = sc.batch_dsa_kv_ptrs_layer(nd);
+        let idx_ptrs = sc.batch_dsa_idx_ptrs_layer(nd);
+        let pb_ptrs = sc.batch_dsa_pb_ptrs_layer(nd);
+        k.dsa_kv_write_batched(
+            k_ptr,
+            v_ptr,
+            k_idx_ptr,
+            kv_ptrs,
+            idx_ptrs,
+            dp(&sc.batch_row_lane),
+            dp(&sc.batch_row_pos),
+            batch_b,
+            1, // exact BF16 KV for MTP
+            qkv_stride,
+            qkv_stride,
+        )?;
+        if mtp.dsa.indexer.is_some() {
+            k.dsa_page_bounds_build_batched(
+                idx_ptrs,
+                pb_ptrs,
+                dp(&sc.batch_row_starts),
+                dp(&sc.batch_row_pos),
+                batch_b,
+                sc.idx_max_pages,
+            )?;
+        }
+        return Ok(());
+    }
+
     let bf16_wire = tp_dist && xport.supports_bf16_native();
     let (u_attn_ptr, u_attn_f32) = if tp_dist && !bf16_wire {
         (dp(&sc.ar_f32), true)
     } else {
         (dp(&sc.u_attn), false)
     };
-    k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.attention_norm), dp(&sc.x_attn), batch_b, dim, eps)?;
     run_dsa_mixer_batched(
         k,
         model,
@@ -6882,10 +8099,6 @@ fn forward_mtp_batched_lanes_body(
         0,
         false,
     )?;
-
-    if !compute_logits {
-        return Ok(());
-    }
 
     run_mtp_ffn_tail(
         k,
@@ -6945,7 +8158,7 @@ fn run_mtp_ffn_tail(
         } else {
             dp(&sc.moe_z_f32)
         };
-        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_sc), z_dst, sc, m, false)?;
+        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_sc), z_dst, sc, m, false, None)?;
         if tp_dist {
             if bf16_wire {
                 let ok_attn = xport.all_reduce_bf16_native(&k.dev, k.stream(), u_attn_bf16_ptr, m * dim)?;
@@ -7037,7 +8250,7 @@ fn run_mtp_ffn_tail(
             k.bf16_add_f32_inplace(dp(&sc.mtp_x), dp(&sc.ar_f32), m * dim)?;
         }
         k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.ffn_norm), dp(&sc.x_attn), m, dim, eps)?;
-        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_attn), dp(&sc.moe_z_f32), sc, m, false)?;
+        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_attn), dp(&sc.moe_z_f32), sc, m, false, None)?;
         xport.all_reduce_act(&k.dev, k.stream(), dp(&sc.moe_z_f32), m * d_lat)?;
         k.rmsnorm_f32_to_bf16(dp(&sc.moe_z_f32), dp(&mtp.moe.routed_norm), dp(&sc.moe_z_norm), m, d_lat, eps)?;
         let z_shard_ptr = dp(&sc.moe_z_norm) + (model.shard.lat_i0 * 2) as u64;
@@ -7080,7 +8293,7 @@ fn run_mtp_ffn_tail(
     } else {
         k.bf16_add_inplace(dp(&sc.mtp_x), u_attn_bf16_ptr, m * dim)?;
         k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.ffn_norm), dp(&sc.x_attn), m, dim, eps)?;
-        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_attn), dp(&sc.moe_z_f32), sc, m, false)?;
+        run_routed_experts_local(k, model, &mtp.moe, dp(&sc.x_attn), dp(&sc.moe_z_f32), sc, m, false, None)?;
         k.dense_gemm(&mtp.moe.up_proj, dp(&sc.moe_z_norm), dp(&sc.u_routed), m, d_lat)?;
         k.dense_gemm_relu2(&mtp.moe.shared_w1, dp(&sc.x_attn), dp(&sc.ffn_h), m, dim, clamp_c)?;
         run_dense_w2(
@@ -8220,8 +9433,11 @@ pub fn gpu_verify_tree_dists(
     Ok((Some((dist_packed, dist_n)), false))
 }
 
-/// Batched MTP KV-only catch-up / REPRIME across `<= 32` lanes using `gather_reprime_h_bf16`
-/// (`sc.h_final[h_row]` -> `sc.mtp_h`) and cached `compute_logits = false` CUDA Graphs (`ST-SPEC-025`).
+/// Batched MTP KV-only catch-up / trunk-backed refresh across `<= 32` lanes using
+/// `gather_reprime_h_bf16` (`sc.h_final`/`sc.mtp_h_fused[h_row]` -> `sc.mtp_h`).
+/// - When `max_steps == 1`: replays cached `compute_logits = false` CUDA Graphs (`ST-SPEC-025`).
+/// - When `max_steps >= 2`: flattens all `(lane, h_row, tok, pos)` rows across lanes into ONE
+///   single KV-only `m_tot` GEMM sweep (`mtp.linear` + `w_qkv` read ONCE instead of `max_steps`x!).
 pub fn commit_mtp_extra_batched(
     k: &NemoChonkKernels,
     model: &NemoChonkModelDev,
@@ -8235,15 +9451,15 @@ pub fn commit_mtp_extra_batched(
     if max_steps == 0 {
         return Ok(());
     }
-    for step in 0..max_steps {
-        let mut sidxs = Vec::new();
-        let mut h_rows = Vec::new();
-        let mut toks = Vec::new();
+    if max_steps == 1 {
+        let mut sidxs = Vec::with_capacity(extra_items.len());
+        let mut h_rows = Vec::with_capacity(extra_items.len());
+        let mut toks = Vec::with_capacity(extra_items.len());
         for &(slot_idx, h_off0, seq) in extra_items {
-            if step < seq.len() {
+            if !seq.is_empty() {
                 sidxs.push(slot_idx);
-                h_rows.push((h_off0 + step) as i32);
-                toks.push(seq[step]);
+                h_rows.push(h_off0 as i32);
+                toks.push(seq[0]);
             }
         }
         for ((cs, ch), ct) in sidxs
@@ -8263,6 +9479,168 @@ pub fn commit_mtp_extra_batched(
                 false,
                 graphs.as_deref_mut(),
             )?;
+        }
+        return Ok(());
+    }
+
+    let mtp = model
+        .mtp
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("MTP weights not loaded"))?;
+    let mtp_cfg = model
+        .cfg
+        .mtp
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("MTP config absent"))?;
+    let dim = model.cfg.dim;
+    let eps = model.cfg.norm_eps;
+    let nd = sc.num_dsa;
+    let dsa_hn = model.shard.dsa_hn;
+    let qkv_stride = (dsa_hn + 2) * 256;
+    let h_gather_base = if model.has_mtp_3tap() {
+        sc.mtp_h_fused.as_ref().map_or(dp(&sc.h_final), dp)
+    } else {
+        dp(&sc.h_final)
+    };
+
+    // Group non-empty items into chunks of <= NC_MAX_SPEC_LANES lanes and <= sc.max_m total rows.
+    let mut item_i = 0usize;
+    while item_i < extra_items.len() {
+        let mut batch_b = 0usize;
+        let mut m_tot = 0usize;
+        let mut kv_ptrs = [0u64; NC_MAX_SPEC_LANES];
+        let mut ix_ptrs = [0u64; NC_MAX_SPEC_LANES];
+        let mut toks_flat: Vec<i32> = Vec::new();
+        let mut src_rows_flat: Vec<i32> = Vec::new();
+        let mut row_lane_flat: Vec<i32> = Vec::new();
+        let mut row_pos_flat: Vec<i32> = Vec::new();
+        let mut advance: Vec<(usize, usize, usize)> = Vec::new();
+
+        while item_i < extra_items.len() && batch_b < NC_MAX_SPEC_LANES {
+            let (slot_idx, h_off0, seq) = extra_items[item_i];
+            if seq.is_empty() {
+                item_i += 1;
+                continue;
+            }
+            if m_tot > 0 && m_tot + seq.len() > sc.max_m {
+                break;
+            }
+            let take = seq.len().min(sc.max_m);
+            let pos0 = slots[slot_idx].mtp_seq_len;
+            let mc = slots[slot_idx]
+                .mtp_cache
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("MTP KV cache missing for slot {slot_idx}"))?;
+            kv_ptrs[batch_b] = mc.kv_ptr();
+            ix_ptrs[batch_b] = mc.idx_k_ptr();
+            for j in 0..take {
+                toks_flat.push(seq[j]);
+                src_rows_flat.push((h_off0 + j) as i32);
+                row_lane_flat.push(batch_b as i32);
+                row_pos_flat.push((pos0 + j) as i32);
+            }
+            advance.push((slot_idx, pos0, take));
+            m_tot += take;
+            batch_b += 1;
+            item_i += 1;
+        }
+        if m_tot == 0 {
+            break;
+        }
+
+        {
+            let mut ring = k.dma_ring().lock();
+            let mut up = ring.begin_upload_raw(k.stream());
+            up.push_slice(dp(&sc.tok_ids), &toks_flat)?;
+            up.push_slice(dp(&sc.reprime_src_rows), &src_rows_flat)?;
+            up.push_slice(dp(&sc.batch_row_lane), &row_lane_flat)?;
+            up.push_slice(dp(&sc.batch_row_pos), &row_pos_flat)?;
+            up.push_slice(sc.batch_dsa_kv_ptrs_layer(nd), &kv_ptrs[..batch_b])?;
+            up.push_slice(sc.batch_dsa_idx_ptrs_layer(nd), &ix_ptrs[..batch_b])?;
+            up.commit()?;
+        }
+
+        k.gather_reprime_h_bf16(
+            h_gather_base,
+            0,
+            dp(&sc.reprime_src_rows),
+            dp(&sc.mtp_h),
+            m_tot,
+            dim,
+        )?;
+        k.embed_gather_bf16(
+            model.tok_embeddings.device_ptr_u64(),
+            dp(&sc.tok_ids),
+            dp(&sc.u_attn),
+            m_tot,
+            dim,
+            model.cfg.vocab_size,
+            1,
+        )?;
+        k.mtp_concat_norm_bf16(
+            dp(&sc.u_attn),
+            dp(&sc.mtp_h),
+            dp(&mtp.norm_e),
+            dp(&mtp.norm_h),
+            dp(&sc.mtp_concat),
+            m_tot,
+            dim,
+            eps,
+        )?;
+        k.dense_gemm(&mtp.linear, dp(&sc.mtp_concat), dp(&sc.mtp_x), m_tot, 2 * dim)?;
+        k.rmsnorm_bf16(dp(&sc.mtp_x), dp(&mtp.attention_norm), dp(&sc.x_attn), m_tot, dim, eps)?;
+        k.dense_gemm(&mtp.dsa.w_qkv, dp(&sc.x_attn), dp(&sc.dsa_qkv), m_tot, dim)?;
+        let q_ptr = dp(&sc.dsa_qkv);
+        let k_ptr = q_ptr + (dsa_hn * 256 * 2) as u64;
+        let v_ptr = k_ptr + (256 * 2) as u64;
+        let k_idx_ptr = if let Some(ref idx_w) = mtp.dsa.indexer {
+            k.dense_gemm(&idx_w.wk, dp(&sc.x_attn), dp(&sc.dsa_idx_k_raw), m_tot, dim)?;
+            k.layernorm_bf16(
+                dp(&sc.dsa_idx_k_raw),
+                dp(&idx_w.k_norm_w),
+                dp(&idx_w.k_norm_b),
+                dp(&sc.dsa_idx_k_norm),
+                m_tot,
+                128,
+                mtp_cfg.dsa.norm_eps,
+            )?;
+            dp(&sc.dsa_idx_k_norm)
+        } else {
+            0u64
+        };
+        k.dsa_kv_write_batched(
+            k_ptr,
+            v_ptr,
+            k_idx_ptr,
+            sc.batch_dsa_kv_ptrs_layer(nd),
+            sc.batch_dsa_idx_ptrs_layer(nd),
+            dp(&sc.batch_row_lane),
+            dp(&sc.batch_row_pos),
+            m_tot,
+            1, // exact BF16 KV for MTP
+            qkv_stride,
+            qkv_stride,
+        )?;
+        for &(slot_idx, pos0, take) in &advance {
+            if mtp.dsa.indexer.is_some() {
+                if let Some(ref mc) = slots[slot_idx].mtp_cache {
+                    let pb_ptr = mc.idx_pb_ptr();
+                    if pb_ptr != 0 {
+                        let first_p = pos0 / DSA_PAGE_SIZE;
+                        let end_p = (pos0 + take) / DSA_PAGE_SIZE;
+                        if end_p > first_p {
+                            k.dsa_page_bounds_build_range(
+                                mc.idx_k_ptr(),
+                                pb_ptr,
+                                first_p,
+                                end_p - first_p,
+                                sc.idx_max_pages,
+                            )?;
+                        }
+                    }
+                }
+            }
+            slots[slot_idx].mtp_seq_len += take;
         }
     }
     Ok(())
@@ -8517,7 +9895,14 @@ pub fn forward_mtp_batched_draft_gpu(
             qdists_out[b].push(qd);
             confs_out[b].push(pd);
             cum_p *= pd;
-            if conf_stop > 0.0 && d + 1 < lim && cum_p < conf_stop {
+            // GPU already computed all `lim` draft steps; inside the `BM=8` verify tile (`1 + lim <= 8`)
+            // extra verify rows share the exact same weight bandwidth, so only prune truly dead tails (`< 0.05`).
+            let eff_stop = if 1 + lim <= 8 {
+                conf_stop.min(0.05)
+            } else {
+                conf_stop
+            };
+            if conf_stop > 0.0 && d + 1 < lim && cum_p < eff_stop {
                 break;
             }
         }
@@ -8573,7 +9958,19 @@ pub fn precapture_decode_graphs_with_taps(
             k, model, xport, state, sc, &dummy[..m], true, true, Some(graphs), slot_tag, None, None, true,
         )?;
     }
-    // 2b. DFlash2-tap variants (`m=1` plain fallback + `m=2..=8` speculative verify)
+    // 2a. Pre-warm `T >= 0` `W6Cert`/`W4Cert` certified LM-head graphs (`w4c_mode = 1`) for `m = 1..=8`!
+    if sc.w4_cert.is_some() {
+        for m in 1usize..=8usize {
+            if let Some(plan) = build_w4cert_plan_greedy(sc, m, true, false) {
+                state.seq_len = 0;
+                forward_trunk_tokens_with_taps_inner_ex(
+                    k, model, xport, state, sc, &dummy[..m], m > 1, m > 1, Some(graphs), slot_tag,
+                    None, None, true, false, Some(&plan),
+                )?;
+            }
+        }
+    }
+    // 2b. DFlash2-tap variants (`m=1` plain fallback + `m=2..=8` speculative verify, + `W6Cert`/`W4Cert`!)
     if let Some(ts) = df2_taps {
         state.seq_len = 0;
         forward_trunk_tokens_with_taps_inner(
@@ -8584,6 +9981,17 @@ pub fn precapture_decode_graphs_with_taps(
             forward_trunk_tokens_with_taps_inner(
                 k, model, xport, state, sc, &dummy[..m], true, true, Some(graphs), slot_tag, None, Some(ts), true,
             )?;
+        }
+        if sc.w4_cert.is_some() {
+            for m in 1usize..=8usize {
+                if let Some(plan) = build_w4cert_plan_greedy(sc, m, true, false) {
+                    state.seq_len = 0;
+                    forward_trunk_tokens_with_taps_inner_ex(
+                        k, model, xport, state, sc, &dummy[..m], m > 1, m > 1, Some(graphs), slot_tag,
+                        None, Some(ts), true, false, Some(&plan),
+                    )?;
+                }
+            }
         }
     }
     // 3. Bundled MTP single-step graphs (h_src=2 & 1 with logits, h_src=2 without logits)
@@ -9457,38 +10865,61 @@ mod tests {
                             k.router_topk_and_plan_global(
                                 dp(&sc.moe_logits), dp(&moe.router_biases), dp(&sc.moe_ids), dp(&sc.moe_rw),
                                 mm, cfg.moe.num_experts, top_k, cfg.moe.routed_scale, bias_mode,
-                                dp(&sc.mx_plan), shard.e_first, shard.n_local_experts, 0, 0, 0, dp(&sc.moe_local_slot), shard.rank, shard.world, 0, 0,
+                                dp(&sc.mx_plan), shard.e_first, shard.n_local_experts, 0, 0, 0, dp(&sc.moe_local_slot), shard.rank, shard.world, 0, 0, 0,
                             ).unwrap();
                         });
                         t_moe_down += time_it(&mut || {
                             k.dense_gemm(&moe.down_proj, dp(&sc.x_sc), dp(&sc.moe_z_in), mm, dim).unwrap();
                         });
-                        if let crate::nemochonk::gpu::weights::NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, geom, .. } = &moe.experts {
+                        if let crate::nemochonk::gpu::weights::NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, geom, w1_alive_mask, w2_col, .. } = &moe.experts {
                             t_moe_aq += time_it(&mut || {
                                 k.mx_act_quant(false, dp(&sc.moe_z_in), d_lat, mm, d_lat, dp(&sc.mx_xq), d_lat, dp(&sc.mx_xs), d_lat / 32).unwrap();
                             });
                             let mt1 = crate::ergo::pack::mx_mtile_bytes(d_lat / 32) as u64;
                             let mt2 = crate::ergo::pack::mx_mtile_bytes(geom.ns / 32) as u64;
-                            t_moe_mx_up += time_it(&mut || {
-                                k.mx_up_g(NcMxUpArgs {
-                                    w: w1_mx1.device_ptr_u64(), e_stride: geom.w1_bytes() as u64, mt_stride: mt1,
-                                    xq: dp(&sc.mx_xq), xs: dp(&sc.mx_xs), plan: dp(&sc.mx_plan),
-                                    hq: dp(&sc.mx_hq), hs: dp(&sc.mx_hs), e_offs: 0,
-                                    rows: mm as i32, top_k: top_k as i32, e_first: shard.e_first as i32, n_local: shard.n_local_experts as i32,
-                                    nkb: (d_lat / 32) as i32, slice: geom.ns as i32,
-                                    ldx: d_lat as i32, ldxs: (d_lat / 32) as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
-                                    clamp_c, pad0: 0,
-                                }).unwrap();
-                            });
-                            t_moe_mx_dn += time_it(&mut || {
-                                k.mx_down_g(NcMxDownArgs {
-                                    w: w2_mx1.device_ptr_u64(), e_stride: geom.w2_bytes() as u64, mt_stride: mt2,
-                                    hq: dp(&sc.mx_hq), hs: dp(&sc.mx_hs), plan: dp(&sc.mx_plan),
-                                    route_out: dp(&sc.moe_route_out), e_offs: 0,
-                                    rows: mm as i32, top_k: top_k as i32, e_first: shard.e_first as i32, n_local: shard.n_local_experts as i32,
-                                    nkb: (geom.ns / 32) as i32, dim: d_lat as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
-                                }).unwrap();
-                            });
+                            if let (Some(c_w2), Some(h_bf16), Some(amask)) = (w2_col.as_ref(), sc.mx_h_bf16.as_ref(), sc.mx_active_mask.as_ref()) {
+                                let alive_ptr = w1_alive_mask.as_ref().map_or(0u64, dp);
+                                t_moe_mx_up += time_it(&mut || {
+                                    k.mx_up_g_bf16(NcMxUpBf16Args {
+                                        w: w1_mx1.device_ptr_u64(), e_stride: geom.w1_bytes() as u64, mt_stride: mt1,
+                                        xq: dp(&sc.mx_xq), xs: dp(&sc.mx_xs), plan: dp(&sc.mx_plan),
+                                        h_bf16: dp(h_bf16), active_mask: dp(amask), alive_mask: alive_ptr, e_offs: 0,
+                                        rows: mm as i32, top_k: top_k as i32, e_first: shard.e_first as i32, n_local: shard.n_local_experts as i32,
+                                        nkb: (d_lat / 32) as i32, slice: geom.ns as i32,
+                                        ldx: d_lat as i32, ldxs: (d_lat / 32) as i32, ldh: geom.ns as i32, clamp_c,
+                                        relu2_tau: 0.0, pad_tau: 0,
+                                    }).unwrap();
+                                });
+                                t_moe_mx_dn += time_it(&mut || {
+                                    k.mx_down_col_det(NcMxDownColArgs {
+                                        w2_col: c_w2.w2_col.device_ptr_u64(), s2_raw: dp(&c_w2.s2_raw),
+                                        h_bf16: dp(h_bf16), active_mask: dp(amask), plan: dp(&sc.mx_plan),
+                                        route_out: dp(&sc.moe_route_out), n_local: shard.n_local_experts as i32,
+                                        nkb: (geom.ns / 32) as i32, slice: geom.ns as i32, dim: d_lat as i32, ldh: geom.ns as i32, pad0: 0,
+                                    }, (mm * top_k).min(shard.n_local_experts)).unwrap();
+                                });
+                            } else {
+                                t_moe_mx_up += time_it(&mut || {
+                                    k.mx_up_g(NcMxUpArgs {
+                                        w: w1_mx1.device_ptr_u64(), e_stride: geom.w1_bytes() as u64, mt_stride: mt1,
+                                        xq: dp(&sc.mx_xq), xs: dp(&sc.mx_xs), plan: dp(&sc.mx_plan),
+                                        hq: dp(&sc.mx_hq), hs: dp(&sc.mx_hs), e_offs: 0,
+                                        rows: mm as i32, top_k: top_k as i32, e_first: shard.e_first as i32, n_local: shard.n_local_experts as i32,
+                                        nkb: (d_lat / 32) as i32, slice: geom.ns as i32,
+                                        ldx: d_lat as i32, ldxs: (d_lat / 32) as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
+                                        clamp_c, pad0: 0,
+                                    }).unwrap();
+                                });
+                                t_moe_mx_dn += time_it(&mut || {
+                                    k.mx_down_g(NcMxDownArgs {
+                                        w: w2_mx1.device_ptr_u64(), e_stride: geom.w2_bytes() as u64, mt_stride: mt2,
+                                        hq: dp(&sc.mx_hq), hs: dp(&sc.mx_hs), plan: dp(&sc.mx_plan),
+                                        route_out: dp(&sc.moe_route_out), e_offs: 0,
+                                        rows: mm as i32, top_k: top_k as i32, e_first: shard.e_first as i32, n_local: shard.n_local_experts as i32,
+                                        nkb: (geom.ns / 32) as i32, dim: d_lat as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
+                                    }).unwrap();
+                                });
+                            }
                         }
                         t_moe_comb += time_it(&mut || {
                             k.moe_combine_rmsnorm_bf16(dp(&sc.moe_route_out), dp(&sc.moe_rw), dp(&moe.routed_norm), dp(&sc.moe_z_norm), mm, top_k, d_lat, eps).unwrap();
@@ -9824,7 +11255,7 @@ mod tests {
                             k.router_sigmoid_topk(dp(&sc.moe_logits), dp(&moe.router_biases), dp(&sc.moe_ids), dp(&sc.moe_rw), mm, cfg.moe.num_experts, top_k, cfg.moe.routed_scale, bias_mode).unwrap();
                         });
                         t_moe_down += time_once(&mut || { k.dense_gemm(&moe.down_proj, dp(&sc.x_sc), dp(&sc.moe_z_in), mm, dim).unwrap(); });
-                        if let crate::nemochonk::gpu::weights::NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, geom, .. } = &moe.experts {
+                        if let crate::nemochonk::gpu::weights::NemoChonkMoeWeightsDev::Mxfp4 { w1_mx1, w2_mx1, geom, w2_col, .. } = &moe.experts {
                             let max_tiles = shard.n_local_experts + (mm * top_k) / NC_MX_TT + 8;
                             t_moe_plan += time_once(&mut || {
                                 k.mx_plan_w(NcMxPlanWArgs {
@@ -9852,15 +11283,26 @@ mod tests {
                                 }, max_tiles).unwrap();
                             });
                             t_moe_dn_w += time_once(&mut || {
-                                k.mx_down_w(NcMxWideArgs {
-                                    w: w2_mx1.device_ptr_u64(), e_stride: geom.w2_bytes() as u64, mt_stride: mt2,
-                                    aq: dp(&sc.mx_hq), as_: dp(&sc.mx_hs),
-                                    list: dp(&sc.wide_list), off: dp(&sc.wide_off), tile_e: dp(&sc.wide_tile_e), tile_s: dp(&sc.wide_tile_s), n_tiles: dp(&sc.wide_n_tiles),
-                                    hq: 0, hs: 0, route_out: dp(&sc.moe_route_out), e_offs: 0,
-                                    top_k: top_k as i32, nkb: (geom.ns / 32) as i32, slice: geom.ns as i32, dim: d_lat as i32,
-                                    lda: geom.ns as i32, ldas: (geom.ns / 32) as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
-                                    clamp_c: 0.0, pad0: 0,
-                                }, max_tiles).unwrap();
+                                if let Some(c_w2) = w2_col.as_ref().filter(|_| w2_mx1.len() <= 1) {
+                                    k.mx_down_w_col(NcMxWideColArgs {
+                                        w2_col: c_w2.w2_col.device_ptr_u64(), s2_raw: dp(&c_w2.s2_raw),
+                                        aq: dp(&sc.mx_hq), as_: dp(&sc.mx_hs),
+                                        list: dp(&sc.wide_list), off: dp(&sc.wide_off), tile_e: dp(&sc.wide_tile_e), tile_s: dp(&sc.wide_tile_s), n_tiles: dp(&sc.wide_n_tiles),
+                                        route_out: dp(&sc.moe_route_out),
+                                        nkb: (geom.ns / 32) as i32, slice: geom.ns as i32, dim: d_lat as i32,
+                                        lda: geom.ns as i32, ldas: (geom.ns / 32) as i32, pad0: 0,
+                                    }, max_tiles).unwrap();
+                                } else {
+                                    k.mx_down_w(NcMxWideArgs {
+                                        w: w2_mx1.device_ptr_u64(), e_stride: geom.w2_bytes() as u64, mt_stride: mt2,
+                                        aq: dp(&sc.mx_hq), as_: dp(&sc.mx_hs),
+                                        list: dp(&sc.wide_list), off: dp(&sc.wide_off), tile_e: dp(&sc.wide_tile_e), tile_s: dp(&sc.wide_tile_s), n_tiles: dp(&sc.wide_n_tiles),
+                                        hq: 0, hs: 0, route_out: dp(&sc.moe_route_out), e_offs: 0,
+                                        top_k: top_k as i32, nkb: (geom.ns / 32) as i32, slice: geom.ns as i32, dim: d_lat as i32,
+                                        lda: geom.ns as i32, ldas: (geom.ns / 32) as i32, ldh: geom.ns as i32, ldhs: (geom.ns / 32) as i32,
+                                        clamp_c: 0.0, pad0: 0,
+                                    }, max_tiles).unwrap();
+                                }
                             });
                         }
                         t_moe_comb += time_once(&mut || { k.moe_combine_rmsnorm_bf16(dp(&sc.moe_route_out), dp(&sc.moe_rw), dp(&moe.routed_norm), dp(&sc.moe_z_norm), mm, top_k, d_lat, eps).unwrap(); });

@@ -295,7 +295,17 @@ extern "C" {
         out_len: *mut u32,
     ) -> c_int;
     fn bulk_recv_release(b: *mut BulkCtx, slot: u32) -> c_int;
+    fn bulk_set_timeout_and_ctl(b: *mut BulkCtx, timeout_ms: u64, ctl_fd: c_int);
     fn bulk_close(b: *mut BulkCtx);
+}
+
+/// Resolved RoCEv2 bulk CQ timeout in milliseconds (`--bulk-timeout-ms`, default `300_000` ms).
+pub fn resolved_bulk_timeout_ms() -> u64 {
+    crate::opts::var(crate::opt!("bulk-timeout-ms"))
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms >= 1000)
+        .unwrap_or(300_000)
 }
 
 #[cfg(not(feature = "rdma"))]
@@ -323,6 +333,7 @@ mod no_rdma_bulk_stub {
         out_len: *mut u32,
     ) -> c_int { -1 }
     pub unsafe fn bulk_recv_release(b: *mut BulkCtx, slot: u32) -> c_int { -1 }
+    pub unsafe fn bulk_set_timeout_and_ctl(b: *mut BulkCtx, timeout_ms: u64, ctl_fd: c_int) {}
     pub unsafe fn bulk_close(b: *mut BulkCtx) {}
 }
 #[cfg(not(feature = "rdma"))]
@@ -369,6 +380,14 @@ impl BulkLink {
         let rc = unsafe { bulk_connect(self.ctx, peer as *const BulkEndpoint) };
         ensure!(rc == 0, "bulk_connect failed (rc={rc})");
         Ok(())
+    }
+
+    /// Set the per-chunk CQ timeout (ms) and optional TCP control fd so CQ waits abort immediately
+    /// when the peer control socket closes instead of hanging until timeout.
+    pub fn configure_wait(&mut self, timeout_ms: u64, ctl_fd: Option<std::os::unix::io::RawFd>) {
+        unsafe {
+            bulk_set_timeout_and_ctl(self.ctx, timeout_ms, ctl_fd.unwrap_or(-1) as c_int);
+        }
     }
 
     /// Return a `std::io::Write` adapter that writes directly into registered 4 MiB MR slots

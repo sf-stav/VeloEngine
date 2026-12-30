@@ -51,6 +51,11 @@ pub struct Df2Dev {
     hp: ProjW8,
     pred_cb: CudaSlice<u16>,
     succ_cb: CudaSlice<u16>,
+    /// Shared sequential scratch for `commit_ctx` (avoids duplicating 32× per-lane `CHUNK` buffers).
+    commit_ctx_f: CudaSlice<f32>,
+    commit_ctx_b: CudaSlice<u16>,
+    commit_yk: CudaSlice<f32>,
+    commit_yv: CudaSlice<f32>,
     mask_id: u32,
     pub kv_fp8: bool,
     pub n: usize,
@@ -74,10 +79,6 @@ pub struct Df2Snap {
 }
 
 pub struct Df2Work {
-    ctx_f: CudaSlice<f32>,
-    ctx_b: CudaSlice<u16>,
-    yk: CudaSlice<f32>,
-    yv: CudaSlice<f32>,
     h: CudaSlice<f32>,
     xb: CudaSlice<u16>,
     xc: CudaSlice<u16>,
@@ -174,6 +175,7 @@ impl Df2Dev {
         let pred_cb = up_bf16("candidate_selector.predecessor_codebook")?;
         let succ_cb = up_bf16("candidate_selector.successor_codebook")?;
         let (_, _, hd) = g.shared_for_mtp();
+        let commit_kvw = (geom.num_kv_heads * 128).div_ceil(16) * 16;
         let df2 = Df2Dev {
             block: geom.block_size,
             mask_id: geom.mask_token_id,
@@ -181,7 +183,12 @@ impl Df2Dev {
             n: hd.n,
             voff: g.rank.v0,
             target_eps: g.cfg.eps,
-            fc, hidden_norm, norm, layers, hp, pred_cb, succ_cb, geom,
+            fc, hidden_norm, norm, layers, hp, pred_cb, succ_cb,
+            commit_ctx_f: dev.alloc_zeros(CHUNK * d)?,
+            commit_ctx_b: dev.alloc_zeros(CHUNK * d)?,
+            commit_yk: dev.alloc_zeros(CHUNK * commit_kvw)?,
+            commit_yv: dev.alloc_zeros(CHUNK * commit_kvw)?,
+            geom,
         };
         crate::dsv41::tp::mem::trim(dev);
         crate::boot_report::notice(&format!(
@@ -293,10 +300,6 @@ impl Df2Dev {
         let ldd = self.layers[0].attn_kp.n_pad.max(self.layers[0].mlp_kp.n_pad);
         let y_max = self.layers[0].qkv.n_pad.max(self.layers[0].gu.n_pad);
         Ok(Df2Work {
-            ctx_f: dev.alloc_zeros(CHUNK * d)?,
-            ctx_b: dev.alloc_zeros(CHUNK * d)?,
-            yk: dev.alloc_zeros(CHUNK * kvw.div_ceil(16) * 16)?,
-            yv: dev.alloc_zeros(CHUNK * kvw.div_ceil(16) * 16)?,
             h: dev.alloc_zeros(b * d)?,
             xb: dev.alloc_zeros(b * d)?,
             xc: dev.alloc_zeros(b * d)?,
@@ -324,22 +327,22 @@ impl Df2Dev {
     }
 
     /// Commit `rows` target tap rows into the fixed 2,048-position KV ring starting at absolute position `p0`.
-    pub fn commit_ctx(&self, k: &Ink2Kernels, w: &mut Df2Work, lane: &Df2Lane, taps: u64, rows: usize, p0: usize) -> Result<()> {
+    pub fn commit_ctx(&self, k: &Ink2Kernels, _w: &mut Df2Work, lane: &Df2Lane, taps: u64, rows: usize, p0: usize) -> Result<()> {
         ensure!(rows >= 1 && rows <= CHUNK, "df2 commit of {rows} rows");
         let d = self.geom.hidden;
         let nkv = self.geom.num_kv_heads;
         let eps = self.geom.rms_eps;
         let theta = self.geom.rope_theta;
-        k.proj8(&self.fc, taps, taps, taps, 1 << 30, 1 << 30, dp(&w.ctx_f), d, rows, 0)?;
-        k.rmsnorm(dp(&w.ctx_f), dp(&self.hidden_norm), dp(&w.ctx_b), 0, d, rows, eps)?;
+        k.proj8(&self.fc, taps, taps, taps, 1 << 30, 1 << 30, dp(&self.commit_ctx_f), d, rows, 0)?;
+        k.rmsnorm(dp(&self.commit_ctx_f), dp(&self.hidden_norm), dp(&self.commit_ctx_b), 0, d, rows, eps)?;
         for (l, ly) in self.layers.iter().enumerate() {
-            k.proj8(&ly.k_ctx, dp(&w.ctx_b), dp(&w.ctx_b), dp(&w.ctx_b), 1 << 30, 1 << 30, dp(&w.yk), ly.k_ctx.n_pad, rows, 0)?;
-            k.proj8(&ly.v_ctx, dp(&w.ctx_b), dp(&w.ctx_b), dp(&w.ctx_b), 1 << 30, 1 << 30, dp(&w.yv), ly.v_ctx.n_pad, rows, 0)?;
+            k.proj8(&ly.k_ctx, dp(&self.commit_ctx_b), dp(&self.commit_ctx_b), dp(&self.commit_ctx_b), 1 << 30, 1 << 30, dp(&self.commit_yk), ly.k_ctx.n_pad, rows, 0)?;
+            k.proj8(&ly.v_ctx, dp(&self.commit_ctx_b), dp(&self.commit_ctx_b), dp(&self.commit_ctx_b), 1 << 30, 1 << 30, dp(&self.commit_yv), ly.v_ctx.n_pad, rows, 0)?;
             {
                 let guard = lane.hidraft.lock().unwrap();
                 if let Some(ref hd) = *guard {
                     hd.archive_layer_kv(
-                        &k.dev, k.stream.get(), l, rows, dp(&w.yk), dp(&w.yv),
+                        &k.dev, k.stream.get(), l, rows, dp(&self.commit_yk), dp(&self.commit_yv),
                         ly.k_ctx.n_pad, ly.v_ctx.n_pad, crate::hidraft::HidraftDtype::F32,
                         dp(&ly.k_norm), crate::hidraft::HidraftNormDtype::F32,
                         0, 0, p0, 0, eps,
@@ -348,7 +351,7 @@ impl Df2Dev {
             }
             let (ks_p, vs_p) = match (&lane.ks, &lane.vs) { (Some(a), Some(b)) => (dp(&a[l]), dp(&b[l])), _ => (0, 0) };
             k.launch("ink_df2_ctx_kv", (rows as u32, nkv as u32, 1), (32, 1, 1), 0,
-                     KArgs::new().v(dp(&w.yk)).v(ly.k_ctx.n_pad as i32).v(dp(&w.yv)).v(ly.v_ctx.n_pad as i32)
+                     KArgs::new().v(dp(&self.commit_yk)).v(ly.k_ctx.n_pad as i32).v(dp(&self.commit_yv)).v(ly.v_ctx.n_pad as i32)
                          .v(dp(&ly.k_norm)).v(dp(&lane.kc[l])).v(dp(&lane.vc[l])).v(ks_p).v(vs_p)
                          .v(nkv as i32).v((DF2_RING - 1) as u32).v(p0 as i32).v(eps).v(theta))?;
         }

@@ -87,6 +87,20 @@ pub enum Op {
     PoolRestore { lane: usize, id: u64, p: usize, #[serde(default)] parts: Vec<(u64, usize, usize)> },
     /// Evict cross-lane prefix pool entries `ids` (cap or UMA pressure) and trim allocator.
     PoolDrop { ids: Vec<u64> },
+    /// Lockstep `--kv-pool` (`full`/`lazy`) boot verification across head and nodes.
+    VmmBootAgree { pool_pages: usize, floor: usize },
+    /// Lockstep `--kv-pool lazy` lane extent ensure.
+    VmmEnsure { lane: usize, end: usize },
+    /// Lockstep `--kv-pool lazy` lane extent reclaim / eviction.
+    VmmTrim { lane: usize, keep: usize },
+    /// Lockstep `--kv-pool lazy` COW write-barrier privatization.
+    VmmPrivatize { lane: usize, keep: usize },
+    /// Lockstep `--kv-pool lazy` active-lane zero-copy page-aliased prefix fork.
+    VmmAliasFork { src: usize, dst: usize, reuse: usize },
+    /// Lockstep `--kv-pool lazy` partial trailing page fork copy.
+    VmmCopyForkTail { src: usize, dst: usize, reuse: usize },
+    /// Lockstep `--kv-pool lazy` fork alias rollback.
+    VmmAliasRollback { dst: usize, src: usize, reuse: usize },
     Shutdown,
 }
 

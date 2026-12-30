@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn vocab_band_128_aligned_across_tp_worlds() {
-        for world in [1usize, 2, 4, 8] {
+        for world in [1usize, 2, 3, 4, 6, 8] {
             let mut prev_end = 0usize;
             for rank in 0..world {
                 let (v0, v1) = vocab_band_for_rank(GLM53_VOCAB_SIZE, world, rank);
@@ -726,6 +726,15 @@ mod tests {
             }
             assert_eq!(prev_end, GLM53_VOCAB_SIZE);
         }
+        // Specific TP=3 check: 1210 = 404 + 403 + 403 -> [51712, 51584, 51584]
+        assert_eq!(vocab_band_for_rank(154_880, 3, 0), (0, 51_712));
+        assert_eq!(vocab_band_for_rank(154_880, 3, 1), (51_712, 103_296));
+        assert_eq!(vocab_band_for_rank(154_880, 3, 2), (103_296, 154_880));
+        // Specific TP=6 check: 1210 = 4 * 202 + 2 * 201 -> [25856 x4, 25728 x2]
+        assert_eq!(vocab_band_for_rank(154_880, 6, 0), (0, 25_856));
+        assert_eq!(vocab_band_for_rank(154_880, 6, 3), (77_568, 103_424));
+        assert_eq!(vocab_band_for_rank(154_880, 6, 4), (103_424, 129_152));
+        assert_eq!(vocab_band_for_rank(154_880, 6, 5), (129_152, 154_880));
         // Specific TP=8 check: 1210 = 2 * 152 + 6 * 151 -> 19456 on ranks 0..1, 19328 on ranks 2..7
         assert_eq!(vocab_band_for_rank(154_880, 8, 0), (0, 19_456));
         assert_eq!(vocab_band_for_rank(154_880, 8, 1), (19_456, 38_912));
@@ -735,7 +744,14 @@ mod tests {
 
     #[test]
     fn expert_partition_covers_256_and_288_cleanly() {
-        for (e_tot, w, expected_each) in [(256usize, 8usize, 32usize), (288, 8, 36), (288, 4, 72), (256, 4, 64)] {
+        for (e_tot, w, expected_each) in [
+            (256usize, 8usize, 32usize),
+            (288, 8, 36),
+            (288, 6, 48),
+            (288, 4, 72),
+            (288, 3, 96),
+            (256, 4, 64),
+        ] {
             for r in 0..w {
                 let (e0, e1) = expert_range_for_rank(e_tot, w, r);
                 assert_eq!(e1 - e0, expected_each);

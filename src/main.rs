@@ -165,7 +165,7 @@ fn main() {
         && gb10_inference::opt_or_arg(&args, "--draft-dir")
             .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v1_dir(&d));
     let is_multi_tp = nodes_arg.is_some()
-        || parse_arg(&args, "--tp").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) >= 2;
+        || parse_tp_cluster_world(&args).is_some();
 
     if adapt_arg.is_none() && tree_arg.is_none() {
         if is_dwarp_head {

@@ -127,6 +127,7 @@ struct VisionRuntime {
     scratch: Option<VisionScratch>,
     cache: VecDeque<CachedImageEmb>,
     cache_bytes: usize,
+    pending_evictions: Vec<(crate::dma_bypass::FastEvent, CudaSlice<u16>)>,
 }
 
 impl VisionRuntime {
@@ -135,7 +136,13 @@ impl VisionRuntime {
             scratch: None,
             cache: VecDeque::new(),
             cache_bytes: 0,
+            pending_evictions: Vec::new(),
         }
+    }
+
+    fn reap_evictions(&mut self) {
+        self.pending_evictions
+            .retain(|(ev, _)| !ev.is_ready().unwrap_or(true));
     }
 
     fn get_cached(&mut self, key: &[u8; 32]) -> Option<u64> {
@@ -191,6 +198,7 @@ pub struct Glm53VisionTower {
     pub dev: Arc<CudaDevice>,
     pub kernels: &'static Glm53Kernels,
     pub vcfg: VisionConfig,
+    vis_stream: crate::host_kv_stage::AsyncStream,
     patch_w: LinearWeight,
     patch_b: CudaSlice<u16>,
     blocks: Vec<VisionBlockWeights>,
@@ -209,10 +217,15 @@ pub struct Glm53VisionTower {
 impl Glm53VisionTower {
     pub fn load_from_dir(dev: &Arc<CudaDevice>, model_dir: &Path, vcfg: &VisionConfig) -> Result<Self> {
         let t0 = Instant::now();
+        let kernels = Glm53Kernels::global(dev)?;
+        if let Some(cached) = try_load_vision_stage(dev, kernels, model_dir, vcfg)? {
+            return Ok(cached);
+        }
         let pack = Glm53Pack::open(model_dir, None)?;
         let tower = Self::load(dev, &pack, vcfg)?;
+        let _ = try_save_vision_stage(dev, model_dir, &tower);
         crate::boot_report::notice(&format!(
-            "glm53 vision: loaded {}L ViT (D={}, {}H -> H={}, TC FlashAttn + LRU cache) in {:.2}s",
+            "glm53 vision: loaded {}L ViT (D={}, {}H -> H={}, TC FlashAttn + async stream + LRU cache) in {:.2}s",
             vcfg.depth,
             vcfg.hidden_size,
             vcfg.num_heads,
@@ -224,6 +237,7 @@ impl Glm53VisionTower {
 
     pub fn load(dev: &Arc<CudaDevice>, pack: &Glm53Pack, vcfg: &VisionConfig) -> Result<Self> {
         let kernels = Glm53Kernels::global(dev)?;
+        let vis_stream = crate::host_kv_stage::AsyncStream::new(dev, "glm53_vision")?;
         let load_bf16_lin = |name: &str, n_out: usize, k_in: usize| -> Result<LinearWeight> {
             let u = pack.read_bf16_u16(name)?;
             ensure!(u.len() == n_out * k_in, "vision {name}: len {} != {}", u.len(), n_out * k_in);
@@ -285,6 +299,7 @@ impl Glm53VisionTower {
             dev: dev.clone(),
             kernels,
             vcfg: vcfg.clone(),
+            vis_stream,
             patch_w,
             patch_b,
             blocks,
@@ -301,6 +316,23 @@ impl Glm53VisionTower {
         })
     }
 
+    /// Encode one or more prepared images on the non-blocking vision CUDA stream (`ST-VIS-001`),
+    /// returning `(m_final, ev_done)` so concurrently decoding lanes on `kernels.stream` never stall!
+    pub fn encode_images_async(
+        &self,
+        images: &[PreparedImage],
+    ) -> Result<(CudaSlice<u16>, crate::dma_bypass::FastEvent)> {
+        let vis_stream = self.vis_stream.raw();
+        let m_final = self.encode_images_on(images, vis_stream, false)?;
+        let ev = crate::dma_bypass::FastEvent::new(&self.dev)?;
+        ev.record(vis_stream)?;
+        Ok((m_final, ev))
+    }
+
+    pub fn encode_images(&self, images: &[PreparedImage]) -> Result<CudaSlice<u16>> {
+        self.encode_images_on(images, self.kernels.stream, true)
+    }
+
     /// Encode one or more prepared images using cached GPU embeddings for hits and packed
     /// Blackwell TC FlashAttention-2 micro-batches (with bounded reusable GPU scratch) for misses,
     /// returning `[total_merged_tokens, out_hidden_size]` BF16 embeddings on GPU.
@@ -308,7 +340,12 @@ impl Glm53VisionTower {
     /// Safe for arbitrary image counts (`images.len() > VISION_CACHE_MAX_ENTRIES`) and arbitrary
     /// batch sizes (`> VISION_CACHE_MAX_BYTES`): hits and freshly encoded misses are copied directly
     /// into `m_final` without relying on the LRU cache to retain the full request simultaneously.
-    pub fn encode_images(&self, images: &[PreparedImage]) -> Result<CudaSlice<u16>> {
+    pub fn encode_images_on(
+        &self,
+        images: &[PreparedImage],
+        stream: sys::CUstream,
+        sync_on_return: bool,
+    ) -> Result<CudaSlice<u16>> {
         let total_merged: usize = images.iter().map(|im| im.num_tokens).sum();
         ensure!(total_merged > 0, "empty vision image batch");
         let out_d = self.vcfg.out_hidden_size;
@@ -321,9 +358,11 @@ impl Glm53VisionTower {
         }
 
         let m_final = self.dev.alloc_zeros::<u16>(total_merged * out_d)?;
+        // Ensure zero-init on `self.dev`'s default stream is visible before `stream` writes `m_final`.
+        let r_init = unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) };
+        ensure!(r_init == sys::CUresult::CUDA_SUCCESS, "vision zero-init sync: {r_init:?}");
         let mut rt = self.rt.lock();
-        // Hold any evicted cached GPU slices until `self.kernels.sync()` completes so async DtoD
-        // reads issued in Pass 1 below can never observe a freed buffer.
+        rt.reap_evictions();
         let mut evicted_keepalive: Vec<CudaSlice<u16>> = Vec::new();
 
         // Pass 1: Copy all cache hits straight into `m_final` BEFORE inserting/evicting anything,
@@ -335,7 +374,7 @@ impl Glm53VisionTower {
                 let nbytes = images[i].num_tokens * out_d * 2;
                 let dst_ptr = *m_final.device_ptr() + (img_tok_offs[i] * out_d * 2) as u64;
                 let r = unsafe {
-                    sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, self.kernels.stream)
+                    sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, stream)
                 };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision hit DtoD: {r:?}");
             } else {
@@ -364,7 +403,7 @@ impl Glm53VisionTower {
             }
             let chunk_idxs = &unique_misses[chunk_start..chunk_end];
             let chunk_imgs: Vec<&PreparedImage> = chunk_idxs.iter().map(|&i| &images[i]).collect();
-            let chunk_emb = self.encode_uncached_batch(&mut rt, &chunk_imgs)?;
+            let chunk_emb = self.encode_uncached_batch(&mut rt, &chunk_imgs, stream)?;
             let mut off_toks = 0usize;
             for &rep_idx in chunk_idxs {
                 let ntok = images[rep_idx].num_tokens;
@@ -378,7 +417,7 @@ impl Glm53VisionTower {
                     for &req_idx in req_idxs {
                         let dst_ptr = *m_final.device_ptr() + (img_tok_offs[req_idx] * out_d * 2) as u64;
                         let r = unsafe {
-                            sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, self.kernels.stream)
+                            sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, stream)
                         };
                         ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision assemble DtoD: {r:?}");
                     }
@@ -392,7 +431,7 @@ impl Glm53VisionTower {
                             *single.device_ptr(),
                             src_ptr,
                             nbytes,
-                            self.kernels.stream,
+                            stream,
                         )
                     };
                     ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision cache DtoD: {r:?}");
@@ -400,13 +439,24 @@ impl Glm53VisionTower {
                 }
                 off_toks += ntok;
             }
-            // Synchronize before dropping `chunk_emb` or overwriting `rt.scratch` on the next chunk.
-            self.kernels.sync()?;
+            // Wait for `stream` before dropping `chunk_emb` or overwriting `rt.scratch`.
+            crate::host_wait::stream_wait(stream)?;
             chunk_start = chunk_end;
         }
 
-        self.kernels.sync()?;
-        drop(evicted_keepalive);
+        if !evicted_keepalive.is_empty() {
+            if sync_on_return {
+                crate::host_wait::stream_wait(stream)?;
+            } else {
+                for buf in evicted_keepalive {
+                    let ev = crate::dma_bypass::FastEvent::new(&self.dev)?;
+                    ev.record(stream)?;
+                    rt.pending_evictions.push((ev, buf));
+                }
+            }
+        } else if sync_on_return {
+            crate::host_wait::stream_wait(stream)?;
+        }
         Ok(m_final)
     }
 
@@ -414,6 +464,7 @@ impl Glm53VisionTower {
         &self,
         rt: &mut VisionRuntime,
         images: &[&PreparedImage],
+        stream: sys::CUstream,
     ) -> Result<CudaSlice<u16>> {
         let total_patches: usize = images.iter().map(|im| im.grid_thw[1] * im.grid_thw[2]).sum();
         let total_merged: usize = images.iter().map(|im| im.num_tokens).sum();
@@ -470,15 +521,40 @@ impl Glm53VisionTower {
         }
         let sc = rt.scratch.as_mut().unwrap();
 
-        self.dev.htod_sync_copy_into(&all_patches, &mut sc.patches_dev.slice_mut(0..all_patches.len()))?;
-        self.dev.htod_sync_copy_into(&all_cos, &mut sc.cos_dev.slice_mut(0..all_cos.len()))?;
-        self.dev.htod_sync_copy_into(&all_sin, &mut sc.sin_dev.slice_mut(0..all_sin.len()))?;
-        self.dev.htod_sync_copy_into(&tile_desc, &mut sc.tile_desc_dev.slice_mut(0..tile_desc.len()))?;
+        let htod_on_stream = |dst: &CudaSlice<u16>, src: &[u16]| -> Result<()> {
+            let bytes = src.len() * std::mem::size_of::<u16>();
+            let r = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(*dst.device_ptr(), src.as_ptr() as *const _, bytes, stream)
+            };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision H2D async({bytes}): {r:?}");
+            Ok(())
+        };
+        let htod_f32_on_stream = |dst: &CudaSlice<f32>, src: &[f32]| -> Result<()> {
+            let bytes = src.len() * std::mem::size_of::<f32>();
+            let r = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(*dst.device_ptr(), src.as_ptr() as *const _, bytes, stream)
+            };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision H2D f32 async({bytes}): {r:?}");
+            Ok(())
+        };
+        let htod_i32_on_stream = |dst: &CudaSlice<i32>, src: &[i32]| -> Result<()> {
+            let bytes = src.len() * std::mem::size_of::<i32>();
+            let r = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(*dst.device_ptr(), src.as_ptr() as *const _, bytes, stream)
+            };
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "vision H2D i32 async({bytes}): {r:?}");
+            Ok(())
+        };
+        htod_on_stream(&sc.patches_dev, &all_patches)?;
+        htod_f32_on_stream(&sc.cos_dev, &all_cos)?;
+        htod_f32_on_stream(&sc.sin_dev, &all_sin)?;
+        htod_i32_on_stream(&sc.tile_desc_dev, &tile_desc)?;
 
         let k = self.kernels;
         let add_bias = |buf: u64, bias: &CudaSlice<u16>, rows: usize, dim: usize| -> Result<()> {
             let tot = rows * dim;
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_vis_add_bias_bf16",
                 (((tot + 255) / 256) as u32, 1, 1),
                 (256, 1, 1),
@@ -488,12 +564,13 @@ impl Glm53VisionTower {
         };
 
         // 1. Patch embed (cuBLAS BF16 Tensor Cores)
-        k.linear_forward(&self.patch_w, dp(&sc.patches_dev), dp(&sc.h_cur), 0, 0, total_patches, "glm53_vis_patch")?;
+        k.linear_forward_on(stream, &self.patch_w, dp(&sc.patches_dev), dp(&sc.h_cur), 0, 0, total_patches, "glm53_vis_patch")?;
         add_bias(dp(&sc.h_cur), &self.patch_b, total_patches, d)?;
 
         // 2. 24 ViT blocks (cuBLAS TC GEMMs + Blackwell TC FlashAttention-2)
         for blk in &self.blocks {
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_rmsnorm_bf16",
                 (total_patches as u32, 1, 1),
                 (256, 1, 1),
@@ -506,10 +583,11 @@ impl Glm53VisionTower {
                     .v(d as i32)
                     .v(eps),
             )?;
-            k.linear_forward(&blk.qkv_w, dp(&sc.h_norm), dp(&sc.qkv_buf), 0, 0, total_patches, "glm53_vis_qkv")?;
+            k.linear_forward_on(stream, &blk.qkv_w, dp(&sc.h_norm), dp(&sc.qkv_buf), 0, 0, total_patches, "glm53_vis_qkv")?;
             add_bias(dp(&sc.qkv_buf), &blk.qkv_b, total_patches, 3 * d)?;
 
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_vis_qkv_norm_axial_rope_bf16",
                 (total_patches as u32, 16, 1),
                 (64, 1, 1),
@@ -526,7 +604,8 @@ impl Glm53VisionTower {
                     .v(total_patches as i32)
                     .v(eps),
             )?;
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_vis_bidir_attn_tc_bf16",
                 (num_tiles as u32, 16, 1),
                 (128, 1, 1),
@@ -539,9 +618,10 @@ impl Glm53VisionTower {
                     .v(dp(&sc.attn_out))
                     .v(num_tiles as i32),
             )?;
-            k.linear_forward(&blk.proj_w, dp(&sc.attn_out), dp(&sc.proj_out), 0, 0, total_patches, "glm53_vis_proj")?;
+            k.linear_forward_on(stream, &blk.proj_w, dp(&sc.attn_out), dp(&sc.proj_out), 0, 0, total_patches, "glm53_vis_proj")?;
             add_bias(dp(&sc.proj_out), &blk.proj_b, total_patches, d)?;
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_bf16_add_inplace",
                 (((total_patches * d + 255) / 256) as u32, 1, 1),
                 (256, 1, 1),
@@ -549,7 +629,8 @@ impl Glm53VisionTower {
                 KArgs::new().v(dp(&sc.h_cur)).v(dp(&sc.proj_out)).v((total_patches * d) as i32),
             )?;
 
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_rmsnorm_bf16",
                 (total_patches as u32, 1, 1),
                 (256, 1, 1),
@@ -562,12 +643,13 @@ impl Glm53VisionTower {
                     .v(d as i32)
                     .v(eps),
             )?;
-            k.linear_forward(&blk.gate_w, dp(&sc.h_norm), dp(&sc.gate_buf), 0, 0, total_patches, "glm53_vis_gate")?;
+            k.linear_forward_on(stream, &blk.gate_w, dp(&sc.h_norm), dp(&sc.gate_buf), 0, 0, total_patches, "glm53_vis_gate")?;
             add_bias(dp(&sc.gate_buf), &blk.gate_b, total_patches, inter)?;
-            k.linear_forward(&blk.up_w, dp(&sc.h_norm), dp(&sc.up_buf), 0, 0, total_patches, "glm53_vis_up")?;
+            k.linear_forward_on(stream, &blk.up_w, dp(&sc.h_norm), dp(&sc.up_buf), 0, 0, total_patches, "glm53_vis_up")?;
             add_bias(dp(&sc.up_buf), &blk.up_b, total_patches, inter)?;
             let n_inter = total_patches * inter;
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_swiglu_bf16",
                 (((n_inter + 255) / 256) as u32, 1, 1),
                 (256, 1, 1),
@@ -579,9 +661,10 @@ impl Glm53VisionTower {
                     .v(n_inter as i32)
                     .v(limit),
             )?;
-            k.linear_forward(&blk.down_w, dp(&sc.swiglu_buf), dp(&sc.proj_out), 0, 0, total_patches, "glm53_vis_down")?;
+            k.linear_forward_on(stream, &blk.down_w, dp(&sc.swiglu_buf), dp(&sc.proj_out), 0, 0, total_patches, "glm53_vis_down")?;
             add_bias(dp(&sc.proj_out), &blk.down_b, total_patches, d)?;
-            k.launch(
+            k.launch_on(
+                stream,
                 "glm53_bf16_add_inplace",
                 (((total_patches * d + 255) / 256) as u32, 1, 1),
                 (256, 1, 1),
@@ -591,7 +674,8 @@ impl Glm53VisionTower {
         }
 
         // 3. post_layernorm -> 2x2 permute -> Conv2d downsample -> PatchMerger
-        k.launch(
+        k.launch_on(
+            stream,
             "glm53_rmsnorm_bf16",
             (total_patches as u32, 1, 1),
             (256, 1, 1),
@@ -606,7 +690,8 @@ impl Glm53VisionTower {
         )?;
 
         let m_final = self.dev.alloc_zeros::<u16>(total_merged * out_d)?;
-        k.launch(
+        k.launch_on(
+            stream,
             "glm53_vis_permute_2x2_bf16",
             (total_merged as u32, 1, 1),
             (256, 1, 1),
@@ -617,12 +702,13 @@ impl Glm53VisionTower {
                 .v(total_merged as i32)
                 .v(d as i32),
         )?;
-        k.linear_forward(&self.down_conv_w, dp(&sc.perm_buf), dp(&sc.down_out), 0, 0, total_merged, "glm53_vis_down_conv")?;
+        k.linear_forward_on(stream, &self.down_conv_w, dp(&sc.perm_buf), dp(&sc.down_out), 0, 0, total_merged, "glm53_vis_down_conv")?;
         add_bias(dp(&sc.down_out), &self.down_conv_b, total_merged, out_d)?;
 
         // PatchMerger: proj -> LayerNorm(eps=1e-5) -> GELU(erf) -> SwiGLU(limit=10.0) -> down_proj
-        k.linear_forward(&self.merger_proj_w, dp(&sc.down_out), dp(&sc.m_proj), 0, 0, total_merged, "glm53_vis_merger_proj")?;
-        k.launch(
+        k.linear_forward_on(stream, &self.merger_proj_w, dp(&sc.down_out), dp(&sc.m_proj), 0, 0, total_merged, "glm53_vis_merger_proj")?;
+        k.launch_on(
+            stream,
             "glm53_layernorm_bf16",
             (total_merged as u32, 1, 1),
             (256, 1, 1),
@@ -637,17 +723,19 @@ impl Glm53VisionTower {
                 .v(1e-5f32),
         )?;
         let tot_out = total_merged * out_d;
-        k.launch(
+        k.launch_on(
+            stream,
             "glm53_gelu_exact_bf16",
             (((tot_out + 255) / 256) as u32, 1, 1),
             (256, 1, 1),
             0,
             KArgs::new().v(dp(&sc.m_norm)).v(tot_out as i32),
         )?;
-        k.linear_forward(&self.merger_gate_w, dp(&sc.m_norm), dp(&sc.m_gate), 0, 0, total_merged, "glm53_vis_merger_gate")?;
-        k.linear_forward(&self.merger_up_w, dp(&sc.m_norm), dp(&sc.m_up), 0, 0, total_merged, "glm53_vis_merger_up")?;
+        k.linear_forward_on(stream, &self.merger_gate_w, dp(&sc.m_norm), dp(&sc.m_gate), 0, 0, total_merged, "glm53_vis_merger_gate")?;
+        k.linear_forward_on(stream, &self.merger_up_w, dp(&sc.m_norm), dp(&sc.m_up), 0, 0, total_merged, "glm53_vis_merger_up")?;
         let tot_pi = total_merged * p_inter;
-        k.launch(
+        k.launch_on(
+            stream,
             "glm53_swiglu_bf16",
             (((tot_pi + 255) / 256) as u32, 1, 1),
             (256, 1, 1),
@@ -659,9 +747,214 @@ impl Glm53VisionTower {
                 .v(tot_pi as i32)
                 .v(limit),
         )?;
-        k.linear_forward(&self.merger_down_w, dp(&sc.m_swi), dp(&m_final), 0, 0, total_merged, "glm53_vis_merger_down")?;
+        k.linear_forward_on(stream, &self.merger_down_w, dp(&sc.m_swi), dp(&m_final), 0, 0, total_merged, "glm53_vis_merger_down")?;
         Ok(m_final)
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VisionStageBlockMeta {
+    qkv_w: crate::glm53::gpu::stage::LinMeta,
+    proj_w: crate::glm53::gpu::stage::LinMeta,
+    gate_w: crate::glm53::gpu::stage::LinMeta,
+    up_w: crate::glm53::gpu::stage::LinMeta,
+    down_w: crate::glm53::gpu::stage::LinMeta,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VisionStageMeta {
+    patch_w: crate::glm53::gpu::stage::LinMeta,
+    blocks: Vec<VisionStageBlockMeta>,
+    down_conv_w: crate::glm53::gpu::stage::LinMeta,
+    merger_proj_w: crate::glm53::gpu::stage::LinMeta,
+    merger_gate_w: crate::glm53::gpu::stage::LinMeta,
+    merger_up_w: crate::glm53::gpu::stage::LinMeta,
+    merger_down_w: crate::glm53::gpu::stage::LinMeta,
+}
+
+fn vision_stage_fingerprint(dir: &Path, vcfg: &VisionConfig) -> String {
+    let tag = format!(
+        "glm53-vis-v1:d={}:h={}:o={}:n={}",
+        vcfg.depth, vcfg.hidden_size, vcfg.out_hidden_size, vcfg.num_heads
+    );
+    crate::stage_cache::compute_fingerprint(dir, "glm53_vis", &[], &tag)
+}
+
+fn try_load_vision_stage(
+    dev: &Arc<CudaDevice>,
+    kernels: &'static Glm53Kernels,
+    dir: &Path,
+    vcfg: &VisionConfig,
+) -> Result<Option<Glm53VisionTower>> {
+    use crate::glm53::gpu::stage::read_lin;
+    use crate::stage_cache::{self, StageMode, StageReader};
+    let mode = stage_cache::mode();
+    if mode == StageMode::Off || mode == StageMode::On {
+        return Ok(None);
+    }
+    let fp = vision_stage_fingerprint(dir, vcfg);
+    let path = stage_cache::stage_path("glm53_vis", 1, 0, &fp);
+    let Some((meta, mut rd)) = StageReader::open::<VisionStageMeta>(&path, &fp)? else {
+        return Ok(None);
+    };
+    let t0 = Instant::now();
+    let res: Result<Glm53VisionTower> = (|| {
+        let vis_stream = crate::host_kv_stage::AsyncStream::new(dev, "glm53_vision")?;
+        let patch_w = read_lin(&mut rd, dev, None, &meta.patch_w)?;
+        let patch_b = rd.next_slice::<u16>(dev)?;
+        let mut blocks = Vec::with_capacity(meta.blocks.len());
+        for bm in &meta.blocks {
+            blocks.push(VisionBlockWeights {
+                norm1: rd.next_slice::<u16>(dev)?,
+                qkv_w: read_lin(&mut rd, dev, None, &bm.qkv_w)?,
+                qkv_b: rd.next_slice::<u16>(dev)?,
+                q_norm: rd.next_slice::<u16>(dev)?,
+                k_norm: rd.next_slice::<u16>(dev)?,
+                proj_w: read_lin(&mut rd, dev, None, &bm.proj_w)?,
+                proj_b: rd.next_slice::<u16>(dev)?,
+                norm2: rd.next_slice::<u16>(dev)?,
+                gate_w: read_lin(&mut rd, dev, None, &bm.gate_w)?,
+                gate_b: rd.next_slice::<u16>(dev)?,
+                up_w: read_lin(&mut rd, dev, None, &bm.up_w)?,
+                up_b: rd.next_slice::<u16>(dev)?,
+                down_w: read_lin(&mut rd, dev, None, &bm.down_w)?,
+                down_b: rd.next_slice::<u16>(dev)?,
+            });
+        }
+        let post_ln = rd.next_slice::<u16>(dev)?;
+        let down_conv_w = read_lin(&mut rd, dev, None, &meta.down_conv_w)?;
+        let down_conv_b = rd.next_slice::<u16>(dev)?;
+        let merger_proj_w = read_lin(&mut rd, dev, None, &meta.merger_proj_w)?;
+        let merger_ln_w = rd.next_slice::<u16>(dev)?;
+        let merger_ln_b = rd.next_slice::<u16>(dev)?;
+        let merger_gate_w = read_lin(&mut rd, dev, None, &meta.merger_gate_w)?;
+        let merger_up_w = read_lin(&mut rd, dev, None, &meta.merger_up_w)?;
+        let merger_down_w = read_lin(&mut rd, dev, None, &meta.merger_down_w)?;
+        rd.finish()?;
+        Ok(Glm53VisionTower {
+            dev: dev.clone(),
+            kernels,
+            vcfg: vcfg.clone(),
+            vis_stream,
+            patch_w,
+            patch_b,
+            blocks,
+            post_ln,
+            down_conv_w,
+            down_conv_b,
+            merger_proj_w,
+            merger_ln_w,
+            merger_ln_b,
+            merger_gate_w,
+            merger_up_w,
+            merger_down_w,
+            rt: Mutex::new(VisionRuntime::new()),
+        })
+    })();
+    match res {
+        Ok(t) => {
+            crate::boot_report::notice(&format!(
+                "glm53 vision stage_cache HIT ({}) in {:.2}s",
+                path.display(),
+                t0.elapsed().as_secs_f64()
+            ));
+            Ok(Some(t))
+        }
+        Err(e) => {
+            crate::boot_report::warn(&format!("glm53 vision stage_cache fallback ({}): {e:#}", path.display()));
+            Ok(None)
+        }
+    }
+}
+
+fn try_save_vision_stage(dev: &Arc<CudaDevice>, dir: &Path, w: &Glm53VisionTower) -> Result<()> {
+    use crate::glm53::gpu::stage::{plan_lin, write_lin};
+    use crate::stage_cache::{self, StageMode, StageWriter};
+    let mode = stage_cache::mode();
+    if mode == StageMode::Off {
+        return Ok(());
+    }
+    let fp = vision_stage_fingerprint(dir, &w.vcfg);
+    let path = stage_cache::stage_path("glm53_vis", 1, 0, &fp);
+    if mode == StageMode::Auto && path.exists() {
+        return Ok(());
+    }
+    let mut lens = Vec::new();
+    let patch_w = plan_lin(&w.patch_w, &mut lens);
+    lens.push(w.patch_b.len() * 2);
+    let mut blocks = Vec::with_capacity(w.blocks.len());
+    for b in &w.blocks {
+        lens.push(b.norm1.len() * 2);
+        let qkv_w = plan_lin(&b.qkv_w, &mut lens);
+        lens.push(b.qkv_b.len() * 2);
+        lens.push(b.q_norm.len() * 2);
+        lens.push(b.k_norm.len() * 2);
+        let proj_w = plan_lin(&b.proj_w, &mut lens);
+        lens.push(b.proj_b.len() * 2);
+        lens.push(b.norm2.len() * 2);
+        let gate_w = plan_lin(&b.gate_w, &mut lens);
+        lens.push(b.gate_b.len() * 2);
+        let up_w = plan_lin(&b.up_w, &mut lens);
+        lens.push(b.up_b.len() * 2);
+        let down_w = plan_lin(&b.down_w, &mut lens);
+        lens.push(b.down_b.len() * 2);
+        blocks.push(VisionStageBlockMeta { qkv_w, proj_w, gate_w, up_w, down_w });
+    }
+    lens.push(w.post_ln.len() * 2);
+    let down_conv_w = plan_lin(&w.down_conv_w, &mut lens);
+    lens.push(w.down_conv_b.len() * 2);
+    let merger_proj_w = plan_lin(&w.merger_proj_w, &mut lens);
+    lens.push(w.merger_ln_w.len() * 2);
+    lens.push(w.merger_ln_b.len() * 2);
+    let merger_gate_w = plan_lin(&w.merger_gate_w, &mut lens);
+    let merger_up_w = plan_lin(&w.merger_up_w, &mut lens);
+    let merger_down_w = plan_lin(&w.merger_down_w, &mut lens);
+    let meta = VisionStageMeta {
+        patch_w,
+        blocks,
+        down_conv_w,
+        merger_proj_w,
+        merger_gate_w,
+        merger_up_w,
+        merger_down_w,
+    };
+    let Some(mut wr) = StageWriter::create(&path, &fp, &meta, lens, false)? else {
+        return Ok(());
+    };
+    write_lin(&mut wr, dev, &w.patch_w)?;
+    wr.write_slice(dev, &w.patch_b)?;
+    for b in &w.blocks {
+        wr.write_slice(dev, &b.norm1)?;
+        write_lin(&mut wr, dev, &b.qkv_w)?;
+        wr.write_slice(dev, &b.qkv_b)?;
+        wr.write_slice(dev, &b.q_norm)?;
+        wr.write_slice(dev, &b.k_norm)?;
+        write_lin(&mut wr, dev, &b.proj_w)?;
+        wr.write_slice(dev, &b.proj_b)?;
+        wr.write_slice(dev, &b.norm2)?;
+        write_lin(&mut wr, dev, &b.gate_w)?;
+        wr.write_slice(dev, &b.gate_b)?;
+        write_lin(&mut wr, dev, &b.up_w)?;
+        wr.write_slice(dev, &b.up_b)?;
+        write_lin(&mut wr, dev, &b.down_w)?;
+        wr.write_slice(dev, &b.down_b)?;
+    }
+    wr.write_slice(dev, &w.post_ln)?;
+    write_lin(&mut wr, dev, &w.down_conv_w)?;
+    wr.write_slice(dev, &w.down_conv_b)?;
+    write_lin(&mut wr, dev, &w.merger_proj_w)?;
+    wr.write_slice(dev, &w.merger_ln_w)?;
+    wr.write_slice(dev, &w.merger_ln_b)?;
+    write_lin(&mut wr, dev, &w.merger_gate_w)?;
+    write_lin(&mut wr, dev, &w.merger_up_w)?;
+    write_lin(&mut wr, dev, &w.merger_down_w)?;
+    let bytes = wr.finish()?;
+    crate::boot_report::notice(&format!(
+        "glm53 vision stage_cache SAVED {} ({:.1} MiB)",
+        path.display(),
+        bytes as f64 / (1024.0 * 1024.0)
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -209,6 +209,9 @@ pub struct RenderedRequest {
     pub tools_offered: bool,
     pub catalogue: ToolCatalogue,
     pub max_calls: Option<usize>,
+    pub audit_snap: Option<crate::prefix_audit::AuditSnap>,
+    /// Pre-computed token-count checkpoint positions (`--prefix-tail-ckpt`) for multi-turn / tool prompts.
+    pub prefix_ckpt_positions: Vec<usize>,
 }
 
 fn tool_to_json_clean(tool: &Map<String, Value>) -> String {
@@ -402,7 +405,7 @@ pub fn render_chat_request_with_defaults(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let raw_tools: Vec<Value> = if tc_act.is_none() && !keep_none {
+    let mut raw_tools: Vec<Value> = if tc_act.is_none() && !keep_none {
         Vec::new()
     } else if let Some(name) = tc_act.named() {
         let filt: Vec<Value> = all_tools
@@ -414,6 +417,11 @@ pub fn render_chat_request_with_defaults(
     } else {
         all_tools
     };
+    let audit_raw_tools = (crate::prefix_audit::Mode::audit_enabled() && !raw_tools.is_empty())
+        .then(|| raw_tools.clone());
+    if crate::prefix_audit::Mode::canon_enabled() && !raw_tools.is_empty() {
+        raw_tools = crate::prefix_audit::canonicalize_tools(&raw_tools);
+    }
     let max_calls = if req.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
         Some(1)
     } else {
@@ -449,6 +457,10 @@ pub fn render_chat_request_with_defaults(
         prompt.push_str("</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>");
     }
 
+    // Track message/header byte offsets for `--prefix-tail-ckpt` multi-turn KV sharing.
+    let mut header_end_byte: Option<usize> = prompt_has_tools.then_some(prompt.len());
+    let mut msg_tail_bytes: Vec<(usize, usize)> = Vec::new();
+
     let mut last_user_idx: isize = -1;
     for (i, m) in msgs.iter().enumerate() {
         if m.get("role").and_then(Value::as_str) == Some("user") {
@@ -465,10 +477,16 @@ pub fn render_chat_request_with_defaults(
             "system" | "developer" => {
                 prompt.push_str("<|system|>");
                 prompt.push_str(&render_visible_content(m.get("content"), arch, &mut image_urls)?);
+                if msg_tail_bytes.is_empty() {
+                    header_end_byte = Some(prompt.len());
+                }
             }
             "user" => {
                 prompt.push_str("<|user|>");
                 prompt.push_str(&render_visible_content(m.get("content"), arch, &mut image_urls)?);
+                if i + 1 < msgs.len() {
+                    msg_tail_bytes.push((i, prompt.len()));
+                }
             }
             "assistant" => {
                 prompt.push_str("<|assistant|>");
@@ -530,6 +548,9 @@ pub fn render_chat_request_with_defaults(
                         }
                         prompt.push_str("</tool_call>");
                     }
+                }
+                if i + 1 < msgs.len() {
+                    msg_tail_bytes.push((i, prompt.len()));
                 }
             }
             "tool" => {
@@ -596,6 +617,9 @@ pub fn render_chat_request_with_defaults(
                         prompt.push_str(&render_single_tool_msg(&msgs[k], arch, &mut image_urls)?);
                     }
                 }
+                if block_end + 1 < msgs.len() {
+                    msg_tail_bytes.push((block_end, prompt.len()));
+                }
                 i = block_end + 1;
                 continue;
             }
@@ -623,6 +647,65 @@ pub fn render_chat_request_with_defaults(
         .encode(&prompt, false)
         .map_err(|e| ApiError::bad(format!("tokenization failed: {e}")))?;
 
+    let prefix_ckpt_positions = {
+        let mut bytes_cand: Vec<usize> = Vec::with_capacity(3);
+        if let Some(hb) = header_end_byte {
+            if hb > 0 && hb < prompt.len() {
+                bytes_cand.push(hb);
+            }
+        }
+        let mut tail_cands: Vec<usize> = msg_tail_bytes
+            .into_iter()
+            .filter(|&(idx, bo)| {
+                bo > 0 && bo < prompt.len() && (!clear_thinking || (idx as isize) > last_user_idx)
+            })
+            .map(|(_, bo)| bo)
+            .collect();
+        if tail_cands.len() > 2 {
+            let n = tail_cands.len();
+            tail_cands = vec![tail_cands[n - 2], tail_cands[n - 1]];
+        }
+        bytes_cand.extend(tail_cands);
+        bytes_cand.dedup();
+        let max_ckpt = prompt_ids.len().saturating_sub(1);
+        let mut tok_pos: Vec<usize> = Vec::with_capacity(bytes_cand.len());
+        for bo in bytes_cand {
+            if let Ok(ids) = tok.encode(&prompt[..bo], false) {
+                let p = ids.len();
+                if p >= 256 && p < max_ckpt {
+                    tok_pos.push(p);
+                }
+            }
+        }
+        tok_pos.sort_unstable();
+        tok_pos.dedup();
+        tok_pos
+    };
+
+    let audit_snap = crate::prefix_audit::Mode::audit_enabled().then(|| {
+        let (first_role, first_text) = msgs
+            .first()
+            .map(|m| {
+                let r = m.get("role").and_then(Value::as_str).unwrap_or("");
+                let t = m
+                    .get("content")
+                    .map(crate::prefix_audit::normalize_content_for_hash)
+                    .unwrap_or_default();
+                (r, t)
+            })
+            .unwrap_or(("", String::new()));
+        crate::prefix_audit::AuditSnap::build(
+            &prompt,
+            &prompt_ids,
+            first_role,
+            &first_text,
+            audit_raw_tools.as_deref(),
+            prompt_has_tools,
+            tc_act.is_none(),
+            enable_thinking,
+        )
+    });
+
     Ok(RenderedRequest {
         prompt_text: prompt,
         prompt_ids,
@@ -633,6 +716,8 @@ pub fn render_chat_request_with_defaults(
         tools_offered,
         catalogue,
         max_calls,
+        audit_snap,
+        prefix_ckpt_positions,
     })
 }
 
@@ -1215,5 +1300,37 @@ mod tests {
             Glm53Arch::NextFlash,
             &tok,
         ).is_err());
+
+        // Single-turn prompt without tools has empty prefix_ckpt_positions;
+        // multi-turn tool conversation with >256 tokens emits sorted checkpoint positions `< prompt_ids.len() - 1`.
+        let r_single = render_chat_request(
+            &json!({"messages": [{"role": "user", "content": "hello world"}]}),
+            Glm53Arch::NextFlash,
+            &tok,
+        )
+        .unwrap();
+        assert!(r_single.prefix_ckpt_positions.is_empty());
+
+        let long_sys = "You are a systems engineer verifying kernel invariants. ".repeat(30);
+        let long_tool_res = "file contents ok ".repeat(40);
+        let r_mt = render_chat_request(
+            &json!({
+                "tools": [{"type": "function", "function": {"name": "read_file", "description": "read path", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}],
+                "messages": [
+                    {"role": "system", "content": long_sys},
+                    {"role": "user", "content": "inspect src/lib.rs"},
+                    {"role": "assistant", "reasoning_content": "reading...", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": long_tool_res},
+                    {"role": "assistant", "content": "checked"},
+                    {"role": "user", "content": "now summarize"}
+                ]
+            }),
+            Glm53Arch::NextFlash,
+            &tok,
+        )
+        .unwrap();
+        assert!(!r_mt.prefix_ckpt_positions.is_empty(), "expected multi-turn system+tools checkpoint positions");
+        assert!(r_mt.prefix_ckpt_positions.windows(2).all(|w| w[0] < w[1]));
+        assert!(r_mt.prefix_ckpt_positions.iter().all(|&p| p >= 256 && p + 1 < r_mt.prompt_ids.len()));
     }
 }

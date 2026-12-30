@@ -404,15 +404,16 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_prep_kpool_tok(
         const __nv_bfloat16* __restrict__ k_norm_b,    // [128]
         const __nv_bfloat16* __restrict__ head_w_bf16, // [M, 32]
         float* __restrict__ head_w_f32,                // [M, 32] F32
-        __nv_bfloat16* __restrict__ idx_k_cache,       // [max_seq, 128]
-        __nv_bfloat16* __restrict__ idx_gate_cache,    // [max_seq, 128]
+        __nv_bfloat16* __restrict__ idx_k_cache,       // [idx_ring_cap, 128]
+        __nv_bfloat16* __restrict__ idx_gate_cache,    // [idx_ring_cap, 128]
         const int* __restrict__ cache_pos,             // [M]
-        int M, float eps) {
+        int M, float eps, int idx_ring_mask) {
     GLM53_PDL_ENTRY();
     const int t = blockIdx.x;
     if (t >= M) return;
     const int tid = threadIdx.x; // 0..127
     const int pos = cache_pos[t];
+    const int rpos = pos & idx_ring_mask;
     const float xv = __bfloat162float(wk_raw[(size_t)t * 128 + tid]);
 
     __shared__ float s_w[4];
@@ -438,8 +439,8 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_prep_kpool_tok(
     const float inv = s_val;
 
     const float res = fmaf(diff * inv, __bfloat162float(k_norm_w[tid]), __bfloat162float(k_norm_b[tid]));
-    idx_k_cache[(size_t)pos * 128 + tid] = __float2bfloat16_rn(res);
-    idx_gate_cache[(size_t)pos * 128 + tid] = gate_raw[(size_t)t * 128 + tid];
+    idx_k_cache[(size_t)rpos * 128 + tid] = __float2bfloat16_rn(res);
+    idx_gate_cache[(size_t)rpos * 128 + tid] = gate_raw[(size_t)t * 128 + tid];
 
     if (tid < 32) {
         head_w_f32[(size_t)t * 32 + tid] =
@@ -457,12 +458,12 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_prep_kpool_tok(
 //       pool_key[p, d] = bf16(sum_{j=0..3} float(prob[j, d]) * float(k[4*p + j, d]))
 // grid: ((M + 7) / 4 + 1, 1), block: 128
 extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool(
-        const __nv_bfloat16* __restrict__ idx_k_cache,    // [max_seq, 128]
-        const __nv_bfloat16* __restrict__ idx_gate_cache, // [max_seq, 128]
+        const __nv_bfloat16* __restrict__ idx_k_cache,    // [idx_ring_cap, 128]
+        const __nv_bfloat16* __restrict__ idx_gate_cache, // [idx_ring_cap, 128]
         const __nv_bfloat16* __restrict__ ape,            // [4, 128]
         __nv_bfloat16* __restrict__ idx_pool_cache,       // [max_seq / 4, 128]
         const int* __restrict__ cache_pos,                // [M]
-        int M) {
+        int M, int idx_ring_mask) {
     GLM53_PDL_ENTRY();
     const int p0 = cache_pos[0] >> 2;
     const int p_end = (cache_pos[M - 1] + 1) >> 2; // number of complete pools [0 .. p_end)
@@ -470,10 +471,15 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool(
     if (p >= p_end) return;
     const int d = threadIdx.x; // 0..127
 
-    float lg0 = __bfloat162float(idx_gate_cache[(size_t)(4 * p + 0) * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
-    float lg1 = __bfloat162float(idx_gate_cache[(size_t)(4 * p + 1) * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
-    float lg2 = __bfloat162float(idx_gate_cache[(size_t)(4 * p + 2) * 128 + d]) + __bfloat162float(ape[2 * 128 + d]);
-    float lg3 = __bfloat162float(idx_gate_cache[(size_t)(4 * p + 3) * 128 + d]) + __bfloat162float(ape[3 * 128 + d]);
+    const int r0 = (4 * p + 0) & idx_ring_mask;
+    const int r1 = (4 * p + 1) & idx_ring_mask;
+    const int r2 = (4 * p + 2) & idx_ring_mask;
+    const int r3 = (4 * p + 3) & idx_ring_mask;
+
+    float lg0 = __bfloat162float(idx_gate_cache[(size_t)r0 * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
+    float lg1 = __bfloat162float(idx_gate_cache[(size_t)r1 * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
+    float lg2 = __bfloat162float(idx_gate_cache[(size_t)r2 * 128 + d]) + __bfloat162float(ape[2 * 128 + d]);
+    float lg3 = __bfloat162float(idx_gate_cache[(size_t)r3 * 128 + d]) + __bfloat162float(ape[3 * 128 + d]);
 
     const float mx = fmaxf(fmaxf(lg0, lg1), fmaxf(lg2, lg3));
     const float e0 = __expf(lg0 - mx);
@@ -487,10 +493,10 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool(
     const float pr2 = __bfloat162float(__float2bfloat16_rn(e2 * inv_s));
     const float pr3 = __bfloat162float(__float2bfloat16_rn(e3 * inv_s));
 
-    const float k0 = __bfloat162float(idx_k_cache[(size_t)(4 * p + 0) * 128 + d]);
-    const float k1 = __bfloat162float(idx_k_cache[(size_t)(4 * p + 1) * 128 + d]);
-    const float k2 = __bfloat162float(idx_k_cache[(size_t)(4 * p + 2) * 128 + d]);
-    const float k3 = __bfloat162float(idx_k_cache[(size_t)(4 * p + 3) * 128 + d]);
+    const float k0 = __bfloat162float(idx_k_cache[(size_t)r0 * 128 + d]);
+    const float k1 = __bfloat162float(idx_k_cache[(size_t)r1 * 128 + d]);
+    const float k2 = __bfloat162float(idx_k_cache[(size_t)r2 * 128 + d]);
+    const float k3 = __bfloat162float(idx_k_cache[(size_t)r3 * 128 + d]);
 
     const float pk = fmaf(pr0, k0, fmaf(pr1, k1, fmaf(pr2, k2, pr3 * k3)));
     idx_pool_cache[(size_t)p * 128 + d] = __float2bfloat16_rn(pk);
@@ -756,6 +762,164 @@ extern "C" __global__ __launch_bounds__(256) void glm53_dsa_select_topk_kpool(
             dst[out_n++] = ti;
         }
         out_counts[t] = out_n;
+    }
+}
+
+// 5c. Wave-B2 Multi-CTA Radix Top-K (`P = 16` CTAs per query -> 16x SM bandwidth at 32K-262K!).
+//     Stage 1: grid = (16, M, 1), block = 256. Each CTA extracts exact shard-local top-`select_k`.
+//     Stage 2: grid = (M, 1, 1), block = 256. Exact radix cut over `16 * select_k` L2-hot candidates.
+extern "C" __global__ __launch_bounds__(256) void glm53_dsa_select_mcta_stage1(
+        const float* __restrict__ scores,    // [M, score_stride]
+        const int* __restrict__ kv_lens,     // [M]
+        float* __restrict__ tmp_vals,        // [M, 16, select_k]
+        int* __restrict__ tmp_ids,           // [M, 16, select_k]
+        int M, int score_stride, int kpool_div, int select_k) {
+    GLM53_PDL_ENTRY();
+    const int p = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    if (p >= 16 || t >= M) return;
+    const int tid = (int)threadIdx.x;
+    const int cand_len = (kpool_div == 4) ? (kv_lens[t] >> 2) : kv_lens[t];
+    const size_t dst_off = ((size_t)t * 16 + (size_t)p) * (size_t)select_k;
+    float* dv = tmp_vals + dst_off;
+    int* di = tmp_ids + dst_off;
+
+    if (cand_len <= select_k) {
+        for (int k = tid; k < select_k; k += 256) {
+            dv[k] = -1e30f;
+            di[k] = -1;
+        }
+        return;
+    }
+
+    const int chunk = (cand_len + 15) >> 4;
+    const int j0 = p * chunk;
+    const int j1 = (j0 + chunk < cand_len) ? (j0 + chunk) : cand_len;
+    const int shard_len = j1 - j0;
+    const float* sc = scores + (size_t)t * (size_t)score_stride;
+
+    if (shard_len <= select_k) {
+        for (int k = tid; k < select_k; k += 256) {
+            if (k < shard_len) {
+                dv[k] = __ldg(&sc[j0 + k]);
+                di[k] = j0 + k;
+            } else {
+                dv[k] = -1e30f;
+                di[k] = -1;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint32_t hist[2048];
+    __shared__ int s_cnt;
+    const uint32_t cut32 = glm53_radix_find_cut32(sc + j0, shard_len, select_k, hist);
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    for (int j = j0 + tid; j < j1; j += 256) {
+        const float v = __ldg(&sc[j]);
+        if (glm53_f32_to_ord32(v) > cut32) {
+            const int pos = atomicAdd(&s_cnt, 1);
+            if (pos < select_k) {
+                dv[pos] = v;
+                di[pos] = j;
+            }
+        }
+    }
+    __syncthreads();
+    if (s_cnt < select_k) {
+        for (int j = j0 + tid; j < j1; j += 256) {
+            const float v = __ldg(&sc[j]);
+            if (glm53_f32_to_ord32(v) == cut32) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < select_k) {
+                    dv[pos] = v;
+                    di[pos] = j;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int k = s_cnt + tid; k < select_k; k += 256) {
+        dv[k] = -1e30f;
+        di[k] = -1;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void glm53_dsa_select_mcta_merge(
+        const float* __restrict__ tmp_vals,  // [M, 16, select_k]
+        const int* __restrict__ tmp_ids,     // [M, 16, select_k]
+        const int* __restrict__ kv_lens,     // [M]
+        int* __restrict__ out_indices,       // [M, sel_stride]
+        int* __restrict__ out_counts,        // [M]
+        int M, int sel_stride, int kpool_div, int select_k, int topk) {
+    GLM53_PDL_ENTRY();
+    const int t = (int)blockIdx.x;
+    if (t >= M) return;
+    const int tid = (int)threadIdx.x;
+    const int kv_len = kv_lens[t];
+    const int cand_len = (kpool_div == 4) ? (kv_len >> 2) : kv_len;
+    int* dst = out_indices + (size_t)t * (size_t)sel_stride;
+
+    if (cand_len <= select_k) {
+        for (int j = tid; j < kv_len; j += 256) dst[j] = j;
+        if (tid == 0) out_counts[t] = kv_len;
+        return;
+    }
+
+    const int n_tot = 16 * select_k;
+    const float* tv = tmp_vals + (size_t)t * (size_t)n_tot;
+    const int* ti = tmp_ids + (size_t)t * (size_t)n_tot;
+
+    __shared__ uint32_t hist[2048];
+    __shared__ int s_cnt;
+    const uint32_t cut32 = glm53_radix_find_cut32(tv, n_tot, select_k, hist);
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    auto emit_item = [&](int slot, int cand_id) {
+        if (kpool_div == 4) {
+            const int b = slot * 4;
+            dst[b + 0] = 4 * cand_id + 0;
+            dst[b + 1] = 4 * cand_id + 1;
+            dst[b + 2] = 4 * cand_id + 2;
+            dst[b + 3] = 4 * cand_id + 3;
+        } else {
+            dst[slot] = cand_id;
+        }
+    };
+
+    for (int j = tid; j < n_tot; j += 256) {
+        const int cid = __ldg(&ti[j]);
+        if (cid >= 0 && glm53_f32_to_ord32(__ldg(&tv[j])) > cut32) {
+            const int pos = atomicAdd(&s_cnt, 1);
+            if (pos < select_k) emit_item(pos, cid);
+        }
+    }
+    __syncthreads();
+    if (s_cnt < select_k) {
+        for (int j = tid; j < n_tot; j += 256) {
+            const int cid = __ldg(&ti[j]);
+            if (cid >= 0 && glm53_f32_to_ord32(__ldg(&tv[j])) == cut32) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                if (pos < select_k) emit_item(pos, cid);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const int kept = (s_cnt < select_k) ? s_cnt : select_k;
+        if (kpool_div == 4) {
+            int out_n = kept * 4;
+            const int tail_start = cand_len * 4;
+            for (int ri = tail_start; ri < kv_len; ++ri) {
+                dst[out_n++] = ri;
+            }
+            out_counts[t] = out_n;
+        } else {
+            out_counts[t] = kept;
+        }
     }
 }
 
@@ -1160,20 +1324,31 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_score_tc(
 //     - `KV_FMT = 0`: BF16 (`kv_bf16`) or lossless BF12 (`kv_bf12`)
 //     - `KV_FMT = 1`: 516 B/slot E4M3 compressed KV (`kv_fp8_u32 + kv_fp8_sc`, plus optional `kv_rope_bf16`)
 //     - `KV_FMT = 2`: 288 B/slot inline block-16 NVFP4 (`kv_nvfp4`, plus optional `kv_rope_bf16`)
-template <bool IS_SPLIT, int KV_FMT>
+struct Glm53MlaTcSmem {
+    uint32_t s_q[16][292];      // 18,688 B
+    uint32_t s_k[16][292];      // 18,688 B
+    float s_sc[4][16][16];      //  4,096 B
+    uint32_t s_p[16][8];        //    512 B
+    float s_m[16];              //     64 B
+    float s_l[16];              //     64 B
+    float s_rescale[16];        //     64 B
+};
+
+template <bool IS_SPLIT, int KV_FMT, bool HAS_ROPE>
 __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
+        Glm53MlaTcSmem& sm,
         const float* __restrict__ q_abs,             // [M, H_local, 576] F32
-        const __nv_bfloat16* __restrict__ kv_bf16,   // [max_seq, 576] BF16 (or nullptr)
-        const uint8_t* __restrict__ kv_bf12,         // [max_seq, 864] BF12 (or nullptr)
+        const __nv_bfloat16* __restrict__ kv_bf16,   // [max_seq, 576] BF16 (when KV_FMT == 0)
+        const uint8_t* __restrict__ kv_bf12,         // [max_seq, 864] BF12 (when KV_FMT == 3)
         const uint32_t* __restrict__ kv_fp8_u32,     // [max_seq, 128] E4M3x4 (when KV_FMT == 1)
         const float* __restrict__ kv_fp8_sc,         // [max_seq] F32 (when KV_FMT == 1)
         const uint8_t* __restrict__ kv_nvfp4,        // [max_seq, 288] inline NVFP4 (when KV_FMT == 2)
-        const __nv_bfloat16* __restrict__ kv_rope_bf16, // [max_seq, 64] BF16 (when KV_FMT >= 1 && has_rope)
+        const __nv_bfloat16* __restrict__ kv_rope_bf16, // [max_seq, 64] BF16 (when KV_FMT in {1,2} && HAS_ROPE)
         const int* __restrict__ sel_indices,         // [M, sel_stride]
         const int* __restrict__ sel_counts,          // [M]
         float* __restrict__ out_buf,                 // o_lat [M, H_local, 512] or split_o [M, split_k, H_local, 512]
         float* __restrict__ split_ml,                // [M, split_k, H_local, 2] (nullptr when !IS_SPLIT)
-        int M, int H_local, int sel_stride, int split_k, int has_rope, float scale) {
+        int M, int H_local, int sel_stride, int split_k, float scale) {
     const int hg = (int)blockIdx.x;
     const int t  = (int)blockIdx.y;
     const int sp = IS_SPLIT ? (int)blockIdx.z : 0;
@@ -1209,16 +1384,8 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
         return;
     }
 
-    __shared__ uint32_t s_q[16][292];      // 18,688 B
-    __shared__ uint32_t s_k[16][292];      // 18,688 B
-    __shared__ float s_sc[4][16][16];      //  4,096 B
-    __shared__ uint32_t s_p[16][8];        //    512 B
-    __shared__ float s_m[16];              //     64 B
-    __shared__ float s_l[16];              //     64 B
-    __shared__ float s_rescale[16];        //     64 B
-
-    const int n_u32_iters = has_rope ? 18 : 16;
-    const int k_steps_per_split = has_rope ? 9 : 8;
+    constexpr int n_u32_iters = HAS_ROPE ? 18 : 16;
+    constexpr int k_steps_per_split = HAS_ROPE ? 9 : 8;
 
     {
         const int row   = tid >> 4;
@@ -1229,17 +1396,17 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
                 const int u_idx = j * 16 + col16;
                 const float2 fv = *reinterpret_cast<const float2*>(&qh[u_idx * 2]);
                 const __nv_bfloat162 bp = __floats2bfloat162_rn(fv.x, fv.y);
-                s_q[row][u_idx] = *reinterpret_cast<const uint32_t*>(&bp);
+                sm.s_q[row][u_idx] = *reinterpret_cast<const uint32_t*>(&bp);
             }
         } else {
             for (int j = 0; j < n_u32_iters; ++j) {
-                s_q[row][j * 16 + col16] = 0u;
+                sm.s_q[row][j * 16 + col16] = 0u;
             }
         }
         if (tid < 16) {
-            s_m[tid] = -1e30f;
-            s_l[tid] = 0.0f;
-            s_rescale[tid] = 1.0f;
+            sm.s_m[tid] = -1e30f;
+            sm.s_l[tid] = 0.0f;
+            sm.s_rescale[tid] = 1.0f;
         }
     }
     __syncthreads();
@@ -1251,7 +1418,7 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
     }
 
     const int* idxs = sel_indices + (size_t)t * (size_t)sel_stride;
-    uint16_t* sk16 = reinterpret_cast<uint16_t*>(&s_k[0][0]);
+    uint16_t* sk16 = reinterpret_cast<uint16_t*>(&sm.s_k[0][0]);
     const int slot_i = tid >> 4;
     const int sub_t  = tid & 15;
     const int ks     = warp >> 1;
@@ -1268,13 +1435,13 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
                 for (int j = 0; j < 8; ++j) {
                     const int u4 = j * 16 + sub_t; // 0..127 -> 2 u32 BF16 pairs
                     const uint32_t w4 = __ldg(&src8[u4]);
-                    s_k[slot_i][2 * u4 + 0] = glm53_mla_unpack_e4m3x2_scaled_bf162((uint16_t)(w4 & 0xFFFFu), ksc);
-                    s_k[slot_i][2 * u4 + 1] = glm53_mla_unpack_e4m3x2_scaled_bf162((uint16_t)(w4 >> 16), ksc);
+                    sm.s_k[slot_i][2 * u4 + 0] = glm53_mla_unpack_e4m3x2_scaled_bf162((uint16_t)(w4 & 0xFFFFu), ksc);
+                    sm.s_k[slot_i][2 * u4 + 1] = glm53_mla_unpack_e4m3x2_scaled_bf162((uint16_t)(w4 >> 16), ksc);
                 }
-                if (has_rope) {
+                if constexpr (HAS_ROPE) {
                     const uint32_t* r32 = reinterpret_cast<const uint32_t*>(kv_rope_bf16 + (size_t)slot * 64u);
-                    s_k[slot_i][256 + sub_t]      = __ldg(&r32[sub_t]);
-                    s_k[slot_i][256 + 16 + sub_t] = __ldg(&r32[16 + sub_t]);
+                    sm.s_k[slot_i][256 + sub_t]      = __ldg(&r32[sub_t]);
+                    sm.s_k[slot_i][256 + 16 + sub_t] = __ldg(&r32[16 + sub_t]);
                 }
             } else if constexpr (KV_FMT == 2) {
                 const uint8_t* row = kv_nvfp4 + (size_t)slot * 288u;
@@ -1291,42 +1458,81 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
                     for (int i = 0; i < 4; ++i) {
                         const float2 fv = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), sc_h));
                         const __nv_bfloat162 bp = __floats2bfloat162_rn(fv.x, fv.y);
-                        s_k[slot_i][b * 8 + i] = *reinterpret_cast<const uint32_t*>(&bp);
+                        sm.s_k[slot_i][b * 8 + i] = *reinterpret_cast<const uint32_t*>(&bp);
                     }
                     glm53_e2m1x8(w.y, h);
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const float2 fv = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), sc_h));
                         const __nv_bfloat162 bp = __floats2bfloat162_rn(fv.x, fv.y);
-                        s_k[slot_i][b * 8 + 4 + i] = *reinterpret_cast<const uint32_t*>(&bp);
+                        sm.s_k[slot_i][b * 8 + 4 + i] = *reinterpret_cast<const uint32_t*>(&bp);
                     }
                 }
-                if (has_rope) {
+                if constexpr (HAS_ROPE) {
                     const uint32_t* r32 = reinterpret_cast<const uint32_t*>(kv_rope_bf16 + (size_t)slot * 64u);
-                    s_k[slot_i][256 + sub_t]      = __ldg(&r32[sub_t]);
-                    s_k[slot_i][256 + 16 + sub_t] = __ldg(&r32[16 + sub_t]);
+                    sm.s_k[slot_i][256 + sub_t]      = __ldg(&r32[sub_t]);
+                    sm.s_k[slot_i][256 + 16 + sub_t] = __ldg(&r32[16 + sub_t]);
                 }
-            } else if (kv_bf12 != nullptr) {
+            } else if constexpr (KV_FMT == 3) {
                 const uint8_t* row = kv_bf12 + (size_t)slot * 864u;
-                const uint16_t* row_hi2 = reinterpret_cast<const uint16_t*>(row);
-                for (int j = 0; j < n_u32_iters; ++j) {
-                    const int u_idx = j * 16 + sub_t;
-                    const uint32_t nib = (uint32_t)__ldg(&row[576 + u_idx]);
-                    const uint32_t h2  = (uint32_t)__ldg(&row_hi2[u_idx]);
-                    const uint32_t b0  = ((h2 & 0xFFu) << 8) | ((nib & 0xFu) << 4);
-                    const uint32_t b1  = (h2 & 0xFF00u) | (nib & 0xF0u);
-                    s_k[slot_i][u_idx] = b0 | (b1 << 16);
+                const uint4* hi4 = reinterpret_cast<const uint4*>(row);
+                const uint2* nb2 = reinterpret_cast<const uint2*>(row + 576u);
+                #pragma unroll 2
+                for (int k = 0; k < 2; ++k) {
+                    const int b = k * 16 + sub_t;
+                    const uint4 hv = __ldg(&hi4[b]);
+                    const uint2 nv = __ldg(&nb2[b]);
+                    const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+                    const uint32_t nw[2] = {nv.x, nv.y};
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t h01 = hw[j] & 0xFFFFu;
+                        const uint32_t h23 = hw[j] >> 16;
+                        const uint32_t nb  = (nw[j >> 1] >> ((j & 1) << 4)) & 0xFFFFu;
+                        const uint32_t n01 = nb & 0xFFu;
+                        const uint32_t n23 = nb >> 8;
+                        sm.s_k[slot_i][b * 8 + j * 2 + 0] =
+                            (((h01 & 0xFFu) << 8) | ((n01 & 0xFu) << 4))
+                            | (((h01 & 0xFF00u) | (n01 & 0xF0u)) << 16);
+                        sm.s_k[slot_i][b * 8 + j * 2 + 1] =
+                            (((h23 & 0xFFu) << 8) | ((n23 & 0xFu) << 4))
+                            | (((h23 & 0xFF00u) | (n23 & 0xF0u)) << 16);
+                    }
+                }
+                if constexpr (HAS_ROPE) {
+                    const uint32_t hw = __ldg(reinterpret_cast<const uint32_t*>(row + 512u + sub_t * 4));
+                    const uint32_t nw = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(row + 832u + sub_t * 2));
+                    const uint32_t h01 = hw & 0xFFFFu;
+                    const uint32_t h23 = hw >> 16;
+                    const uint32_t n01 = nw & 0xFFu;
+                    const uint32_t n23 = nw >> 8;
+                    sm.s_k[slot_i][256 + sub_t * 2 + 0] =
+                        (((h01 & 0xFFu) << 8) | ((n01 & 0xFu) << 4))
+                        | (((h01 & 0xFF00u) | (n01 & 0xF0u)) << 16);
+                    sm.s_k[slot_i][256 + sub_t * 2 + 1] =
+                        (((h23 & 0xFFu) << 8) | ((n23 & 0xFu) << 4))
+                        | (((h23 & 0xFF00u) | (n23 & 0xF0u)) << 16);
                 }
             } else {
-                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(kv_bf16 + (size_t)slot * 576u);
-                for (int j = 0; j < n_u32_iters; ++j) {
-                    const int u_idx = j * 16 + sub_t;
-                    s_k[slot_i][u_idx] = __ldg(&src32[u_idx]);
+                const uint4* src4 = reinterpret_cast<const uint4*>(kv_bf16 + (size_t)slot * 576u);
+                #pragma unroll 4
+                for (int k = 0; k < 4; ++k) {
+                    const int b = k * 16 + sub_t;
+                    const uint4 v = __ldg(&src4[b]);
+                    sm.s_k[slot_i][b * 4 + 0] = v.x;
+                    sm.s_k[slot_i][b * 4 + 1] = v.y;
+                    sm.s_k[slot_i][b * 4 + 2] = v.z;
+                    sm.s_k[slot_i][b * 4 + 3] = v.w;
+                }
+                if constexpr (HAS_ROPE) {
+                    const uint2 r2 = __ldg(reinterpret_cast<const uint2*>(kv_bf16 + (size_t)slot * 576u + 512u + sub_t * 4));
+                    sm.s_k[slot_i][256 + sub_t * 2 + 0] = r2.x;
+                    sm.s_k[slot_i][256 + sub_t * 2 + 1] = r2.y;
                 }
             }
         } else {
             for (int j = 0; j < n_u32_iters; ++j) {
-                s_k[slot_i][j * 16 + sub_t] = 0u;
+                sm.s_k[slot_i][j * 16 + sub_t] = 0u;
             }
         }
         __syncthreads();
@@ -1336,12 +1542,12 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
             const int kb0 = ks * k_steps_per_split;
             for (int kk = 0; kk < k_steps_per_split; ++kk) {
                 const int k_u32 = (kb0 + kk) * 8 + r;
-                const uint32_t a0 = s_q[g][k_u32];
-                const uint32_t a1 = s_q[g + 8][k_u32];
-                const uint32_t a2 = s_q[g][k_u32 + 4];
-                const uint32_t a3 = s_q[g + 8][k_u32 + 4];
-                const uint32_t b0 = s_k[nt_s * 8 + g][k_u32];
-                const uint32_t b1 = s_k[nt_s * 8 + g][k_u32 + 4];
+                const uint32_t a0 = sm.s_q[g][k_u32];
+                const uint32_t a1 = sm.s_q[g + 8][k_u32];
+                const uint32_t a2 = sm.s_q[g][k_u32 + 4];
+                const uint32_t a3 = sm.s_q[g + 8][k_u32 + 4];
+                const uint32_t b0 = sm.s_k[nt_s * 8 + g][k_u32];
+                const uint32_t b1 = sm.s_k[nt_s * 8 + g][k_u32 + 4];
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1349,10 +1555,10 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
             }
             const int c0 = nt_s * 8 + r * 2;
-            s_sc[ks][g][c0]         = d0;
-            s_sc[ks][g][c0 + 1]     = d1;
-            s_sc[ks][g + 8][c0]     = d2;
-            s_sc[ks][g + 8][c0 + 1] = d3;
+            sm.s_sc[ks][g][c0]         = d0;
+            sm.s_sc[ks][g][c0 + 1]     = d1;
+            sm.s_sc[ks][g + 8][c0]     = d2;
+            sm.s_sc[ks][g + 8][c0 + 1] = d3;
         }
         __syncthreads();
 
@@ -1360,51 +1566,55 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
             const float scale_log2 = scale * 1.4426950408889634074f;
             const int hh  = tid >> 4;
             const int col = tid & 15;
-            if (hh < n_h) {
-                const float raw_s = (col < n_cur)
-                    ? (((s_sc[0][hh][col] + s_sc[1][hh][col])
-                      + (s_sc[2][hh][col] + s_sc[3][hh][col])) * scale_log2)
-                    : -1e30f;
-                float rmax = raw_s;
-                rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 8));
-                rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 4));
-                rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-                rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-                const float m_old = s_m[hh];
-                const bool any = rmax > -1e29f;
-                const float m_new = any ? fmaxf(m_old, ceilf(rmax)) : m_old;
-                const float rescale = (any && m_old > -1e29f) ? glm53_pow2_nonpos(m_old - m_new) : (any ? 0.0f : 1.0f);
-                const float p_raw = (col < n_cur && m_new > -1e29f) ? glm53_exp2_fast(raw_s - m_new) : 0.0f;
-                const float p = __bfloat162float(__float2bfloat16_rn(p_raw));
-                const float p_other = __shfl_xor_sync(0xFFFFFFFFu, p, 1);
+            const bool active_h = (hh < n_h);
+            // Note: each 32-thread warp owns two 16-lane heads (even `hh` and odd `hh+1`).
+            // Keep all `__shfl_xor_sync(0xFFFFFFFFu, ...)` warp-uniform outside `if (active_h)` so
+            // odd `n_h` (e.g., TP=3 `H_local=21 -> n_h=5`, TP=6 `H_local=11 -> n_h=11`) never diverges!
+            const float raw_s = (active_h && col < n_cur)
+                ? (((sm.s_sc[0][hh][col] + sm.s_sc[1][hh][col])
+                  + (sm.s_sc[2][hh][col] + sm.s_sc[3][hh][col])) * scale_log2)
+                : -1e30f;
+            float rmax = raw_s;
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 8));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 4));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+            const float m_old = sm.s_m[hh];
+            const bool any = active_h && (rmax > -1e29f);
+            const float m_new = any ? fmaxf(m_old, ceilf(rmax)) : m_old;
+            const float rescale = (any && m_old > -1e29f) ? glm53_pow2_nonpos(m_old - m_new) : (any ? 0.0f : 1.0f);
+            const float p_raw = (active_h && col < n_cur && m_new > -1e29f) ? glm53_exp2_fast(raw_s - m_new) : 0.0f;
+            const float p = __bfloat162float(__float2bfloat16_rn(p_raw));
+            const float p_other = __shfl_xor_sync(0xFFFFFFFFu, p, 1);
+            float psum = p;
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 8);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 4);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1);
+            if (active_h) {
                 if ((col & 1) == 0) {
                     const __nv_bfloat162 bp = __floats2bfloat162_rn(p, p_other);
-                    s_p[hh][col >> 1] = *reinterpret_cast<const uint32_t*>(&bp);
+                    sm.s_p[hh][col >> 1] = *reinterpret_cast<const uint32_t*>(&bp);
                 }
-                float psum = p;
-                psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 8);
-                psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 4);
-                psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2);
-                psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1);
                 if (col == 0) {
-                    s_m[hh] = m_new;
-                    s_l[hh] = fmaf(s_l[hh], rescale, psum);
-                    s_rescale[hh] = rescale;
+                    sm.s_m[hh] = m_new;
+                    sm.s_l[hh] = fmaf(sm.s_l[hh], rescale, psum);
+                    sm.s_rescale[hh] = rescale;
                 }
             } else {
-                if ((col & 1) == 0) s_p[hh][col >> 1] = 0u;
-                if (col == 0) s_rescale[hh] = 1.0f;
+                if ((col & 1) == 0) sm.s_p[hh][col >> 1] = 0u;
+                if (col == 0) sm.s_rescale[hh] = 1.0f;
             }
         }
         __syncthreads();
 
         {
-            const float rs_lo = s_rescale[g];
-            const float rs_hi = s_rescale[g + 8];
-            const uint32_t a0 = s_p[g][r];
-            const uint32_t a1 = s_p[g + 8][r];
-            const uint32_t a2 = s_p[g][r + 4];
-            const uint32_t a3 = s_p[g + 8][r + 4];
+            const float rs_lo = sm.s_rescale[g];
+            const float rs_hi = sm.s_rescale[g + 8];
+            const uint32_t a0 = sm.s_p[g][r];
+            const uint32_t a1 = sm.s_p[g + 8][r];
+            const uint32_t a2 = sm.s_p[g][r + 4];
+            const uint32_t a3 = sm.s_p[g + 8][r + 4];
             const int k_e0 = 2 * r;
             const int k_e1 = 8 + 2 * r;
             #pragma unroll
@@ -1447,12 +1657,12 @@ __device__ __forceinline__ void glm53_mla_sparse_attn_tc_body(
         if (tid < n_h) {
             const size_t ml_base = (((size_t)t * split_k + sp) * H_local + h0) * 2;
             // Convert integer base-2 running max back to natural-log for the shared split-K combine kernel.
-            split_ml[ml_base + tid * 2 + 0] = (s_m[tid] > -1e29f) ? (s_m[tid] * 0.6931471805599453f) : -1e30f;
-            split_ml[ml_base + tid * 2 + 1] = s_l[tid];
+            split_ml[ml_base + tid * 2 + 0] = (sm.s_m[tid] > -1e29f) ? (sm.s_m[tid] * 0.6931471805599453f) : -1e30f;
+            split_ml[ml_base + tid * 2 + 1] = sm.s_l[tid];
         }
     } else {
-        const float inv_lo = (g < n_h && s_l[g] > 0.0f) ? (1.0f / s_l[g]) : 0.0f;
-        const float inv_hi = (g + 8 < n_h && s_l[g + 8] > 0.0f) ? (1.0f / s_l[g + 8]) : 0.0f;
+        const float inv_lo = (g < n_h && sm.s_l[g] > 0.0f) ? (1.0f / sm.s_l[g]) : 0.0f;
+        const float inv_hi = (g + 8 < n_h && sm.s_l[g + 8] > 0.0f) ? (1.0f / sm.s_l[g + 8]) : 0.0f;
         float* dst_lo = out_buf + ((size_t)t * H_local + (h0 + g)) * 512;
         float* dst_hi = (g + 8 < n_h) ? (out_buf + ((size_t)t * H_local + (h0 + g + 8)) * 512) : nullptr;
         #pragma unroll
@@ -1481,9 +1691,26 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc(
         float* __restrict__ o_lat,
         int M, int H_local, int sel_stride, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<false, 0>(
-        q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, o_lat, nullptr,
-        M, H_local, sel_stride, 1, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (kv_bf12 != nullptr) {
+        if (has_rope) {
+            glm53_mla_sparse_attn_tc_body<false, 3, true>(
+                sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, o_lat, nullptr,
+                M, H_local, sel_stride, 1, scale);
+        } else {
+            glm53_mla_sparse_attn_tc_body<false, 3, false>(
+                sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, o_lat, nullptr,
+                M, H_local, sel_stride, 1, scale);
+        }
+    } else if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<false, 0, true>(
+            sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<false, 0, false>(
+            sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    }
 }
 
 // 11b. Wave 5D Split-KV Tensor-Core Sparse FlashMLA for Decode/Verify (`M <= 16`, 16 heads/CTA x 16 KV/iter!).
@@ -1498,9 +1725,26 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc_split
         float* __restrict__ split_ml,
         int M, int H_local, int sel_stride, int split_k, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<true, 0>(
-        q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, split_o, split_ml,
-        M, H_local, sel_stride, split_k, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (kv_bf12 != nullptr) {
+        if (has_rope) {
+            glm53_mla_sparse_attn_tc_body<true, 3, true>(
+                sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, split_o, split_ml,
+                M, H_local, sel_stride, split_k, scale);
+        } else {
+            glm53_mla_sparse_attn_tc_body<true, 3, false>(
+                sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, split_o, split_ml,
+                M, H_local, sel_stride, split_k, scale);
+        }
+    } else if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<true, 0, true>(
+            sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<true, 0, false>(
+            sm, q_abs, kv_bf16, kv_bf12, nullptr, nullptr, nullptr, nullptr, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    }
 }
 
 // 11c. Wave 7B-1b Opt-In FP8 E4M3 KV Prefill Tensor-Core Sparse FlashMLA (for `has_rope == 1` models).
@@ -1515,9 +1759,16 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc_fp8(
         float* __restrict__ o_lat,
         int M, int H_local, int sel_stride, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<false, 1>(
-        q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
-        M, H_local, sel_stride, 1, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<false, 1, true>(
+            sm, q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<false, 1, false>(
+            sm, q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    }
 }
 
 // 11d. Wave 7B-1b Opt-In FP8 E4M3 KV Split-KV Tensor-Core Sparse FlashMLA for Decode/Verify (`516 B/slot`).
@@ -1533,9 +1784,16 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc_fp8_s
         float* __restrict__ split_ml,
         int M, int H_local, int sel_stride, int split_k, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<true, 1>(
-        q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
-        M, H_local, sel_stride, split_k, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<true, 1, true>(
+            sm, q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<true, 1, false>(
+            sm, q_abs, nullptr, nullptr, kv_fp8_u32, kv_fp8_sc, nullptr, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    }
 }
 
 // 11e. Opt-In Block-16 NVFP4 KV Prefill Tensor-Core Sparse FlashMLA (`288 B/slot` inline + optional RoPE-64).
@@ -1549,9 +1807,16 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc_nvfp4
         float* __restrict__ o_lat,
         int M, int H_local, int sel_stride, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<false, 2>(
-        q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
-        M, H_local, sel_stride, 1, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<false, 2, true>(
+            sm, q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<false, 2, false>(
+            sm, q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, o_lat, nullptr,
+            M, H_local, sel_stride, 1, scale);
+    }
 }
 
 // 11f. Opt-In Block-16 NVFP4 KV Split-KV Tensor-Core Sparse FlashMLA for Decode/Verify (`288 B/slot` inline).
@@ -1566,9 +1831,16 @@ extern "C" __global__ __launch_bounds__(256) void glm53_mla_sparse_attn_tc_nvfp4
         float* __restrict__ split_ml,
         int M, int H_local, int sel_stride, int split_k, int has_rope, float scale) {
     GLM53_PDL_ENTRY();
-    glm53_mla_sparse_attn_tc_body<true, 2>(
-        q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
-        M, H_local, sel_stride, split_k, has_rope, scale);
+    __shared__ Glm53MlaTcSmem sm;
+    if (has_rope) {
+        glm53_mla_sparse_attn_tc_body<true, 2, true>(
+            sm, q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    } else {
+        glm53_mla_sparse_attn_tc_body<true, 2, false>(
+            sm, q_abs, nullptr, nullptr, nullptr, nullptr, kv_nvfp4, kv_rope_bf16, sel_indices, sel_counts, split_o, split_ml,
+            M, H_local, sel_stride, split_k, scale);
+    }
 }
 
 // 12. Tensor-Core W_uv projection: out[M, H_local, 256] = o_lat[M, H_local, 512] @ w_uv[H_local, 256, 512]^T.
@@ -2182,15 +2454,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm53_dsa_select_topk_kpool
         float* __restrict__ pool_scores,                   // [M, score_stride] (in/out for [p_comm..n_pools))
         const __nv_bfloat16* __restrict__ q_idx,           // [M, 32, 128]
         const float* __restrict__ head_w_f32,              // [M, 32]
-        const __nv_bfloat16* __restrict__ idx_k_cache,     // [max_seq, 128]
-        const __nv_bfloat16* __restrict__ idx_gate_cache,  // [max_seq, 128]
+        const __nv_bfloat16* __restrict__ idx_k_cache,     // [idx_ring_cap, 128]
+        const __nv_bfloat16* __restrict__ idx_gate_cache,  // [idx_ring_cap, 128]
         const __nv_bfloat16* __restrict__ ape,             // [4, 128]
         const int32_t* __restrict__ tree_parents,          // [M]
         const int32_t* __restrict__ tree_depths,           // [M]
         const int32_t* __restrict__ base_pos_ptr,          // [1] `cache_pos_dev[0]` (CUDA-graph safe!)
         int* __restrict__ out_indices,                     // [M, sel_stride]
         int* __restrict__ out_counts,                      // [M]
-        int M, int score_stride, int sel_stride, int topk) {
+        int M, int score_stride, int sel_stride, int topk, int idx_ring_mask) {
     GLM53_PDL_ENTRY();
     const int t = (int)blockIdx.x;
     if (t >= M) return;
@@ -2241,10 +2513,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm53_dsa_select_topk_kpool
     for (int p = p_comm; p < n_pools; ++p) {
         if (tid < 128) {
             const int d = tid;
-            const int s0 = GLM53_TREE_MAP_SLOT(4 * p + 0);
-            const int s1 = GLM53_TREE_MAP_SLOT(4 * p + 1);
-            const int s2 = GLM53_TREE_MAP_SLOT(4 * p + 2);
-            const int s3 = GLM53_TREE_MAP_SLOT(4 * p + 3);
+            const int s0 = GLM53_TREE_MAP_SLOT(4 * p + 0) & idx_ring_mask;
+            const int s1 = GLM53_TREE_MAP_SLOT(4 * p + 1) & idx_ring_mask;
+            const int s2 = GLM53_TREE_MAP_SLOT(4 * p + 2) & idx_ring_mask;
+            const int s3 = GLM53_TREE_MAP_SLOT(4 * p + 3) & idx_ring_mask;
 
             const float lg0 = __bfloat162float(idx_gate_cache[(size_t)s0 * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
             const float lg1 = __bfloat162float(idx_gate_cache[(size_t)s1 * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
@@ -2477,7 +2749,7 @@ extern "C" __global__ __launch_bounds__(256) void glm53_dsa_select_topk_tokens_t
 extern "C" __global__ __launch_bounds__(256) void glm53_dsa_compact_tree_rows(
         uint8_t* const* __restrict__ buf_ptrs, // [n_bufs]
         const int32_t* __restrict__ path,      // [path_len] strictly increasing accepted tree nodes
-        int path_len, int base_slot, int row_bytes, int n_bufs) {
+        int path_len, int base_slot, int row_bytes, int n_bufs, int ring_mask) {
     GLM53_PDL_ENTRY();
     const int bi = (int)blockIdx.x;
     if (bi >= n_bufs || path_len <= 0 || row_bytes <= 0) return;
@@ -2490,8 +2762,10 @@ extern "C" __global__ __launch_bounds__(256) void glm53_dsa_compact_tree_rows(
     for (int k = 0; k < path_len; ++k) {
         const int src_node = path[k];
         if (src_node != k) {
-            const uint8_t* src = base + (size_t)(base_slot + src_node) * (size_t)row_bytes;
-            uint8_t* dst = base + (size_t)(base_slot + k) * (size_t)row_bytes;
+            const int src_row = (base_slot + src_node) & ring_mask;
+            const int dst_row = (base_slot + k) & ring_mask;
+            const uint8_t* src = base + (size_t)src_row * (size_t)row_bytes;
+            uint8_t* dst = base + (size_t)dst_row * (size_t)row_bytes;
             if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0u) {
                 const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
                 uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
@@ -2513,7 +2787,7 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool_all(
         const __nv_bfloat16* const* __restrict__ idx_gate_ptrs, // [n_mla]
         const __nv_bfloat16* const* __restrict__ ape_ptrs,      // [n_mla]
         __nv_bfloat16* const* __restrict__ idx_pool_ptrs,       // [n_mla]
-        int base_slot, int path_len, int n_mla) {
+        int base_slot, int path_len, int n_mla, int idx_ring_mask) {
     GLM53_PDL_ENTRY();
     const int li = (int)blockIdx.x;
     if (li >= n_mla || path_len <= 0) return;
@@ -2529,10 +2803,15 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool_all(
     if (idx_k == nullptr || idx_gate == nullptr || ape == nullptr || idx_pool == nullptr) return;
 
     const int d = (int)threadIdx.x; // 0..127
-    const float lg0 = __bfloat162float(idx_gate[(size_t)(4 * p + 0) * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
-    const float lg1 = __bfloat162float(idx_gate[(size_t)(4 * p + 1) * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
-    const float lg2 = __bfloat162float(idx_gate[(size_t)(4 * p + 2) * 128 + d]) + __bfloat162float(ape[2 * 128 + d]);
-    const float lg3 = __bfloat162float(idx_gate[(size_t)(4 * p + 3) * 128 + d]) + __bfloat162float(ape[3 * 128 + d]);
+    const int r0 = (4 * p + 0) & idx_ring_mask;
+    const int r1 = (4 * p + 1) & idx_ring_mask;
+    const int r2 = (4 * p + 2) & idx_ring_mask;
+    const int r3 = (4 * p + 3) & idx_ring_mask;
+
+    const float lg0 = __bfloat162float(idx_gate[(size_t)r0 * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
+    const float lg1 = __bfloat162float(idx_gate[(size_t)r1 * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
+    const float lg2 = __bfloat162float(idx_gate[(size_t)r2 * 128 + d]) + __bfloat162float(ape[2 * 128 + d]);
+    const float lg3 = __bfloat162float(idx_gate[(size_t)r3 * 128 + d]) + __bfloat162float(ape[3 * 128 + d]);
 
     const float mx = fmaxf(fmaxf(lg0, lg1), fmaxf(lg2, lg3));
     const float e0 = __expf(lg0 - mx);
@@ -2546,10 +2825,10 @@ extern "C" __global__ __launch_bounds__(128) void glm53_dsa_idx_build_kpool_all(
     const float pr2 = __bfloat162float(__float2bfloat16_rn(e2 * inv_s));
     const float pr3 = __bfloat162float(__float2bfloat16_rn(e3 * inv_s));
 
-    const float k0 = __bfloat162float(idx_k[(size_t)(4 * p + 0) * 128 + d]);
-    const float k1 = __bfloat162float(idx_k[(size_t)(4 * p + 1) * 128 + d]);
-    const float k2 = __bfloat162float(idx_k[(size_t)(4 * p + 2) * 128 + d]);
-    const float k3 = __bfloat162float(idx_k[(size_t)(4 * p + 3) * 128 + d]);
+    const float k0 = __bfloat162float(idx_k[(size_t)r0 * 128 + d]);
+    const float k1 = __bfloat162float(idx_k[(size_t)r1 * 128 + d]);
+    const float k2 = __bfloat162float(idx_k[(size_t)r2 * 128 + d]);
+    const float k3 = __bfloat162float(idx_k[(size_t)r3 * 128 + d]);
 
     const float pk = fmaf(pr0, k0, fmaf(pr1, k1, fmaf(pr2, k2, pr3 * k3)));
     idx_pool[(size_t)p * 128 + d] = __float2bfloat16_rn(pk);

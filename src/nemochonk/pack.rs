@@ -356,13 +356,11 @@ pub fn compute_mxfp4_alive_mask(
     Ok(mask)
 }
 
-/// Column-major MXFP4 `W2` (`w2_col [ns, d_lat/2]`) + exact lossless 2-bit relative `UE8M0` scales
-/// (`s2_base [nkb, d_lat/32]`, `s2_q2 [nkb, d_lat/4]`, plus sorted exact escape tuples for `delta >= 3`).
+/// Column-major MXFP4 `W2` (`w2_col [ns, d_lat/2]`) + direct raw `UE8M0` scales
+/// (`s2_raw [nkb, d_lat]`, exact 1-byte/entry with zero escapes and 1-load coalesced GPU reads!).
 pub struct Mxfp4W2ColHost {
     pub w2_col: Vec<u8>,
-    pub s2_base: Vec<u8>,
-    pub s2_q2: Vec<u8>,
-    pub esc_kv: Vec<u64>,
+    pub s2_raw: Vec<u8>,
 }
 
 pub fn pack_nemochonk_mxfp4_w2_col(
@@ -394,39 +392,17 @@ pub fn pack_nemochonk_mxfp4_w2_col(
 
     let nkb = geom.ns / 32;
     let b0 = geom.i0 / 32;
-    let d32 = geom.d_lat / 32;
-    let d_q2_stride = geom.d_lat / 4;
-    let mut s2_base = vec![0u8; nkb * d32];
-    let mut s2_q2 = vec![0u8; nkb * d_q2_stride];
-    let mut esc_kv = Vec::new();
+    let mut s2_col = vec![0u8; nkb * geom.d_lat];
     for b in 0..nkb {
         let gb = b0 + b;
-        for g in 0..d32 {
-            let mut emax = 0u8;
-            for i in 0..32 {
-                let d = g * 32 + i;
-                emax = emax.max(s2_raw[d * w2_row_sb + gb]);
-            }
-            s2_base[b * d32 + g] = emax;
-            for i in 0..32 {
-                let d = g * 32 + i;
-                let ev = s2_raw[d * w2_row_sb + gb];
-                let delta = emax - ev;
-                let q = if delta <= 2 {
-                    delta
-                } else {
-                    esc_kv.push(((b as u64) << 24) | ((d as u64) << 8) | (ev as u64));
-                    3u8
-                };
-                s2_q2[b * d_q2_stride + (d >> 2)] |= q << ((d & 3) * 2);
-            }
+        let dst = &mut s2_col[b * geom.d_lat..(b + 1) * geom.d_lat];
+        for d in 0..geom.d_lat {
+            dst[d] = s2_raw[d * w2_row_sb + gb];
         }
     }
     Ok(Mxfp4W2ColHost {
         w2_col,
-        s2_base,
-        s2_q2,
-        esc_kv,
+        s2_raw: s2_col,
     })
 }
 
@@ -610,11 +586,8 @@ mod tests {
         assert_eq!((mask[0] >> (36 - 32)) & 1, 1);
 
         let col = pack_nemochonk_mxfp4_w2_col(&w2, &s2, &g).unwrap();
-        assert!(!col.esc_kv.is_empty(), "expected scale escapes when delta >= 3");
-
         let nkb = g.ns / 32;
-        let d32 = d_lat / 32;
-        let d_q2_stride = d_lat / 4;
+        assert_eq!(col.s2_raw.len(), nkb * d_lat);
         for u in 0..g.ns {
             let orig_u = g.i0 + u;
             let b = u / 32;
@@ -627,14 +600,7 @@ mod tests {
 
                 let got_byte = col.w2_col[u * (d_lat / 2) + (d >> 1)];
                 let got_nib = (got_byte >> ((d & 1) * 4)) & 0xF;
-                let q2 = (col.s2_q2[b * d_q2_stride + (d >> 2)] >> ((d & 3) * 2)) & 0x3;
-                let got_e = if q2 < 3 {
-                    col.s2_base[b * d32 + (d >> 5)] - q2
-                } else {
-                    let key = ((b as u64) << 16) | (d as u64);
-                    let pos = col.esc_kv.binary_search_by_key(&key, |&e| e >> 8).unwrap();
-                    (col.esc_kv[pos] & 0xFF) as u8
-                };
+                let got_e = col.s2_raw[b * d_lat + d];
                 let got = e2m1_to_f32(got_nib) * e8m0_to_f32(got_e);
                 assert_eq!(got, want, "w2_col mismatch at u={u} d={d}");
             }

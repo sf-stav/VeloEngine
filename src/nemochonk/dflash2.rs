@@ -4049,6 +4049,28 @@ pub fn run_df2_dump_calib_nemochonk(
     let shard = NemoChonkShard::solo(&cfg)?;
     let xport = NemoChonkXport::solo(cfg.dim + cfg.moe.expert_latent_dim);
 
+    if draft_dir == Path::new("mtp3t")
+        || draft_dir.file_name().and_then(|s| s.to_str()) == Some("mtp3t")
+    {
+        return run_mtp3t_dump_calib_nemochonk(
+            &dev,
+            &k,
+            &cfg,
+            &shard,
+            &xport,
+            dense_dtype,
+            kv_dtype,
+            calib_path,
+            all_toks,
+            n_seqs,
+            seq_len,
+            trunk_dir,
+            out_dir,
+            start,
+            count,
+        );
+    }
+
     let mut model = NemoChonkModelDev::load_staged(&dev, trunk_dir, &cfg, &shard, dense_dtype, false)?;
     model.ensure_draft_head(&dev, trunk_dir)?;
 
@@ -4341,6 +4363,216 @@ pub fn run_df2_dump_calib_nemochonk(
     let bytes_total = tok_bytes.len() + tap_bytes.len() + hf_bytes.len() + dsa_bytes.len();
     println!(
         "[df2-dump-calib] DONE: wrote {} ({:.2} GiB) in {:.1}s",
+        shard_path.display(),
+        bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Offline 3-tap residual MTP calibration exporter (`--df2-dump-calib <calib.npy> --draft-dir mtp3t`):
+/// captures exact `0-ULP` `tokens [N, L]` (I32), `taps_2 [N, L, 2, D]` (BF16: unit-RMSNorm pre-mixer
+/// `block_idx == 3` & `21`), and `hfinal [N, L, D]` (BF16). On `seq_idx == 0`, also emits
+/// `parity_ref_mtp3t.safetensors` with live CUDA stock-MTP 4-step autoregressive outputs (`k=1..4`).
+#[allow(clippy::too_many_arguments)]
+fn run_mtp3t_dump_calib_nemochonk(
+    dev: &Arc<CudaDevice>,
+    k: &NemoChonkKernels,
+    cfg: &crate::nemochonk::config::NemoChonkConfig,
+    shard: &crate::nemochonk::tp::shard::NemoChonkShard,
+    xport: &crate::nemochonk::tp::xport::NemoChonkXport,
+    dense_dtype: NemoChonkDenseDtype,
+    kv_dtype: crate::nemochonk::config::NemoChonkKvDtype,
+    calib_path: &str,
+    all_toks: &[i32],
+    n_seqs: usize,
+    seq_len: usize,
+    trunk_dir: &Path,
+    out_dir: &Path,
+    start: usize,
+    count: usize,
+) -> Result<()> {
+    use crate::nemochonk::model::scratch::NemoChonkScratch;
+    use crate::nemochonk::model::state::NemoChonkState;
+    use crate::nemochonk::model::{
+        argmax_vocab_parallel, forward_mtp_step, forward_trunk_prefill_chunk,
+    };
+    use safetensors::{tensor::TensorView, Dtype};
+
+    let end = start + count;
+    let dim = cfg.dim;
+    let model = NemoChonkModelDev::load_staged(dev, trunk_dir, cfg, shard, dense_dtype, true)?;
+    let max_seq = seq_len.max(4096);
+    let mut sc = NemoChonkScratch::alloc(dev, cfg, shard, max_seq)?;
+    sc.mtp3t_taps = Some(dev.alloc_zeros::<u16>(sc.max_m * 3 * dim)?);
+    let mut state = NemoChonkState::alloc(dev, cfg, shard, max_seq, kv_dtype, true)?;
+    let chunk_max = sc.max_m.min(4096).max(1);
+
+    println!(
+        "[mtp3t-dump-calib] calib={calib_path} ({n_seqs}x{seq_len}) range=[{start}..{end}) ({count} seqs) \
+         kv={} dense={} -> {}",
+        kv_dtype.as_str(),
+        dense_dtype.as_str(),
+        out_dir.display()
+    );
+
+    let mut tok_bytes = Vec::<u8>::with_capacity(count * seq_len * 4);
+    let mut tap2_bytes = Vec::<u8>::with_capacity(count * seq_len * 2 * dim * 2);
+    let mut hf_bytes = Vec::<u8>::with_capacity(count * seq_len * dim * 2);
+    let mut taps_host = vec![0u16; sc.max_m * 3 * dim];
+    let mut hf_host = vec![0u16; sc.max_m * dim];
+
+    let t0 = std::time::Instant::now();
+    for (idx, seq_idx) in (start..end).enumerate() {
+        crate::thermal::pace();
+        state.reset(k)?;
+        let row_i32 = &all_toks[seq_idx * seq_len..(seq_idx + 1) * seq_len];
+        tok_bytes.extend_from_slice(bytemuck::cast_slice(row_i32));
+
+        let mut off = 0usize;
+        while off < seq_len {
+            let c_m = (seq_len - off).min(chunk_max);
+            let c1 = off + c_m;
+            forward_trunk_prefill_chunk(
+                k,
+                &model,
+                xport,
+                &mut state,
+                &mut sc,
+                &row_i32[off..c1],
+                None,
+                None,
+                0,
+                false,
+            )?;
+            k.sync()?;
+            let taps_dev = sc.mtp3t_taps.as_ref().expect("mtp3t_taps allocated");
+            k.ptx.dtoh_async(dp(taps_dev), &mut taps_host[..c_m * 3 * dim])?;
+            k.ptx.dtoh_async(dp(&sc.h_final), &mut hf_host[..c_m * dim])?;
+            k.sync()?;
+            for r in 0..c_m {
+                let row3 = &taps_host[r * 3 * dim..(r + 1) * 3 * dim];
+                tap2_bytes.extend_from_slice(bytemuck::cast_slice(&row3[..2 * dim]));
+            }
+            hf_bytes.extend_from_slice(bytemuck::cast_slice(&hf_host[..c_m * dim]));
+            off = c1;
+        }
+        crate::thermal::work_done();
+
+        if seq_idx == 0 {
+            crate::thermal::pace();
+            let c_ref = seq_len.min(64);
+            let anchor_pos = 48usize.min(c_ref.saturating_sub(6));
+            state.reset(k)?;
+            forward_trunk_prefill_chunk(
+                k,
+                &model,
+                xport,
+                &mut state,
+                &mut sc,
+                &row_i32[..c_ref],
+                None,
+                None,
+                0,
+                false,
+            )?;
+            k.sync()?;
+            let taps_dev = sc.mtp3t_taps.as_ref().expect("mtp3t_taps");
+            k.ptx.dtoh_async(dp(taps_dev), &mut taps_host[..c_ref * 3 * dim])?;
+            k.ptx.dtoh_async(dp(&sc.h_final), &mut hf_host[..c_ref * dim])?;
+            k.sync()?;
+            let mut ref_tap2 = Vec::<u16>::with_capacity(c_ref * 2 * dim);
+            for r in 0..c_ref {
+                ref_tap2.extend_from_slice(&taps_host[r * 3 * dim..r * 3 * dim + 2 * dim]);
+            }
+
+            // Seed stock MTP KV on positions 0..anchor_pos: pairs (tok[1..=anchor_pos], h_final[0..anchor_pos])
+            let hf_ptr = dp(&sc.h_final);
+            if anchor_pos > 0 {
+                forward_mtp_step(
+                    k,
+                    &model,
+                    xport,
+                    &mut state,
+                    &mut sc,
+                    &row_i32[1..=anchor_pos],
+                    hf_ptr,
+                    false,
+                )?;
+            }
+            // Run 4 live CUDA autoregressive MTP steps from anchor_pos:
+            //   step 0: (tok[anchor_pos+1], h_final[anchor_pos]) -> predicts tok[anchor_pos+2]
+            //   step s: (tok[anchor_pos+1+s], mtp_h_prev)        -> predicts tok[anchor_pos+2+s]
+            let d_prev_h = dev.alloc_zeros::<u16>(dim)?;
+            let prev_h_ptr = dp(&d_prev_h);
+            let mut mtp_h_steps = Vec::<u16>::with_capacity(4 * dim);
+            let mut mtp_top1_ids = Vec::<i32>::with_capacity(4);
+            let mut mtp_top1_vals = Vec::<f32>::with_capacity(4);
+            let mut h_step_host = vec![0u16; dim];
+            for s in 0..4usize {
+                let tok_s = row_i32[anchor_pos + 1 + s];
+                let h_in_ptr = if s == 0 {
+                    hf_ptr + (anchor_pos * dim * 2) as u64
+                } else {
+                    prev_h_ptr
+                };
+                forward_mtp_step(
+                    k,
+                    &model,
+                    xport,
+                    &mut state,
+                    &mut sc,
+                    &[tok_s],
+                    h_in_ptr,
+                    true,
+                )?;
+                let top1 = argmax_vocab_parallel(k, &model, xport, &sc, 1)?[0];
+                k.ptx.dtod_async(prev_h_ptr, dp(&sc.mtp_h), dim * 2)?;
+                k.ptx.dtoh_async(dp(&sc.mtp_h), &mut h_step_host)?;
+                k.sync()?;
+                mtp_h_steps.extend_from_slice(&h_step_host);
+                mtp_top1_ids.push(top1.0 as i32);
+                mtp_top1_vals.push(top1.1);
+            }
+            let anchor_i32 = [anchor_pos as i32];
+            let views = vec![
+                ("tokens".to_string(), TensorView::new(Dtype::I32, vec![c_ref], bytemuck::cast_slice(&row_i32[..c_ref]))?),
+                ("taps_2".to_string(), TensorView::new(Dtype::BF16, vec![c_ref, 2, dim], bytemuck::cast_slice(&ref_tap2))?),
+                ("hfinal".to_string(), TensorView::new(Dtype::BF16, vec![c_ref, dim], bytemuck::cast_slice(&hf_host[..c_ref * dim]))?),
+                ("anchor_pos".to_string(), TensorView::new(Dtype::I32, vec![1], bytemuck::cast_slice(&anchor_i32))?),
+                ("mtp_h_steps".to_string(), TensorView::new(Dtype::BF16, vec![4, dim], bytemuck::cast_slice(&mtp_h_steps))?),
+                ("mtp_top1_ids".to_string(), TensorView::new(Dtype::I32, vec![4], bytemuck::cast_slice(&mtp_top1_ids))?),
+                ("mtp_top1_vals".to_string(), TensorView::new(Dtype::F32, vec![4], bytemuck::cast_slice(&mtp_top1_vals))?),
+            ];
+            let rpath = out_dir.join("parity_ref_mtp3t.safetensors");
+            safetensors::serialize_to_file(views, None, &rpath)?;
+            println!(
+                "[mtp3t-dump-calib] wrote live CUDA 4-step stock-MTP parity ref -> {} (top1_ids={:?})",
+                rpath.display(),
+                mtp_top1_ids
+            );
+            crate::thermal::work_done();
+        }
+
+        if (idx + 1) % 8 == 0 || idx + 1 == count {
+            let dt = t0.elapsed().as_secs_f64();
+            let tps = ((idx + 1) * seq_len) as f64 / dt.max(1e-6);
+            println!("[mtp3t-dump-calib] {}/{count} seqs ({dt:.1}s, {tps:.0} tok/s)", idx + 1);
+        }
+    }
+
+    let shard_path = out_dir.join(format!("shard_{start:04}_{count:04}.safetensors"));
+    let shard_tmp = out_dir.join(format!(".shard_{start:04}_{count:04}.tmp"));
+    let views = vec![
+        ("tokens".to_string(), TensorView::new(Dtype::I32, vec![count, seq_len], &tok_bytes)?),
+        ("taps_2".to_string(), TensorView::new(Dtype::BF16, vec![count, seq_len, 2, dim], &tap2_bytes)?),
+        ("hfinal".to_string(), TensorView::new(Dtype::BF16, vec![count, seq_len, dim], &hf_bytes)?),
+    ];
+    safetensors::serialize_to_file(views, None, &shard_tmp)?;
+    std::fs::rename(&shard_tmp, &shard_path)?;
+    let bytes_total = tok_bytes.len() + tap2_bytes.len() + hf_bytes.len();
+    println!(
+        "[mtp3t-dump-calib] DONE: wrote {} ({:.2} GiB) in {:.1}s",
         shard_path.display(),
         bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
         t0.elapsed().as_secs_f64()

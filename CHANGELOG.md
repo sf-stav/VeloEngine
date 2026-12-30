@@ -10,6 +10,82 @@
 > initialize the `v0.9.0` layout; all subsequent upgrades work in place via `velo_inference --update`
 > on both `aarch64` and `x86_64`.
 
+## v0.9.3 — NemoChonk Strictly-Lossless Speed Frontier, GLM-5.3 `TP=3/6` & Tiered Serving, 3-Tap MTP Drafting
+
+`v0.9.3` is a **performance and feature** release built on `v0.9.2`. It lands the strictly
+lossless NemoChonk speed frontier (`v2`/`v3` kernel work, zero consumer-quality trade-off),
+a new empirical FR-Spec draft shortlist, the 3-tap MTP calibration/drafting pipeline, the
+GLM-5.3 Waves A–D serving stack plus **`TP=3` / `TP=6`** balanced uneven sharding, Inkling-2
+UMA memory sizing, and a set of CLI/flag fixes (no environment variables).
+
+---
+
+### NemoChonk — Strictly-Lossless `v2`/`v3` Speed Frontier
+
+- **`M≤32` sparse `W2` + coalesced wide-MoE epilogues:** extended `nemochonk_mx_down_col_det` to
+  `M≤32` at `__launch_bounds__(256, 4)` and added zero-extra-SMEM `STG.128` wide-MoE epilogues
+  (`nemochonk_mx_up_w` `-22.9%`, `nemochonk_mx_down_w` `-28.4%`). **Measured `C32` decode gains:**
+  `TP=1` `386.4 → 451.4 tok/s` (`+16.8%`), `TP=2` `601.2 → 745.7 tok/s` (`+24.0%`), `TP=3`
+  `852.2 → 965.4 tok/s` (`+13.3%`).
+- **Prefill and attention stack:** L2-resident 3-stage all-48-SM parallel TC-UT GDP prefill with
+  fused Mamba-2 gate/norm (`-28.6%`), 2-WG `BK=32` DSA MQA (`-26.5%`, `cos=1.0000000` across all
+  four KV formats), `dv=16` `TP≥2` WY/UT, `uint4` conv1d-silu, split-PDL, 0-ULP 8-warp `dv=32`
+  transposed-SMEM WY Householder prefill, 11× faster tail-only `frontier_record_gdp`, and a
+  4-CTA/SM register-Q DSA MQA.
+- **Dense-weight and LM-head path:** boot-time GPU pre-packing of 216 cuBLASLt dense weights
+  (`~100 ms`, `0 B` on the exact path), fused `clamped_relu2_to_mxfp8_lt` epilogue, a 0-ULP
+  preconditioned `W4Cert` LM head (`T≥0`, `M=1..32`), and the shared CUDA 13 `cublaslt_quant`
+  module (`W4A4` / `W8A8`).
+- **Hybrid drafting:** hybrid `DFlash2`/`MTP` switcher, universal adaptive `blk_len`, dual-stream
+  prefill, a measured-rate (`tok/s` EWMA) start-on-MTP bandit, full `T>0` burst, and two-speed
+  `s2_raw` `w2`-col decode/wide-prefill (`--dense-w2-col auto`).
+- **Losslessness receipts:** 8/8 prompts (`pt=29..21,246`) at **`0.0000000` 0-ULP** parity on the
+  exact path, 4/4 Blackwell GPU parity tests, 79/79 unit/parity guards with `0 .local` spills.
+
+### NemoChonk — Empirical FR-Spec Shortlist & 3-Tap MTP Pipeline
+
+- **FR-Spec ranking:** replaced the blind Tekken merge-order slice with an empirical
+  **40.7M-token** frequency ranking — draft-vocabulary coverage `83.6% → 97.9% / 99.3% / 99.8%`
+  at the `16K/32K/49,152` tiers — and set the default shortlist to **49,152 tokens** (`99.32%`
+  coverage; `+9–10%` at `C1`, `+10.7%` tok/round).
+- **3-tap residual MTP overlay:** `--mtp-patch` plus bit-exact KV-only refresh, `skip_tail_ffn`
+  fix, `--draft-vocab` FR-Spec wiring and `DynamicMtpDepth` tuning; baked 3-tap MTP weights now
+  auto-load (and stage-cache) **without** `--mtp-patch`.
+- **Capture blocks parameterized** for Flash-422B `(3, 27)` vs Nano-95B `(3, 21)`, with a 0-ULP
+  3-tap calibration exporter (`--mtp-capture` family) and Phase-B / packed-prefill MTP KV priming.
+
+### GLM-5.3 / GLM-5.3-Flash — Waves A–D, `TP=3` / `TP=6`, Tiered Serving
+
+- **New `TP=3` and `TP=6`** multi-node topologies with balanced uneven head/MoE sharding and full
+  `DFlash2-LiteTree` support, plus a Blackwell odd-head MLA fix and clean handling of non-`128·world`
+  tails in the wide BF16 Q8 reduce-scatter/all-reduce. See
+  [docs/usage-guides/GLM_53_FLASH_SETUP.md](docs/usage-guides/GLM_53_FLASH_SETUP.md).
+- **Serving stack:** Host-RAM Tier-2 `PrefixPool` (`src/glm53/serve/tier_pool.rs`) with
+  `FrontierReplay`, tail checkpoints, turn-resume, lane reserve, `Park` and `ArmMeterV2`;
+  tiered lookahead + `OffloadSpecGovernor`; 8192-row `kpool` ring; `c=32` batching default.
+- **Kernels:** Wave A MTP KV prime, `GaaD`, logprobs speculation, `P7.2` EOS ban, log-histogram
+  nucleus filter; Wave B1 PDL launch, phase L2, graph precap, `m32` GEMMs and fused KDA; Wave D
+  EXL3 fast/`m32`/inner-TP suite, direct Block-128 FP8/MXFP8 loader and zero-spill launch bounds;
+  SP HC-4 prefill, WY16 `TP2/4`, det TFQ5, prefill-pack, parallel load and async vision; multi-CTA
+  Top-K, vector BF12 MLA, `DynOOV-64`, graphed drafter `TP`; coalesced rank-0 strided NAS slice
+  reads (`≤64 MiB` sequential spans).
+
+### Platform Fixes & Polish
+
+- **Drafting on Inkling-2 / DeepSeek-V4.1:** Inkling-2 UMA post-tier reserve now accounts for
+  integrated UMA instead of falling back to a flat 24 GiB reserve (was over-allocating L1 to
+  `~73 GiB` on `TP=1` `--expert-tier auto`), and per-lane `commit_ctx` buffers were moved off the
+  32 `MtpWork`/`DwarpWork`/`Df2Work` structs onto shared allocations (`~11–12 GiB` of redundant
+  sequential scratch removed); Inkling-2 `TP>1` lazy KV; DeepSeek-V4.1 single-pass NAS slicing;
+  configurable bulk RDMA CQ timeout (`--bulk-timeout-ms`).
+- **CLI:** `--tp 1` is treated as single-GPU, an explicit `--prefix-pool-floor-gb` is honored, and
+  the remaining GLM-5.3 environment reads were replaced with registered **CLI flags**
+  (`--glm53-*`, `--mem-watchdog-gb`, `--speed-profile`, `--prefix-cache`).
+- **Docs:** new `NemoChonk` and `GLM-5.3-Flash` setup-guide sections (`TP=3`/`TP=6`, GPU sizing,
+  and the wave/benchmark record) and the updated RTX Blackwell performance preview.
+
+---
+
 ## v0.9.2 — Bug-Fix Release (Model Sweep Hardening)
 
 `v0.9.2` is a **bug-fix-only** release. It carries no new model families and no performance

@@ -22,12 +22,17 @@ use crate::nemochonk::model::{
     forward_mtp_batched_draft_gpu, forward_mtp_batched_lanes, forward_mtp_step,
     forward_mtp_step_graphed, forward_trunk_batched_lanes_prefill,
     forward_trunk_batched_lanes_with_taps, forward_trunk_batched_lanes_with_taps_ex,
+    forward_trunk_batched_lanes_with_taps_w4c,
     forward_trunk_prefill_chunk_with_taps, forward_trunk_tokens_with_taps,
-    forward_trunk_tokens_with_taps_ex, forward_trunk_tree_with_taps, gpu_verify_lanes_greedy,
+    forward_trunk_tokens_with_taps_ex, forward_trunk_tokens_with_taps_w4c,
+    forward_trunk_tree_with_taps, forward_trunk_tree_with_taps_w4c,
+    build_w4cert_plan_greedy, build_w4cert_plan_tree, build_w4cert_plan_vp,
+    gpu_verify_lanes_greedy,
     gpu_verify_lanes_greedy_ex,
     gpu_verify_lanes_vp, gpu_verify_tree_dists, log_softmax_stats_vocab_parallel, mask_eos_rows,
     pen_hist_bump_batch, precapture_decode_graphs_with_taps, rollback_after_verify,
-    rollback_tree_after_verify, save_h_final_row_to_slot, stage, sync_pen_hist_clear,
+    rollback_tree_after_verify, save_h_final_row_to_slot, save_h_mtp_row_to_slot, stage,
+    sync_pen_hist_clear,
     topk64_vocab_parallel, warm_prefill_plans, Df2TapSpec, NcGraphKey, VpLaneVerifyIn,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -68,6 +73,7 @@ pub fn boot_head(
     enable_mtp: bool,
     dense_dtype: NemoChonkDenseDtype,
     mtp_prec: NemoChonkMtpPrec,
+    mtp_patch: Option<&Path>,
     moe_layout: NemoChonkMoeLayout,
     ep_mirror: bool,
     draft_dir: Option<&Path>,
@@ -152,6 +158,10 @@ pub fn boot_head(
         mtp_prec,
         enable_mtp,
     )?;
+    model.refresh_draft_head_for_opt(&dev, &dir_abs)?;
+    if let Some(pp) = mtp_patch {
+        model.apply_mtp_patch(&dev, pp, dense_dtype, mtp_prec)?;
+    }
     let df2 = if let Some(dd) = draft_dir {
         model.ensure_draft_head(&dev, &dir_abs)?;
         Some(NemoChonkDFlash2::load(
@@ -241,6 +251,12 @@ pub fn run_node(
         Ok(s) => s,
         Err(e) => return Err(fail(&mut stream, e)),
     };
+    let node_pf_chunk = tpc
+        .prefill_chunk
+        .or_else(|| crate::nemochonk::model::scratch::parse_prefill_chunk_from_argv(&argv));
+    crate::nemochonk::model::scratch::set_prefill_solo_chunk_override(node_pf_chunk);
+    NemoChonkKernels::set_global_runtime_profile(su.gdp_state_fp16, su.prefill_quant);
+    NemoChonkKernels::set_global_max_profile_knobs(su.moe_k_min, su.relu2_tau, su.dsa_idx_u8);
     let dev = match cudarc::driver::CudaDevice::new(crate::tp::cuda_device_ordinal()).context("CUDA device 0") {
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
@@ -277,6 +293,10 @@ pub fn run_node(
             su.mtp_prec,
             su.mtp_on,
         )?;
+        model.refresh_draft_head_for_opt(&dev, dir)?;
+        if let Some(pp) = su.mtp_patch.as_deref() {
+            model.apply_mtp_patch(&dev, pp, su.dense_dtype, su.mtp_prec)?;
+        }
         crate::kv_vmm::note_tp_role();
         crate::kv_vmm::note_tp_shards(true);
         let helix_world = crate::nemochonk::model::state::resolve_helix_world(
@@ -286,6 +306,7 @@ pub fn run_node(
             xport.a2a_ready(),
         )?;
         let mut sc = NemoChonkScratch::alloc_with_helix(&dev, &model.cfg, &model.shard, su.max_seq_len, helix_world)?;
+        sc.ensure_mtp_3tap(&dev, &model)?;
         let df2_bundle = if let Some(dd) = su.draft_dir.as_deref() {
             ensure!(dd.exists(), "nemochonk-node: --draft-dir {} missing on node", dd.display());
             model.ensure_draft_head(&dev, dir)?;
@@ -320,6 +341,7 @@ pub fn run_node(
             helix_world,
         )?;
         let k = NemoChonkKernels::load(&dev)?;
+        model.prepack_cublaslt_weights(k)?;
         sc.init_output_cs(k, &model)?;
         slots[0].apply_l2_pin(&dev, k);
         crate::uma_mem::trim(&dev);
@@ -443,9 +465,9 @@ fn try_worker_save_prefix(
                     .map(|dl| d.estimate_snapshot_bytes(dl, row_start))
             })
             .unwrap_or(0);
-    let floor = crate::memwatch::watchdog_floor_bytes();
-    if crate::memwatch::is_integrated_uma() && floor > 0 {
-        let need = floor.saturating_add(2u64 << 30).saturating_add(est_bytes);
+    let floor_target = crate::prefix_pool::uma_effective_floor_bytes_for_margin(2u64 << 30);
+    if crate::memwatch::is_integrated_uma() && floor_target > 0 {
+        let need = floor_target.saturating_add(est_bytes);
         if crate::memwatch::mem_available_bytes().is_some_and(|av| av < need) {
             k.sync()?;
             crate::uma_mem::trim(dev);
@@ -764,6 +786,7 @@ fn node_loop(
                 want_taps,
                 gpu_vp,
                 cs_argmax,
+                w4_cert,
             } => {
                 crate::l2_pin::set_persisting_l2_phase(dev, true);
                 let g_opt = if graphs_on && use_graph { Some(&mut graphs) } else { None };
@@ -772,7 +795,18 @@ fn node_loop(
                     .then_some(df2_bundle.as_ref())
                     .flatten()
                     .map(|(d, dw, _)| d.tap_spec(dw));
-                forward_trunk_tokens_with_taps_ex(
+                let w4_plan = if w4_cert {
+                    if pure_greedy {
+                        build_w4cert_plan_greedy(sc, m, eos_mask.is_none(), false)
+                    } else if let Some((ref vp, _)) = gpu_vp {
+                        build_w4cert_plan_vp(sc, std::slice::from_ref(vp), m, eos_mask.is_none(), false)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                forward_trunk_tokens_with_taps_w4c(
                     k,
                     model,
                     xport,
@@ -786,6 +820,7 @@ fn node_loop(
                     None,
                     tap_spec,
                     cs_argmax,
+                    w4_plan.as_ref(),
                 )?;
                 if let Some((ref eos_ids, ref rows)) = eos_mask {
                     mask_eos_rows(k, model, sc, eos_ids, rows)?;
@@ -886,6 +921,8 @@ fn node_loop(
                 }
                 if !save_h_done {
                     save_h_final_row_to_slot(k, &slots[slot_idx], sc, save_h_row)?;
+                } else {
+                    save_h_mtp_row_to_slot(k, &slots[slot_idx], sc, save_h_row)?;
                 }
                 if !pen_bump.is_empty() {
                     pen_hist_bump_batch(k, model, sc, &[(slot_idx, pen_bump)])?;
@@ -1257,6 +1294,7 @@ fn node_loop(
                 eos_mask,
                 want_taps,
                 vp_cfg,
+                w4_cert,
             } => {
                 crate::l2_pin::set_persisting_l2_phase(dev, true);
                 let g_opt = if graphs_on && use_graph { Some(&mut graphs) } else { None };
@@ -1265,7 +1303,21 @@ fn node_loop(
                     .then_some(df2_bundle.as_ref())
                     .flatten()
                     .map(|(d, dw, _)| d.tap_spec(dw));
-                forward_trunk_tree_with_taps(
+                let w4_plan = if w4_cert {
+                    if pure_greedy {
+                        build_w4cert_plan_greedy(sc, m, eos_mask.is_none(), false)
+                    } else if let Some((sidx, temp, top_p, min_p, top_k, rep_p, freq_p, pres_p, _)) = vp_cfg {
+                        build_w4cert_plan_tree(
+                            sc, sidx, m, false, temp, top_p, min_p, top_k, rep_p, freq_p, pres_p,
+                            eos_mask.is_none(), false,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                forward_trunk_tree_with_taps_w4c(
                     k,
                     model,
                     xport,
@@ -1278,6 +1330,7 @@ fn node_loop(
                     g_opt,
                     slot_idx,
                     tap_spec,
+                    w4_plan.as_ref(),
                 )?;
                 if let Some((ref eos_ids, ref rows)) = eos_mask {
                     mask_eos_rows(k, model, sc, eos_ids, rows)?;
@@ -1395,6 +1448,7 @@ fn node_loop(
                 want_taps,
                 gpu_vp,
                 cs_argmax,
+                w4_cert,
             } => {
                 crate::l2_pin::set_persisting_l2_phase(dev, true);
                 let m_tot = tokens.len();
@@ -1403,7 +1457,19 @@ fn node_loop(
                     .then_some(df2_bundle.as_ref())
                     .flatten()
                     .map(|(d, dw, _)| d.tap_spec(dw));
-                forward_trunk_batched_lanes_with_taps_ex(
+                let no_masks = row_masks.is_none() && eos_mask.is_none();
+                let w4_plan = if w4_cert {
+                    if pure_greedy {
+                        build_w4cert_plan_greedy(sc, m_tot, no_masks, false)
+                    } else if let Some((ref vp_lanes, _)) = gpu_vp {
+                        build_w4cert_plan_vp(sc, vp_lanes, m_tot, no_masks, false)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                forward_trunk_batched_lanes_with_taps_w4c(
                     k,
                     model,
                     xport,
@@ -1415,6 +1481,7 @@ fn node_loop(
                     g_opt,
                     tap_spec,
                     cs_argmax,
+                    w4_plan.as_ref(),
                 )?;
                 if let Some(ref masks) = row_masks {
                     apply_schema_mask_rows(k, model, sc, masks)?;
@@ -1518,6 +1585,8 @@ fn node_loop(
                 for it in &items {
                     if !it.save_h_done {
                         save_h_final_row_to_slot(k, &slots[it.slot_idx], sc, it.save_h_row)?;
+                    } else {
+                        save_h_mtp_row_to_slot(k, &slots[it.slot_idx], sc, it.save_h_row)?;
                     }
                 }
                 if !pen_bumps.is_empty() {

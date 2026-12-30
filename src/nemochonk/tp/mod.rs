@@ -138,6 +138,8 @@ pub enum TpOp {
         gpu_vp: Option<(TpVpLaneIn, bool)>,
         #[serde(default)]
         cs_argmax: bool,
+        #[serde(default)]
+        w4_cert: bool,
     },
     /// Batched single-RPC post-verify commit (optional rollback + MTP/DFlash2 commit + save `slot_h_final`).
     PostVerifyCommit {
@@ -311,6 +313,8 @@ pub enum TpOp {
         want_taps: bool,
         #[serde(default)]
         vp_cfg: Option<(usize, f32, f32, f32, usize, f32, f32, f32, bool)>,
+        #[serde(default)]
+        w4_cert: bool,
     },
     /// Lockstep single-lane Tree-DFlash2 state commit/rollback + DSA compaction + DFlash2 context commit.
     PostTreeCommit {
@@ -343,6 +347,8 @@ pub enum TpOp {
         gpu_vp: Option<(Vec<TpVpLaneIn>, bool)>,
         #[serde(default)]
         cs_argmax: bool,
+        #[serde(default)]
+        w4_cert: bool,
     },
     /// Multi-lane post-verify commit (rollback slices + batched MTP/DFlash2 KV sync + `slot_h_final` save).
     BatchedPostCommit {

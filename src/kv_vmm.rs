@@ -197,6 +197,9 @@ pub fn count_union_unmapped(spans: &[(&[u32], (usize, usize))]) -> usize {
 pub struct KvVmm {
     mode: Mode,
     dev_id: i32,
+    /// Dry-run accounting twin (`KvVmm::new_shadow`) tracking handles/refs/page maps with zero CUDA driver calls.
+    shadow: bool,
+    next_shadow_va: u64,
     planes: Vec<Plane>,
     handles: Vec<cu::CUmemGenericAllocationHandle>,
     /// Mapping refcount per handle. A handle is in `free` iff its refcount is zero;
@@ -228,7 +231,7 @@ impl KvVmm {
     /// `seal`). `Mode::Full` ignores it (each plane brings its own pages).
     pub fn new(mode: Mode, dev_ordinal: usize, pool_bytes: Option<usize>) -> Result<Self> {
         let mut v = KvVmm {
-            mode, dev_id: dev_ordinal as i32, planes: Vec::new(), handles: Vec::new(),
+            mode, dev_id: dev_ordinal as i32, shadow: false, next_shadow_va: 0, planes: Vec::new(), handles: Vec::new(),
             refs: Vec::new(), handle_vas: Vec::new(), shared_mappings: 0, free: Vec::new(),
             cover_all: mode == Mode::Full || pool_bytes.is_none(), sealed: false,
             stat_maps: 0, stat_unmaps: 0,
@@ -244,6 +247,21 @@ impl KvVmm {
         Ok(v)
     }
 
+    /// Virtual shadow allocator tracking page reservations, refs, aliases, and pool capacity with zero CUDA calls
+    /// (used by head ranks to keep uneven-KV TP ranks like `TP=3`/`TP=6` within their `max_nkv` physical pool budget).
+    pub fn new_shadow(mode: Mode, pool_bytes: Option<usize>) -> Result<Self> {
+        let mut v = KvVmm {
+            mode, dev_id: 0, shadow: true, next_shadow_va: 0x1000_0000_0000u64, planes: Vec::new(), handles: Vec::new(),
+            refs: Vec::new(), handle_vas: Vec::new(), shared_mappings: 0, free: Vec::new(),
+            cover_all: mode == Mode::Full || pool_bytes.is_none(), sealed: false,
+            stat_maps: 0, stat_unmaps: 0,
+        };
+        if mode == Mode::Lazy {
+            if let Some(b) = pool_bytes { v.grow(b.div_ceil(PAGE))?; }
+        }
+        Ok(v)
+    }
+
     fn prop(&self) -> cu::CUmemAllocationProp {
         let mut p: cu::CUmemAllocationProp = unsafe { std::mem::zeroed() };
         p.type_ = cu::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -253,6 +271,15 @@ impl KvVmm {
     }
 
     fn grow(&mut self, pages: usize) -> Result<()> {
+        if self.shadow {
+            for _ in 0..pages {
+                self.free.push(self.handles.len() as u32);
+                self.handles.push(0);
+                self.refs.push(0);
+                self.handle_vas.push(Vec::new());
+            }
+            return Ok(());
+        }
         let prop = self.prop();
         for _ in 0..pages {
             let mut h: cu::CUmemGenericAllocationHandle = 0;
@@ -271,13 +298,20 @@ impl KvVmm {
         ensure!(!self.sealed, "kv-vmm: reserve after seal");
         ensure!(bytes > 0, "kv-vmm: empty plane");
         let rbytes = bytes.div_ceil(PAGE) * PAGE;
-        let mut base: cu::CUdeviceptr = 0;
-        ck(unsafe { cu::cuMemAddressReserve(&mut base, rbytes, PAGE, 0, 0) }, "cuMemAddressReserve")?;
+        let base: u64 = if self.shadow {
+            let b = self.next_shadow_va;
+            self.next_shadow_va = self.next_shadow_va.checked_add(rbytes as u64).context("kv-vmm shadow VA overflow")?;
+            b
+        } else {
+            let mut b: cu::CUdeviceptr = 0;
+            ck(unsafe { cu::cuMemAddressReserve(&mut b, rbytes, PAGE, 0, 0) }, "cuMemAddressReserve")?;
+            b as u64
+        };
         let npages = rbytes / PAGE;
-        self.planes.push(Plane { base: base as u64, bytes: rbytes, zero, pages: vec![0; npages] });
+        self.planes.push(Plane { base, bytes: rbytes, zero, pages: vec![0; npages] });
         if self.cover_all { self.grow(npages)?; }
-        if self.mode == Mode::Full { self.ensure(base as u64, rbytes)?; }
-        Ok(base as u64)
+        if self.mode == Mode::Full { self.ensure(base, rbytes)?; }
+        Ok(base)
     }
 
     /// No more planes: the pool is final.
@@ -369,18 +403,24 @@ impl KvVmm {
             let Some(hi) = self.free.pop() else {
                 bail!("kv-vmm: pool exhausted ({} pages = {:.2} GB all mapped)", self.handles.len(), (self.handles.len() * PAGE) as f64 / 1e9)
             };
-            let addr = (base + (pg * PAGE) as u64) as cu::CUdeviceptr;
-            let r = unsafe { cu::cuMemMap(addr, PAGE, 0, self.handles[hi as usize], 0) };
-            if r != cu::CUresult::CUDA_SUCCESS { self.free.push(hi); ck(r, "cuMemMap")?; }
+            let addr_u64 = base + (pg * PAGE) as u64;
+            if !self.shadow {
+                let addr = addr_u64 as cu::CUdeviceptr;
+                let r = unsafe { cu::cuMemMap(addr, PAGE, 0, self.handles[hi as usize], 0) };
+                if r != cu::CUresult::CUDA_SUCCESS { self.free.push(hi); ck(r, "cuMemMap")?; }
+            }
             // Ownership is published the moment the mapping exists: a later access/zero failure must leave the page
             // registered (drop_range and Drop unmap it, a retry does not map over it) — the error still propagates.
             self.planes[pi].pages[pg] = hi + 1;
             debug_assert_eq!(self.refs[hi as usize], 0);
             self.refs[hi as usize] = 1;
-            self.handle_vas[hi as usize].push(addr as u64);
+            self.handle_vas[hi as usize].push(addr_u64);
             self.stat_maps += 1;
-            ck(unsafe { cu::cuMemSetAccess(addr, PAGE, &acc, 1) }, "cuMemSetAccess")?;
-            if zero { ck(unsafe { cu::cuMemsetD8_v2(addr, 0, PAGE) }, "cuMemsetD8 (fresh key page)")?; }
+            if !self.shadow {
+                let addr = addr_u64 as cu::CUdeviceptr;
+                ck(unsafe { cu::cuMemSetAccess(addr, PAGE, &acc, 1) }, "cuMemSetAccess")?;
+                if zero { ck(unsafe { cu::cuMemsetD8_v2(addr, 0, PAGE) }, "cuMemsetD8 (fresh key page)")?; }
+            }
             n += 1;
         }
         self.publish_counters();
@@ -401,7 +441,9 @@ impl KvVmm {
             let h = self.planes[pi].pages[pg];
             if h == 0 { continue; }
             let va = base + (pg * PAGE) as u64;
-            ck(unsafe { cu::cuMemUnmap(va as cu::CUdeviceptr, PAGE) }, "cuMemUnmap")?;
+            if !self.shadow {
+                ck(unsafe { cu::cuMemUnmap(va as cu::CUdeviceptr, PAGE) }, "cuMemUnmap")?;
+            }
             self.planes[pi].pages[pg] = 0;
             unmapped += 1;
             if self.release_ref(h - 1, va)? {
@@ -433,7 +475,7 @@ impl KvVmm {
             self.free.push(hi);
             Ok(true)
         } else {
-            if *refs == 1 {
+            if *refs == 1 && !self.shadow {
                 if let Some(&sole_va) = self.handle_vas[idx].first() {
                     let acc_rw = self.access_desc(false);
                     ck(unsafe { cu::cuMemSetAccess(sole_va as cu::CUdeviceptr, PAGE, &acc_rw, 1) },
@@ -445,6 +487,7 @@ impl KvVmm {
     }
 
     fn publish_counters(&self) {
+        if self.shadow { return; }
         MAPPED_BYTES.store(self.mapped_bytes() as u64, Relaxed);
         SHARED_PAGES.store(self.shared_mappings as u64, Relaxed);
     }
@@ -497,8 +540,10 @@ impl KvVmm {
                 let h = self.planes[spi].pages[sp0 + i];
                 let hi = (h - 1) as usize;
                 let dst_va = dbase + ((dp0 + i) * PAGE) as u64;
-                ck(unsafe { cu::cuMemMap(dst_va as cu::CUdeviceptr, PAGE, 0, self.handles[hi], 0) },
-                   "cuMemMap (alias)")?;
+                if !self.shadow {
+                    ck(unsafe { cu::cuMemMap(dst_va as cu::CUdeviceptr, PAGE, 0, self.handles[hi], 0) },
+                       "cuMemMap (alias)")?;
+                }
                 self.planes[dpi].pages[dp0 + i] = h;
                 let prev_refs = self.refs[hi];
                 self.refs[hi] += 1;
@@ -507,13 +552,15 @@ impl KvVmm {
                 done += 1;
                 // Hardware COW tripwire: mark destination RO, and if the physical handle
                 // just became shared (1 -> 2), downgrade the existing source mapping(s) to RO.
-                ck(unsafe { cu::cuMemSetAccess(dst_va as cu::CUdeviceptr, PAGE, &acc_ro, 1) },
-                   "cuMemSetAccess (alias dst RO)")?;
-                if prev_refs == 1 {
-                    for &existing_va in &self.handle_vas[hi] {
-                        if existing_va != dst_va {
-                            ck(unsafe { cu::cuMemSetAccess(existing_va as cu::CUdeviceptr, PAGE, &acc_ro, 1) },
-                               "cuMemSetAccess (alias src RO)")?;
+                if !self.shadow {
+                    ck(unsafe { cu::cuMemSetAccess(dst_va as cu::CUdeviceptr, PAGE, &acc_ro, 1) },
+                       "cuMemSetAccess (alias dst RO)")?;
+                    if prev_refs == 1 {
+                        for &existing_va in &self.handle_vas[hi] {
+                            if existing_va != dst_va {
+                                ck(unsafe { cu::cuMemSetAccess(existing_va as cu::CUdeviceptr, PAGE, &acc_ro, 1) },
+                                   "cuMemSetAccess (alias src RO)")?;
+                            }
                         }
                     }
                 }
@@ -524,7 +571,9 @@ impl KvVmm {
             for i in 0..done {
                 let h = self.planes[dpi].pages[dp0 + i];
                 let dst_va = dbase + ((dp0 + i) * PAGE) as u64;
-                let _ = unsafe { cu::cuMemUnmap(dst_va as cu::CUdeviceptr, PAGE) };
+                if !self.shadow {
+                    let _ = unsafe { cu::cuMemUnmap(dst_va as cu::CUdeviceptr, PAGE) };
+                }
                 self.planes[dpi].pages[dp0 + i] = 0;
                 let _ = self.release_ref(h - 1, dst_va);
             }
@@ -615,8 +664,10 @@ impl KvVmm {
             let h = self.planes[pi].pages[pg];
             if h == 0 || self.refs[(h - 1) as usize] <= 1 { continue; }
             let va = base + (pg * PAGE) as u64;
-            ck(unsafe { cu::cuMemUnmap(va as cu::CUdeviceptr, PAGE) },
-               "cuMemUnmap (privatize)")?;
+            if !self.shadow {
+                ck(unsafe { cu::cuMemUnmap(va as cu::CUdeviceptr, PAGE) },
+                   "cuMemUnmap (privatize)")?;
+            }
             self.planes[pi].pages[pg] = 0;
             self.release_ref(h - 1, va)?;
             n += 1;
@@ -639,6 +690,7 @@ impl KvVmm {
 
 impl Drop for KvVmm {
     fn drop(&mut self) {
+        if self.shadow { return; }
         // Best effort at teardown (the slices over these planes were leaked by the model's Drop).
         unsafe {
             for p in &self.planes {
@@ -891,6 +943,35 @@ mod dry_run_tests {
         assert_eq!(got_src, pattern2);
 
         // Drop src: all physical pages return to pool (0 leaks).
+        assert_eq!(vmm.drop_range(src, 2 * PAGE).unwrap(), 2);
+        assert_eq!(vmm.free_pages(), 4);
+        assert_eq!(vmm.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn shadow_vmm_tracks_aliasing_privatize_and_eviction_without_gpu() {
+        let mut vmm = KvVmm::new_shadow(Mode::Lazy, Some(4 * PAGE)).expect("KvVmm::new_shadow");
+        let src = vmm.reserve(2 * PAGE, false).expect("reserve src");
+        let dst = vmm.reserve(2 * PAGE, false).expect("reserve dst");
+        vmm.seal();
+        assert_eq!(vmm.pool_pages(), 4);
+        assert_eq!(vmm.free_pages(), 4);
+
+        assert_eq!(vmm.ensure(src, 2 * PAGE).unwrap(), 2);
+        assert_eq!(vmm.free_pages(), 2);
+        assert_eq!(vmm.alias_range(src, dst, 2 * PAGE).unwrap(), 2);
+        assert_eq!(vmm.free_pages(), 2);
+        assert_eq!(vmm.shared_mappings(), 2);
+        assert!(vmm.is_shared_page(src));
+        assert!(vmm.is_shared_page(dst));
+        assert_eq!(
+            vmm.pages_freed_seq(&[vec![(dst, 2 * PAGE)], vec![(src, 2 * PAGE)]]).unwrap(),
+            2
+        );
+
+        assert_eq!(vmm.privatize_range(dst, 2 * PAGE).unwrap(), 2);
+        assert_eq!(vmm.shared_mappings(), 0);
+        assert!(!vmm.is_shared_page(src));
         assert_eq!(vmm.drop_range(src, 2 * PAGE).unwrap(), 2);
         assert_eq!(vmm.free_pages(), 4);
         assert_eq!(vmm.mapped_bytes(), 0);

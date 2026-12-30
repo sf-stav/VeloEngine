@@ -25,7 +25,12 @@ fn node_negotiate_bulk(s: &mut TcpStream) -> Result<Option<crate::net::bulk::Bul
     use crate::net::bulk::{BulkEndpoint, BulkLink};
     match recv_msg(s)? {
         Msg::BulkOffer { enabled: true, ep: head_ep } => {
-            match BulkLink::open_default().and_then(|(mut l, ep)| { l.connect(&head_ep)?; Ok((l, ep)) }) {
+            match BulkLink::open_default().and_then(|(mut l, ep)| {
+                use std::os::unix::io::AsRawFd;
+                l.connect(&head_ep)?;
+                l.configure_wait(crate::net::bulk::resolved_bulk_timeout_ms(), Some(s.as_raw_fd()));
+                Ok((l, ep))
+            }) {
                 Ok((link, local_ep)) => {
                     send_msg(s, &Msg::BulkReply { ok: true, ep: local_ep })?;
                     crate::deprintln!("  [node] bulk RDMA active (RoCEv2 8x4 MiB ring + parallel HW SHA-256/write)");

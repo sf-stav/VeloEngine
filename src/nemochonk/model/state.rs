@@ -255,14 +255,18 @@ pub struct NemoChonkState {
     /// Bundled 1-layer MTP BF16 KV & FP8 indexer K cache.
     pub mtp_cache: Option<DsaLayerCache>,
 
-    /// Contiguous GDP FP32 states across all GDP layers: `[num_gdp, gdp_hn, 64, 128]`.
-    pub gdp_states: CudaSlice<f32>,
+    /// Contiguous GDP recurrent states across all GDP layers (`[num_gdp, gdp_hn, 64, 128]`,
+    /// `FP32` = `4 B/elem` in `exact` or `FP16` RNE = `2 B/elem` in `balanced`/`max`).
+    pub gdp_states: CudaSlice<u8>,
+    pub gdp_state_fp16: bool,
     /// Contiguous GDP conv1d histories: `[num_gdp, 3, gdp_hn * 128]`, `[num_gdp, 3, gdp_hn * 3 * 128]`, `[num_gdp, 3, gdp_hn * 3 * 64]`.
     pub gdp_conv_q: CudaSlice<u16>,
     pub gdp_conv_k: CudaSlice<u16>,
     pub gdp_conv_v: CudaSlice<u16>,
     /// Per-slot GPU-resident last trunk `h_final` (`[D]` BF16, 6 KB) so MTP depth-0 stays 100% on GPU!
     pub slot_h_final: CudaSlice<u16>,
+    /// Per-slot 3-tap residual fused MTP hidden input (`[D]` BF16, 6 KB; populated when `--mtp-patch` has `mtp_fc_3tap`).
+    pub slot_h_mtp: CudaSlice<u16>,
     /// Per-256-token-page deterministic KV execution signatures for bit-exact `ST-ATTN-041` Hydragen prefix sharing.
     pub page_sigs: Vec<u64>,
     /// Lazy circular `FrontierReplay` ring + rolling 256-grid GDP checkpoints (`ST-PF-016`).
@@ -274,7 +278,8 @@ pub struct NemoChonkState {
 pub struct NemoChonkGdpSnap {
     pub seq_len: usize,
     pub mtp_seq_len: usize,
-    pub gdp_states: Vec<f32>,
+    pub gdp_states: Vec<u8>,
+    pub gdp_state_fp16: bool,
     pub gdp_conv_q: Vec<u16>,
     pub gdp_conv_k: Vec<u16>,
     pub gdp_conv_v: Vec<u16>,
@@ -285,7 +290,12 @@ impl NemoChonkState {
     pub fn gdp_only_bytes(cfg: &NemoChonkConfig, shard: &NemoChonkShard) -> u64 {
         let ng = cfg.num_gdp_layers as u64;
         let hn = shard.gdp_hn as u64;
-        let state_b = ng * hn * 64 * 128 * 4;
+        let elem_b = if crate::nemochonk::gpu::NemoChonkKernels::global_gdp_state_fp16() {
+            2u64
+        } else {
+            4u64
+        };
+        let state_b = ng * hn * 64 * 128 * elem_b;
         let conv_b = ng * 3 * (hn * 128 + hn * 3 * 128 + hn * 3 * 64) * 2;
         state_b + conv_b
     }
@@ -574,11 +584,14 @@ impl NemoChonkState {
 
         let ng = cfg.num_gdp_layers;
         let hn = shard.gdp_hn;
-        let gdp_states = dev.alloc_zeros::<f32>(ng * hn * 64 * 128)?;
+        let gdp_state_fp16 = crate::nemochonk::gpu::NemoChonkKernels::global_gdp_state_fp16();
+        let state_elem_b = if gdp_state_fp16 { 2 } else { 4 };
+        let gdp_states = dev.alloc_zeros::<u8>(ng * hn * 64 * 128 * state_elem_b)?;
         let gdp_conv_q = dev.alloc_zeros::<u16>(ng * 3 * hn * 128)?;
         let gdp_conv_k = dev.alloc_zeros::<u16>(ng * 3 * hn * 3 * 128)?;
         let gdp_conv_v = dev.alloc_zeros::<u16>(ng * 3 * hn * 3 * 64)?;
         let slot_h_final = dev.alloc_zeros::<u16>(cfg.dim)?;
+        let slot_h_mtp = dev.alloc_zeros::<u16>(cfg.dim)?;
 
         Ok(Self {
             max_seq,
@@ -592,10 +605,12 @@ impl NemoChonkState {
             dsa_layers,
             mtp_cache,
             gdp_states,
+            gdp_state_fp16,
             gdp_conv_q,
             gdp_conv_k,
             gdp_conv_v,
             slot_h_final,
+            slot_h_mtp,
             page_sigs: Vec::new(),
             frontier: None,
         })
@@ -635,7 +650,7 @@ impl NemoChonkState {
 
     /// Zero GDP recurrent & conv1d states and reset sequence cursors for a fresh prompt.
     pub fn reset(&mut self, k: &crate::nemochonk::gpu::NemoChonkKernels) -> Result<()> {
-        k.ptx.memset_zero_async(dp(&self.gdp_states), self.gdp_states.len() * 4)?;
+        k.ptx.memset_zero_async(dp(&self.gdp_states), self.gdp_states.len())?;
         k.ptx.memset_zero_async(dp(&self.gdp_conv_q), self.gdp_conv_q.len() * 2)?;
         k.ptx.memset_zero_async(dp(&self.gdp_conv_k), self.gdp_conv_k.len() * 2)?;
         k.ptx.memset_zero_async(dp(&self.gdp_conv_v), self.gdp_conv_v.len() * 2)?;
@@ -650,8 +665,9 @@ impl NemoChonkState {
 
     #[inline]
     pub fn gdp_state_ptr(&self, gdp_idx: usize) -> u64 {
+        let elem_b = if self.gdp_state_fp16 { 2 } else { 4 };
         let elem_off = gdp_idx * self.gdp_hn * 64 * 128;
-        (*self.gdp_states.device_ptr()) + (elem_off * 4) as u64
+        (*self.gdp_states.device_ptr()) + (elem_off * elem_b) as u64
     }
 
     #[inline]
@@ -704,6 +720,7 @@ impl NemoChonkState {
             seq_len: self.seq_len,
             mtp_seq_len: self.mtp_seq_len,
             gdp_states: dev.dtoh_sync_copy(&self.gdp_states)?,
+            gdp_state_fp16: self.gdp_state_fp16,
             gdp_conv_q: dev.dtoh_sync_copy(&self.gdp_conv_q)?,
             gdp_conv_k: dev.dtoh_sync_copy(&self.gdp_conv_k)?,
             gdp_conv_v: dev.dtoh_sync_copy(&self.gdp_conv_v)?,
@@ -712,6 +729,12 @@ impl NemoChonkState {
     }
 
     pub fn restore_gdp(&mut self, k: &crate::nemochonk::gpu::NemoChonkKernels, snap: &NemoChonkGdpSnap) -> Result<()> {
+        anyhow::ensure!(
+            snap.gdp_state_fp16 == self.gdp_state_fp16 && snap.gdp_states.len() == self.gdp_states.len(),
+            "GDP snapshot precision mismatch (snap_fp16={}, slot_fp16={})",
+            snap.gdp_state_fp16,
+            self.gdp_state_fp16
+        );
         k.ptx.htod_async(&snap.gdp_states, dp(&self.gdp_states))?;
         k.ptx.htod_async(&snap.gdp_conv_q, dp(&self.gdp_conv_q))?;
         k.ptx.htod_async(&snap.gdp_conv_k, dp(&self.gdp_conv_k))?;
@@ -749,7 +772,7 @@ impl NemoChonkState {
     pub fn apply_l2_pin(&self, dev: &Arc<CudaDevice>, k: &crate::nemochonk::gpu::NemoChonkKernels) {
         let armed = crate::l2_pin::init_persisting_l2(dev);
         if armed > 0 {
-            let gdp_bytes = self.gdp_states.len() * 4;
+            let gdp_bytes = self.gdp_states.len();
             let _ = crate::l2_pin::pin_stream_window(k.stream(), dp(&self.gdp_states), gdp_bytes, 1.0);
         }
     }
@@ -806,7 +829,7 @@ impl NemoChonkState {
             .mtp_cache
             .as_ref()
             .map(|mc| (mc.kv_stride, mc.idx_k_cache.is_some()));
-        let gdp = self.gdp_states.len() * 4
+        let gdp = self.gdp_states.len()
             + (self.gdp_conv_q.len() + self.gdp_conv_k.len() + self.gdp_conv_v.len()) * 2;
         Self::estimate_kv_snapshot_bytes_raw(
             self.seq_len,
@@ -886,15 +909,15 @@ impl NemoChonkState {
             None
         };
 
-        let gdp_states = dev.alloc_zeros::<f32>(self.gdp_states.len())?;
+        let gdp_states = dev.alloc_zeros::<u8>(self.gdp_states.len())?;
         let gdp_conv_q = dev.alloc_zeros::<u16>(self.gdp_conv_q.len())?;
         let gdp_conv_k = dev.alloc_zeros::<u16>(self.gdp_conv_k.len())?;
         let gdp_conv_v = dev.alloc_zeros::<u16>(self.gdp_conv_v.len())?;
-        k.ptx.dtod_async(dp(&gdp_states), dp(&self.gdp_states), self.gdp_states.len() * 4)?;
+        k.ptx.dtod_async(dp(&gdp_states), dp(&self.gdp_states), self.gdp_states.len())?;
         k.ptx.dtod_async(dp(&gdp_conv_q), dp(&self.gdp_conv_q), self.gdp_conv_q.len() * 2)?;
         k.ptx.dtod_async(dp(&gdp_conv_k), dp(&self.gdp_conv_k), self.gdp_conv_k.len() * 2)?;
         k.ptx.dtod_async(dp(&gdp_conv_v), dp(&self.gdp_conv_v), self.gdp_conv_v.len() * 2)?;
-        byte_cost += self.gdp_states.len() * 4
+        byte_cost += self.gdp_states.len()
             + (self.gdp_conv_q.len() + self.gdp_conv_k.len() + self.gdp_conv_v.len()) * 2;
         k.sync()?;
 
@@ -915,6 +938,7 @@ impl NemoChonkState {
             df2: None,
             first_tok: None,
             slot_h_final: None,
+            slot_h_mtp: None,
             byte_cost,
         })
     }
@@ -974,7 +998,7 @@ impl NemoChonkState {
             }
         }
         if restore_gdp {
-            k.ptx.dtod_async(dp(&self.gdp_states), dp(&snap.gdp_states), self.gdp_states.len() * 4)?;
+            k.ptx.dtod_async(dp(&self.gdp_states), dp(&snap.gdp_states), self.gdp_states.len())?;
             k.ptx.dtod_async(dp(&self.gdp_conv_q), dp(&snap.gdp_conv_q), self.gdp_conv_q.len() * 2)?;
             k.ptx.dtod_async(dp(&self.gdp_conv_k), dp(&snap.gdp_conv_k), self.gdp_conv_k.len() * 2)?;
             k.ptx.dtod_async(dp(&self.gdp_conv_v), dp(&snap.gdp_conv_v), self.gdp_conv_v.len() * 2)?;
@@ -1033,7 +1057,7 @@ pub struct NemoChonkKvSnapshot {
     pub dsa_kv: Vec<CudaSlice<u8>>,
     pub dsa_idx: Vec<Option<CudaSlice<u8>>>,
     pub mtp_snap: Option<(CudaSlice<u8>, Option<CudaSlice<u8>>)>,
-    pub gdp_states: CudaSlice<f32>,
+    pub gdp_states: CudaSlice<u8>,
     pub gdp_conv_q: CudaSlice<u16>,
     pub gdp_conv_k: CudaSlice<u16>,
     pub gdp_conv_v: CudaSlice<u16>,
@@ -1041,6 +1065,7 @@ pub struct NemoChonkKvSnapshot {
     pub df2: Option<crate::nemochonk::dflash2::Df2Snap>,
     pub first_tok: Option<u32>,
     pub slot_h_final: Option<CudaSlice<u16>>,
+    pub slot_h_mtp: Option<CudaSlice<u16>>,
     pub byte_cost: usize,
 }
 

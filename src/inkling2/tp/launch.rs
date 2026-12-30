@@ -126,6 +126,29 @@ pub enum NodeDrafter {
     },
 }
 
+struct NodeOwner {
+    lanes: Vec<Lane>,
+    ws: crate::inkling2::model::Work,
+    drafter: Option<NodeDrafter>,
+    pool: Option<crate::kv_vmm::KvVmm>,
+    g: GpuModel,
+}
+
+impl Drop for NodeOwner {
+    fn drop(&mut self) {
+        if self.pool.is_none() { return; }
+        match self.g.dev.bind_to_thread() {
+            Ok(()) => {
+                let status = unsafe { cudarc::driver::sys::cuCtxSynchronize() };
+                if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                    crate::reprintln!("inkling2-node KV pool teardown: CUDA synchronization failed: {status:?}");
+                }
+            }
+            Err(e) => crate::reprintln!("inkling2-node KV pool teardown: CUDA context bind failed: {e:?}"),
+        }
+    }
+}
+
 enum NodeDrafterSnap {
     Stock(crate::inkling2::mtp::gpu::MtpSnap),
     Dwarp(crate::inkling2::mtp::dwarp::DwarpSnap),
@@ -227,7 +250,7 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
         Ok(c) => c,
         Err(e) => return Err(fail(&mut stream, e.context("the node's RDMA data-plane link bring-up failed"))),
     };
-    let init = (|| -> Result<(GpuModel, crate::inkling2::model::Work, Vec<Lane>, Option<NodeDrafter>)> {
+    let init = (|| -> Result<(NodeOwner, Option<crate::inkling2::model::lazy::Layout>)> {
         let x = Xport::attach_with_hidden(&dev, ctx, cfg.hidden)?;
         let rank = Rank::for_pack(x.rank, x.world, &cfg, is_exl3, is_tfq5)?;
         crate::dprintln!("[inkling2-node] {} ; pack {}", rank.describe(), dir.display());
@@ -237,23 +260,50 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
         g.decode_tc = argv.iter().any(|a| a == "--inkling2-decode-attn-tc") && !spec_on;
         g.attn_single_pass = argv.iter().any(|a| a == "--inkling2-attn-single-pass");
         g.tp = Some(TpRank::new(&dev, x, None)?);
-        let est_bytes = g.estimate_boot_lanes_bytes(
-            su.lanes,
-            su.settings.max_seq_len,
-            spec_on,
-            false,
-            None,
-        );
-        crate::memwatch::check_boot_kv_fit(
-            "inkling2-node",
-            su.lanes,
-            su.settings.max_seq_len,
-            est_bytes,
-            crate::memwatch::default_boot_headroom_bytes(false),
-        )?;
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(g.cfg.kv_heads % g.rank.world == 0);
+        let mode = if !g.kv_fp8 { crate::kv_vmm::requested_mode() } else { None };
+        let mut fit = None;
+        let mut pool = if let Some(m) = mode {
+            let bytes = crate::inkling2::model::lazy::requested_bytes(m, crate::kv_vmm::pool_bytes_from_opts())?;
+            if let Some(b) = bytes {
+                let plan = crate::inkling2::model::lazy::Fit::new(
+                    &g,
+                    su.lanes,
+                    su.settings.max_seq_len,
+                    spec_on,
+                    su.prefix_on,
+                    None,
+                );
+                plan.check(Some(b))?;
+                fit = Some(plan);
+            }
+            dev.bind_to_thread()?;
+            Some(crate::kv_vmm::KvVmm::new(m, dev.ordinal(), bytes)?)
+        } else {
+            None
+        };
+        if fit.is_none() {
+            let est_bytes = g.estimate_boot_lanes_bytes(
+                su.lanes,
+                su.settings.max_seq_len,
+                spec_on,
+                mode == Some(crate::kv_vmm::Mode::Lazy),
+                crate::kv_vmm::pool_bytes_from_opts(),
+            );
+            crate::memwatch::check_boot_kv_fit(
+                "inkling2-node",
+                su.lanes,
+                su.settings.max_seq_len,
+                est_bytes,
+                crate::memwatch::default_boot_headroom_bytes(false),
+            )?;
+        }
         let mut ws = g.new_work()?;
-        let mut lanes: Vec<Lane> = Vec::new();
-        for _ in 0..su.lanes { lanes.push(g.new_lane(su.settings.max_seq_len)?); }
+        let mut lanes: Vec<Lane> = Vec::with_capacity(su.lanes);
+        for _ in 0..su.lanes {
+            lanes.push(g.new_lane_with_pool(su.settings.max_seq_len, pool.as_mut())?);
+        }
         g.bind_lanes(&mut ws, &lanes)?;
         let drafter = if let Some(so) = spec_o {
             let pack = crate::inkling2::pack::Inkling2Pack::open(dir)?;
@@ -277,33 +327,74 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
                 Some(NodeDrafter::Stock(crate::inkling2::mtp::spec::Spec::new(&g, &pack, &mut ws, su.lanes, su.settings.max_seq_len)?))
             }
         } else { None };
-        Ok((g, ws, lanes, drafter))
+        let node_layout = if let Some(fit) = fit {
+            let planes = lanes.iter().map(|l| l.pooled_planes().collect()).collect();
+            let mut kv = crate::inkling2::model::lazy::LazyKv::new(
+                crate::inkling2::model::lazy::Layout::new(su.settings.max_seq_len, planes),
+                pool.as_mut().unwrap(),
+                &dev,
+            )?;
+            kv.boot()?;
+            fit.check(None)?;
+            Some(kv.layout)
+        } else {
+            None
+        };
+        if let Some(p) = pool.as_mut() {
+            p.seal();
+            let dev_kv: u64 = lanes.iter().map(|l| l.kv_device_bytes()).sum();
+            crate::metrics::kv_pool_add_bytes(0, dev_kv.saturating_add(p.pool_bytes() as u64));
+            crate::metrics::kv_pool_add_bytes(1, 0);
+            crate::metrics::kv_pool_add_bytes(2, 0);
+        }
+        crate::uma_mem::trim(&dev);
+        Ok((NodeOwner { lanes, ws, drafter, pool, g }, node_layout))
     })();
-    let (g, mut ws, mut lanes, mut drafter) = match init {
+    let (mut owner, node_layout) = match init {
         Ok(v) => v,
         Err(e) => return Err(fail(&mut stream, e)),
     };
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
     let _ = stream.set_nodelay(true);
-    let spec_desc = match &drafter {
+    let spec_desc = match &owner.drafter {
         Some(NodeDrafter::Dwarp { .. }) => "dwarp-v1",
         Some(NodeDrafter::Stock(_)) => "vocab-parallel",
         None => "off",
     };
+    let node_rank = owner.g.rank.rank;
     crate::dprintln!("[inkling2-node] rank {}: Ready, {} lanes x {} positions (spec: {}) — replaying the head",
-                     g.rank.rank, su.lanes, su.settings.max_seq_len, spec_desc);
-    let r = node_loop(&g, &mut ws, &mut lanes, drafter.as_mut(), &mut stream);
-    if let Err(e) = &r { eprintln!("[inkling2-node] rank {}: stopping: {e:#}", g.rank.rank); }
+                     node_rank, su.lanes, su.settings.max_seq_len, spec_desc);
+    let r = node_loop(
+        &owner.g,
+        &mut owner.ws,
+        &mut owner.lanes,
+        owner.drafter.as_mut(),
+        owner.pool.as_mut(),
+        node_layout,
+        &mut stream,
+    );
+    if let Err(e) = &r { eprintln!("[inkling2-node] rank {}: stopping: {e:#}", node_rank); }
     r
 }
 
 /// Replay the head's calls until Shutdown (or the head goes away).
-pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mut [Lane],
-                 mut drafter: Option<&mut NodeDrafter>, stream: &mut std::net::TcpStream) -> Result<()> {
+pub fn node_loop(
+    g: &GpuModel,
+    ws: &mut crate::inkling2::model::Work,
+    lanes: &mut [Lane],
+    mut drafter: Option<&mut NodeDrafter>,
+    pool: Option<&mut crate::kv_vmm::KvVmm>,
+    node_layout: Option<crate::inkling2::model::lazy::Layout>,
+    stream: &mut std::net::TcpStream,
+) -> Result<()> {
     crate::thermal::start();
     crate::kv_vmm::note_tp_role();
     crate::cpu_affinity::ensure_worker_mask(&[5]);
     crate::net::pin_thread(5);
+    let mut node_lazy = match (node_layout, pool) {
+        (Some(layout), Some(p)) => Some(crate::inkling2::model::lazy::LazyKv::new(layout, p, &g.dev)?),
+        _ => None,
+    };
     use crate::inkling2::gpu::dp;
     let d = g.cfg.hidden;
     let mut snaps: Vec<Option<crate::inkling2::model::prefix::Snap>> = (0..lanes.len()).map(|_| None).collect();
@@ -517,6 +608,46 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                 if dropped {
                     crate::uma_mem::trim(&g.dev);
                 }
+            }
+            Op::VmmBootAgree { pool_pages, floor } => {
+                let kv = node_lazy.as_ref().with_context(|| {
+                    format!("inkling2-node rank {}: head sent VmmBootAgree without node lazy KV pool", g.rank.rank)
+                })?;
+                ensure!(
+                    kv.pool_pages() == pool_pages && kv.floor() == floor,
+                    "FATAL: inkling2 TP --kv-pool boot mismatch on rank {}: local=({} pages, floor {}), head=({} pages, floor {})",
+                    g.rank.rank, kv.pool_pages(), kv.floor(), pool_pages, floor
+                );
+            }
+            Op::VmmEnsure { lane, end } => {
+                let kv = node_lazy.as_mut().context("inkling2-node VmmEnsure without lazy KV pool")?;
+                ensure!(
+                    kv.ensure(lane, end)?,
+                    "FATAL: inkling2-node rank {} ran out of lazy KV pool pages during VmmEnsure(lane={lane}, end={end})",
+                    g.rank.rank
+                );
+            }
+            Op::VmmTrim { lane, keep } => {
+                let kv = node_lazy.as_mut().context("inkling2-node VmmTrim without lazy KV pool")?;
+                let _ = kv.trim(lane, keep)?;
+            }
+            Op::VmmPrivatize { lane, keep } => {
+                let kv = node_lazy.as_mut().context("inkling2-node VmmPrivatize without lazy KV pool")?;
+                let _ = kv.privatize_past(lane, keep)?;
+            }
+            Op::VmmAliasFork { src, dst, reuse } => {
+                let kv = node_lazy.as_mut().context("inkling2-node VmmAliasFork without lazy KV pool")?;
+                let _ = kv.alias_fork(src, dst, reuse)?;
+            }
+            Op::VmmCopyForkTail { src, dst, reuse } => {
+                let kv = node_lazy.as_ref().context("inkling2-node VmmCopyForkTail without lazy KV pool")?;
+                let plan = kv.plan_fork(src, dst, reuse);
+                kv.copy_fork_tail(&plan)?;
+            }
+            Op::VmmAliasRollback { dst, src, reuse } => {
+                let kv = node_lazy.as_mut().context("inkling2-node VmmAliasRollback without lazy KV pool")?;
+                let plan = kv.plan_fork(src, dst, reuse);
+                kv.alias_rollback(dst, &plan);
             }
             Op::Shutdown => return Ok(()),
         }

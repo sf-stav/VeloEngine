@@ -26,6 +26,14 @@ pub struct TensorInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp8ScaleFmt {
+    F32Block,
+    Bf16Block,
+    F16Block,
+    Ue8m0Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinearStorage {
     Exl3 {
         codebook: Codebook,
@@ -36,6 +44,13 @@ pub enum LinearStorage {
     Nvfp4 {
         in_features: usize,
         out_features: usize,
+    },
+    Fp8Block {
+        in_features: usize,
+        out_features: usize,
+        block_n: usize,
+        block_k: usize,
+        scale_fmt: Fp8ScaleFmt,
     },
     Bf16 {
         in_features: usize,
@@ -132,6 +147,39 @@ impl Glm53Pack {
                     in_features: ti.shape[1] * 2,
                 });
             }
+            let wsi = format!("{prefix}.weight_scale_inv");
+            if let Some(ws_ti) = self.tensors.get(&wsi) {
+                if ti.dtype == "F8_E4M3" || ti.dtype == "U8" {
+                    ensure!(ws_ti.shape.len() == 2, "{wsi}: expected 2D scale shape, got {:?}", ws_ti.shape);
+                    let n_out = ti.shape[0];
+                    let k_in = ti.shape[1];
+                    let scale_fmt = match ws_ti.dtype.as_str() {
+                        "F32" => Fp8ScaleFmt::F32Block,
+                        "BF16" => Fp8ScaleFmt::Bf16Block,
+                        "F16" => Fp8ScaleFmt::F16Block,
+                        "U8" | "F8_E8M0" => Fp8ScaleFmt::Ue8m0Block,
+                        other => bail!("{wsi}: unsupported FP8 scale dtype '{other}'"),
+                    };
+                    let block_n = if ws_ti.shape[0] == n_out {
+                        1
+                    } else {
+                        n_out.div_ceil(ws_ti.shape[0].max(1))
+                    };
+                    let block_k = k_in.div_ceil(ws_ti.shape[1].max(1));
+                    ensure!(
+                        ws_ti.shape[0] * block_n >= n_out && ws_ti.shape[1] * block_k >= k_in,
+                        "{wsi}: scale grid {:?} incompatible with weight [{n_out}, {k_in}]",
+                        ws_ti.shape
+                    );
+                    return Ok(LinearStorage::Fp8Block {
+                        out_features: n_out,
+                        in_features: k_in,
+                        block_n,
+                        block_k,
+                        scale_fmt,
+                    });
+                }
+            }
             return Ok(LinearStorage::Bf16 {
                 out_features: ti.shape[0],
                 in_features: ti.shape[1],
@@ -160,10 +208,7 @@ impl Glm53Pack {
     pub fn read_u16(&self, name: &str) -> Result<Vec<u16>> {
         let raw = self.read_raw(name)?;
         ensure!(raw.len() % 2 == 0, "read_u16 {name}: odd byte length {}", raw.len());
-        Ok(raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect())
+        Ok(crate::podread::pod_vec::<u16>(&raw))
     }
 
     /// Read any 1D/ND tensor (`BF16`, `F16`, or `F32`) as `Vec<u16>` IEEE BF16 bit patterns.
@@ -171,24 +216,24 @@ impl Glm53Pack {
         let ti = self.info(name)?;
         let raw = self.read_raw(name)?;
         match ti.dtype.as_str() {
-            "BF16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect()),
-            "F16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| {
-                    let f = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
-                    half::bf16::from_f32(f).to_bits()
-                })
-                .collect()),
-            "F32" => Ok(raw
-                .chunks_exact(4)
-                .map(|c| {
-                    let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    half::bf16::from_f32(f).to_bits()
-                })
-                .collect()),
+            "BF16" => {
+                ensure!(raw.len() % 2 == 0, "read_bf16_u16 {name}: odd BF16 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<u16>(&raw))
+            }
+            "F16" => {
+                ensure!(raw.len() % 2 == 0, "read_bf16_u16 {name}: odd F16 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<u16>(&raw)
+                    .into_iter()
+                    .map(|u| half::bf16::from_f32(half::f16::from_bits(u).to_f32()).to_bits())
+                    .collect())
+            }
+            "F32" => {
+                ensure!(raw.len() % 4 == 0, "read_bf16_u16 {name}: bad F32 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<f32>(&raw)
+                    .into_iter()
+                    .map(|f| half::bf16::from_f32(f).to_bits())
+                    .collect())
+            }
             other => bail!("read_bf16_u16({name}): unsupported dtype {other}"),
         }
     }
@@ -198,18 +243,24 @@ impl Glm53Pack {
         let ti = self.info(name)?;
         let raw = self.read_raw(name)?;
         match ti.dtype.as_str() {
-            "F32" => Ok(raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()),
-            "BF16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect()),
-            "F16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                .collect()),
+            "F32" => {
+                ensure!(raw.len() % 4 == 0, "read_f32 {name}: bad F32 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<f32>(&raw))
+            }
+            "BF16" => {
+                ensure!(raw.len() % 2 == 0, "read_f32 {name}: odd BF16 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<u16>(&raw)
+                    .into_iter()
+                    .map(|u| half::bf16::from_bits(u).to_f32())
+                    .collect())
+            }
+            "F16" => {
+                ensure!(raw.len() % 2 == 0, "read_f32 {name}: odd F16 length {}", raw.len());
+                Ok(crate::podread::pod_vec::<u16>(&raw)
+                    .into_iter()
+                    .map(|u| half::f16::from_bits(u).to_f32())
+                    .collect())
+            }
             other => bail!("read_f32({name}): unsupported dtype {other}"),
         }
     }

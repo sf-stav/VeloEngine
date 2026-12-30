@@ -252,6 +252,105 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_bf12_gemm_ks8_m8(
     glm53_bf12_gemm_body<8, false>(W12, esc_off, esc_kv, eb, X, Y, M, K, N, K_stride);
 }
 
+// BM=32 KS=8 BF12 GEMM (M = 17..=32): reads & decodes W12 ONCE across two 16-row MMA tiles!
+// grid: (ceil(N/16), ceil(M/32), 1), block: 256 (8 KB SMEM, 0 spills, 3 CTAs/SM).
+extern "C" __global__ __launch_bounds__(256, 3) void glm53_bf12_gemm_ks8_m32(
+        const uint8_t* __restrict__ W12, const int* __restrict__ esc_off,
+        const uint64_t* __restrict__ esc_kv, uint32_t eb,
+        const uint16_t* __restrict__ X, __nv_bfloat16* __restrict__ Y,
+        int M, int K, int N, int K_stride) {
+    GLM53_PDL_ENTRY();
+    __shared__ float red[8][32][8];
+
+    const int ntiles = (N + 15) >> 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int tile = (int)blockIdx.x;
+    const int m0 = (int)blockIdx.y * 32;
+    const bool live = (tile < ntiles) && (m0 < M);
+    const bool has_hi = live && (m0 + 16 < M);
+
+    float acc0_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1_lo[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0_hi[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1_hi[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (live) {
+        const int G = K >> 5;
+        const int g0 = (warp * G) >> 3;
+        const int g1 = ((warp + 1) * G) >> 3;
+        const uint16_t* xa0 = X + (size_t)min(m0 + gid, M - 1) * K_stride + 8 * tig;
+        const uint16_t* xb0 = X + (size_t)min(m0 + gid + 8, M - 1) * K_stride + 8 * tig;
+        const uint16_t* xa1 = X + (size_t)min(m0 + 16 + gid, M - 1) * K_stride + 8 * tig;
+        const uint16_t* xb1 = X + (size_t)min(m0 + 24 + gid, M - 1) * K_stride + 8 * tig;
+        const int e0 = __ldg(esc_off + tile), e1 = __ldg(esc_off + tile + 1);
+        const uint32_t eb_m1 = eb - 1u;
+        const uint8_t* wt = W12 + (size_t)tile * G * 768;
+
+        for (int g = g0; g < g1; ++g) {
+            const uint8_t* bg = wt + (size_t)g * 768;
+            const uint4 sm = glm53_ldw4_ef(bg + lane * 16);
+            const uint2 en = glm53_ldw2_ef(bg + 512 + lane * 8);
+            const uint32_t kb = ((uint32_t)g << 9) | ((uint32_t)lane << 3);
+            const uint4 b0 = glm53_bf12_dec8(make_uint2(sm.x, sm.y), en.x, eb_m1, esc_kv, e0, e1, kb);
+            const uint4 b1 = glm53_bf12_dec8(make_uint2(sm.z, sm.w), en.y, eb_m1, esc_kv, e0, e1, kb | 256u);
+
+            const uint4 a_lo = glm53_lda4_u16(xa0 + g * 32);
+            const uint4 b_lo = glm53_lda4_u16(xb0 + g * 32);
+            glm53_bf12_group_pair(acc0_lo, acc1_lo, a_lo, b_lo, b0, b1);
+
+            if (has_hi) {
+                const uint4 a_hi = glm53_lda4_u16(xa1 + g * 32);
+                const uint4 b_hi = glm53_lda4_u16(xb1 + g * 32);
+                glm53_bf12_group_pair(acc0_hi, acc1_hi, a_hi, b_hi, b0, b1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        red[warp][lane][r]     = acc0_lo[r];
+        red[warp][lane][4 + r] = acc1_lo[r];
+    }
+    __syncthreads();
+    if (warp == 0 && live) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                s0 = __fadd_rn(s0, red[j][lane][r]);
+                s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+            }
+            acc0_lo[r] = s0;
+            acc1_lo[r] = s1;
+        }
+        glm53_bf12_store_bf16(Y, M, N, m0, tile, gid, tig, acc0_lo, acc1_lo);
+    }
+    __syncthreads();
+    if (m0 + 16 < M) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            red[warp][lane][r]     = acc0_hi[r];
+            red[warp][lane][4 + r] = acc1_hi[r];
+        }
+        __syncthreads();
+        if (warp == 0 && live) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float s0 = red[0][lane][r], s1 = red[0][lane][4 + r];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    s0 = __fadd_rn(s0, red[j][lane][r]);
+                    s1 = __fadd_rn(s1, red[j][lane][4 + r]);
+                }
+                acc0_hi[r] = s0;
+                acc1_hi[r] = s1;
+            }
+            glm53_bf12_store_bf16(Y, M, N, m0 + 16, tile, gid, tig, acc0_hi, acc1_hi);
+        }
+    }
+}
+
 // Fused 3-way horizontal BF12 KDA [q, k, v] GEMM (`KS=8`, 3 CTAs/SM, 0 spills, 1 launch instead of 3!)
 // grid: (ceil(N/16), ceil(M/16), 3), block: 256
 extern "C" __global__ __launch_bounds__(256, 3) void glm53_bf12_kda_qkv3(

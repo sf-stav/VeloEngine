@@ -120,9 +120,20 @@ pub fn stage(root: &Path, files: &[PlanFile], source: &str, world: usize, rank: 
         if let Some(parent) = dst.parent() { std::fs::create_dir_all(parent)?; }
         todo.push((f, dst));
     }
+fn source_is_slow_non_nvme(files: &[PlanFile]) -> bool {
+    let sample_path = files.iter().find_map(|f| match &f.src {
+        PlanSrc::Whole(p) => Some(p.as_path()),
+        PlanSrc::Generated(g) => g.source_path(),
+        PlanSrc::Segment(ps) => ps.first().map(|x| x.src.as_path()),
+        PlanSrc::Bytes(_) => None,
+    });
+    let Some(p) = sample_path else { return false };
+    !matches!(crate::ple_cache::classify_storage(p), crate::ple_cache::StorageClass::LocalFast)
+}
+
     if !todo.is_empty() {
-        // Stage up to 4 independent layer files in parallel to saturate NVMe read/write queue depth while bounding RAM.
-        let n_workers = todo.len().min(4);
+        // Sequentialize on NAS/HDD to avoid 4-way seek thrashing; saturate NVMe queue depth on fast local NVMe.
+        let n_workers = if source_is_slow_non_nvme(files) { 1 } else { todo.len().min(4) };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);

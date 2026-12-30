@@ -266,6 +266,20 @@ impl Inkling2Config {
     pub fn loop_len(&self) -> usize { self.loop_end - self.loop_start }
     /// Logical layer visits per token (48 on both Inkling-2-Mini looped and Inkling-2-Small unlooped).
     pub fn visits(&self) -> usize { self.layers + (self.passes - 1) * self.loop_len() }
+    /// Logical sliding-window visits per token across all loop passes.
+    pub fn sliding_visits(&self) -> usize {
+        let n = self.visits();
+        (0..n)
+            .filter(|&slot| {
+                let l = if slot < self.layers {
+                    slot
+                } else {
+                    self.loop_start + (slot - self.layers) % self.loop_len()
+                };
+                self.is_sliding[l]
+            })
+            .count()
+    }
     /// Maximum number of AttnRes inputs (completed blocks + current partial) at any depth.
     pub fn max_attnres_vals(&self) -> usize { self.layers.div_ceil(self.block) + 1 }
     /// (heads, kv_heads, head_dim) of physical layer `l`.

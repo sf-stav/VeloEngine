@@ -12,6 +12,7 @@ pub mod http;
 pub mod metrics;
 pub mod sample;
 mod sched;
+pub(crate) mod tier_pool;
 
 use self::http::{router, AppState, HttpSettings};
 use self::sched::{run_continuous_scheduler, WorkerCtx};
@@ -39,6 +40,7 @@ use tokio::sync::mpsc;
 pub const DEFAULT_CTX_TP1: usize = 262_144;
 pub const DEFAULT_CTX_TP_MULTI: usize = 262_144;
 pub const PREFIX_CACHE_MAX_ENTRIES: usize = 32;
+pub const PREFIX_CACHE_MIN_TOKENS: usize = 256;
 pub const PREFIX_CACHE_MAX_TOKENS: usize = 262_144;
 pub const MAX_LANES: usize = 32;
 
@@ -76,6 +78,7 @@ pub struct Job {
     pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
     pub loop_detect: Option<(usize, usize)>,
     pub logprobs: Option<u8>,
+    pub prefix_ckpt_positions: Vec<usize>,
     pub tx: mpsc::UnboundedSender<WorkerEvent>,
 }
 
@@ -136,9 +139,8 @@ pub fn default_sampling(dir: &Path) -> (f32, f32, usize) {
 pub(crate) fn parse_glm53_tp_world(args: &[String]) -> Result<usize> {
     let tp_asked: usize = crate::parse_tp_world(args).unwrap_or(1);
     anyhow::ensure!(
-        matches!(tp_asked, 1 | 2 | 4 | 8),
-        "GLM-5.3 / GLM-5.3-Flash supports --tp 1, 2, 4, or 8 (got --tp {tp_asked}; \
-         non-power-of-2 topologies like TP=3/TP=6 are unsupported because 64 attention/KDA heads and 256 experts do not divide evenly)"
+        matches!(tp_asked, 1 | 2 | 3 | 4 | 6 | 8),
+        "GLM-5.3 / GLM-5.3-Flash supports --tp 1, 2, 3, 4, 6, or 8 (got --tp {tp_asked})"
     );
     Ok(tp_asked)
 }
@@ -187,7 +189,7 @@ pub(crate) fn estimate_post_moe_vram_reserve_bytes(
     let moe_i = if cfg.pack_format.is_tfq5 && shard.world <= 1 {
         cfg.moe_intermediate_size
     } else if cfg.pack_format.is_tfq5 {
-        (cfg.moe_intermediate_size / shard.world.max(1)).max(128)
+        shard.shared_inter_local()
     } else {
         cfg.moe_intermediate_size
     };
@@ -367,7 +369,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     };
     let max_batch = arg("--max-batch")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(8)
+        .unwrap_or(MAX_LANES)
         .clamp(1, MAX_LANES);
 
     Ok(Setup {
@@ -631,6 +633,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             let reprobe_cfg = crate::mtp_reprobe::ReProbeCfg::default();
             let mut prefix_pool: crate::prefix_pool::Pool<(u64, u64, KvSnapshot, Option<DrafterKvSnapshot>)> =
                 crate::prefix_pool::Pool::new(crate::prefix_pool::cap_bytes_from_opts(8));
+            let mut tier = tier_pool::Glm53TierMgr::from_opts(prefix_on, engine.weights.shard.world, max_batch);
             let mut vision_tower: Option<Glm53VisionTower> = None;
 
             let mut ctx = WorkerCtx {
@@ -645,6 +648,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 tok: &tok_worker,
                 int_tbl: &int_tbl,
                 prefix_pool: &mut prefix_pool,
+                tier: &mut tier,
                 copy_rec: &mut copy_rec,
                 reprobe_cfg: &reprobe_cfg,
                 max_batch,
@@ -663,6 +667,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 litetree_logger: &mut litetree_logger,
             };
             run_continuous_scheduler(&mut ctx, &mut job_rx);
+            crate::turn_resume::set_accepting(false);
             if let Some(lg) = ctx.litetree_logger.as_mut() {
                 let _ = lg.flush();
             }
@@ -943,6 +948,17 @@ pub(super) fn glm53_verify_cost_gb(
     topk_exp: usize,
     m_ver: usize,
 ) -> f32 {
+    glm53_verify_cost_gb_with_extra(world, dense_dtype, n_experts, topk_exp, m_ver, 0.0)
+}
+
+pub(super) fn glm53_verify_cost_gb_with_extra(
+    world: usize,
+    dense_dtype: DenseDtype,
+    n_experts: usize,
+    topk_exp: usize,
+    m_ver: usize,
+    extra_ms_per_exp: f32,
+) -> f32 {
     let g_ver = glm53_ceil_bucket(m_ver);
     let dense_gb = match dense_dtype {
         DenseDtype::Bf12 => 10.75f32,
@@ -953,7 +969,8 @@ pub(super) fn glm53_verify_cost_gb(
     let fixed_gb = 1.2f32 + if world >= 2 { 1.4f32 } else { 0.0f32 };
     let e_f = n_experts.max(1) as f32;
     let p_miss = (e_f - topk_exp as f32) / e_f;
-    let per_exp_gb = (0.195f32 * (topk_exp.max(1) as f32 / 8.0f32)) / (world.max(1) as f32);
+    let per_exp_gb = (0.195f32 * (topk_exp.max(1) as f32 / 8.0f32)) / (world.max(1) as f32)
+        + extra_ms_per_exp.max(0.0) * 0.273f32;
     let uniq_e = e_f * (1.0 - p_miss.powi(g_ver as i32));
     // Tensor-core 16-row tile step surcharge once verify crosses 16 rows
     let mma_tiles = g_ver.div_ceil(16) as f32;
@@ -973,6 +990,37 @@ fn choose_adaptive_draft_k(
     ema_cal_j: &[f32],
     lambda_tok_per_ms: f32,
     u_mod: f32,
+) -> (usize, Vec<f32>) {
+    choose_adaptive_draft_k_with_extra(
+        world,
+        dense_dtype,
+        n_experts,
+        topk_exp,
+        tokens,
+        qdists,
+        max_room,
+        ema_cal,
+        ema_cal_j,
+        lambda_tok_per_ms,
+        u_mod,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_adaptive_draft_k_with_extra(
+    world: usize,
+    dense_dtype: DenseDtype,
+    n_experts: usize,
+    topk_exp: usize,
+    tokens: &[u32],
+    qdists: &[Vec<(u32, f32)>],
+    max_room: usize,
+    ema_cal: f32,
+    ema_cal_j: &[f32],
+    lambda_tok_per_ms: f32,
+    u_mod: f32,
+    extra_ms_per_exp: f32,
 ) -> (usize, Vec<f32>) {
     let cap = tokens.len().min(qdists.len()).min(max_room);
     let q_probs: Vec<f32> = (0..cap)
@@ -1008,7 +1056,12 @@ fn choose_adaptive_draft_k(
 
     let mut best_k = cap;
     let mut best_score = -1.0f32;
-    for &k_cand in &[3usize, 4, 5, 7] {
+    let cands: &[usize] = if extra_ms_per_exp > 0.25 {
+        &[0usize, 1, 2, 3, 4, 5, 7]
+    } else {
+        &[3usize, 4, 5, 7]
+    };
+    for &k_cand in cands {
         let k = k_cand.min(cap);
         let mut e_tok = 1.0f32;
         let mut surv = 1.0f32;
@@ -1021,7 +1074,14 @@ fn choose_adaptive_draft_k(
             surv *= a;
             e_tok += surv;
         }
-        let cost_gb = glm53_verify_cost_gb(world, dense_dtype, n_experts, topk_exp, 1 + k);
+        let cost_gb = glm53_verify_cost_gb_with_extra(
+            world,
+            dense_dtype,
+            n_experts,
+            topk_exp,
+            1 + k,
+            extra_ms_per_exp,
+        );
         let score = e_tok / cost_gb;
         if score > best_score {
             best_score = score;
@@ -1071,16 +1131,16 @@ mod budgetspec_tests {
 
     #[test]
     fn glm53_tp_validation_rejects_unsupported_topologies_upfront() {
-        for ok_tp in ["1", "2", "4", "8"] {
+        for ok_tp in ["1", "2", "3", "4", "6", "8"] {
             let args = vec!["--tp".into(), ok_tp.into()];
             assert_eq!(parse_glm53_tp_world(&args).unwrap(), ok_tp.parse::<usize>().unwrap());
         }
         assert_eq!(parse_glm53_tp_world(&[]).unwrap(), 1);
-        for bad_tp in ["0", "3", "5", "6", "7", "16"] {
+        for bad_tp in ["0", "5", "7", "9", "16"] {
             let args = vec!["--tp".into(), bad_tp.into()];
-            let err = parse_glm53_tp_world(&args).expect_err("non-power-of-2 TP must fail upfront");
+            let err = parse_glm53_tp_world(&args).expect_err("unsupported TP must fail upfront");
             let msg = format!("{err:#}");
-            assert!(msg.contains("1, 2, 4, or 8"), "{msg}");
+            assert!(msg.contains("1, 2, 3, 4, 6, or 8"), "{msg}");
         }
     }
 

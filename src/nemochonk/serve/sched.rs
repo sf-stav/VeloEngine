@@ -33,15 +33,19 @@ use crate::nemochonk::model::{
     apply_schema_mask_rows, argmax_vocab_parallel, commit_after_verify_batched,
     commit_mtp_extra_batched, draft_sample_from_rerank, draft_sample_from_rerank_batched,
     forward_mtp_batched_draft_gpu, forward_mtp_batched_lanes, forward_mtp_step,
+    build_w4cert_plan_greedy, build_w4cert_plan_tree, build_w4cert_plan_vp,
     cs_greedy_eligible,
     forward_mtp_step_graphed, forward_trunk_batched_lanes_prefill,
     forward_trunk_batched_lanes_with_taps, forward_trunk_batched_lanes_with_taps_ex,
+    forward_trunk_batched_lanes_with_taps_w4c,
     forward_trunk_prefill_chunk_with_taps, forward_trunk_tokens_with_taps,
-    forward_trunk_tokens_with_taps_ex, forward_trunk_tree_with_taps, gpu_verify_lanes_greedy,
+    forward_trunk_tokens_with_taps_ex, forward_trunk_tokens_with_taps_w4c,
+    forward_trunk_tree_with_taps, forward_trunk_tree_with_taps_w4c, gpu_verify_lanes_greedy,
     gpu_verify_lanes_greedy_ex, gpu_verify_lanes_vp,
     gpu_verify_tree_dists, has_penalties, log_softmax_stats_vocab_parallel, mask_eos_rows,
     pen_hist_bump_batch, precapture_decode_graphs_with_taps, rollback_after_verify,
-    rollback_tree_after_verify, save_h_final_row_to_slot, sync_pen_hist_clear,
+    rollback_tree_after_verify, save_h_final_row_to_slot, save_h_mtp_row_to_slot,
+    sync_pen_hist_clear,
     topk64_vocab_parallel, warm_prefill_plans, BatchedLaneDesc, Df2TapSpec, NcGraphKey,
     VpLaneVerifyIn,
 };
@@ -76,6 +80,7 @@ pub(super) struct WorkerCtx<'a> {
     pub prefix_pool: &'a mut crate::prefix_pool::Pool<(u64, u64, NemoChonkKvSnapshot)>,
     pub tier: &'a mut super::tier_pool::TierMgr,
     pub copy_rec: &'a mut Option<crate::copy_record::CopyRecord>,
+    pub global_sam: &'a mut Option<crate::suffix_draft::SuffixAutomaton>,
     pub reprobe_cfg: &'a crate::mtp_reprobe::ReProbeCfg,
     pub reprobe_on: bool,
     pub engine_ema_plain: f64,
@@ -120,8 +125,12 @@ struct DynamicMtpDepth {
 
 impl DynamicMtpDepth {
     fn new(max_depth: usize, dynamic: bool) -> Self {
+        Self::new_with_start(max_depth, dynamic, 3)
+    }
+
+    fn new_with_start(max_depth: usize, dynamic: bool, init_depth: usize) -> Self {
         let max = max_depth.clamp(1, 7);
-        let cur = if dynamic { max.min(3) } else { max };
+        let cur = if dynamic { max.min(init_depth.max(1)) } else { max };
         Self {
             cur,
             max,
@@ -163,8 +172,13 @@ impl DynamicMtpDepth {
             .filter(|&&(a, d)| a == d && d >= self.cur)
             .count();
 
-        let demote_thresh = if self.cur > 3 { 0.55 } else { 0.20 };
-        let next = if self.cur < self.max && (rate >= 0.78 || recent_full_hits >= 3) {
+        let demote_thresh = match self.cur {
+            0..=3 => 0.20,
+            4 => 0.35,
+            5 => 0.38,
+            _ => 0.42,
+        };
+        let next = if self.cur < self.max && (rate >= 0.65 || recent_full_hits >= 2) {
             self.cur + 1
         } else if self.cur > 1 && rate <= demote_thresh {
             self.cur - 1
@@ -224,6 +238,19 @@ struct ActiveReq {
     df2_carry_toks: Vec<u32>,
     df2_carry_probs: Vec<f32>,
     df2_carry_flag: bool,
+    /// Hybrid `DFlash2 <-> MTP` adaptive switcher state (active at BOTH `T == 0` and `T > 0`!).
+    prefer_df2: bool,
+    df2_probe_rounds: u8,
+    df2_probe_acc_sum: usize,
+    df2_cooldown: u8,
+    df2_low_streak: u8,
+    df2_json_burst: bool,
+    mtp_high_streak: u8,
+    df2_tps_ema: f32,
+    mtp_tps_ema: f32,
+    in_think: bool,
+    post_think_sniffed: bool,
+    last_neural_was_df2: bool,
     sam: crate::suffix_draft::SuffixAutomaton,
     oov_ring: Vec<u32>,
     fr_mask: Option<std::sync::Arc<Vec<u32>>>,
@@ -234,6 +261,9 @@ fn adapt_df2_blk_len(d_block: usize, max_room: usize, last_acc: Option<usize>, e
     let cap_max = max_room.min(d_block.saturating_sub(1)).max(1);
     let tier_cap = if d_block < 16 {
         cap_max
+    } else if last_acc.is_none() {
+        // Start round 0 at blk=8 (7 drafts) instead of 5 so easy code/JSON prompts don't stall on step 0.
+        7
     } else if ema_acc >= 6.0 || last_acc.is_some_and(|a| a >= 7) {
         15
     } else if ema_acc >= 3.0 || last_acc.is_some_and(|a| a >= 4) {
@@ -312,6 +342,121 @@ impl ActiveReq {
             self.df2_carry_flag = true;
         } else {
             self.df2_carry_flag = false;
+        }
+    }
+
+    /// Post-`[/THINK]` JSON content sniffing (`T == 0` & `T > 0`): immediately promotes to
+    /// linear `DFlash2 B=16` with a 3-round lenient probe when visible output starts with `{` or `[`.
+    fn observe_content_hint(
+        &mut self,
+        toks: &[u32],
+        tok: &TekkenTokenizer,
+        has_df2: bool,
+    ) {
+        let sp = tok.special_ids;
+        for &t in toks {
+            if t == sp.think {
+                self.in_think = true;
+                continue;
+            }
+            if t == sp.end_think {
+                self.in_think = false;
+                continue;
+            }
+            if self.in_think || self.post_think_sniffed {
+                continue;
+            }
+            if t < 1000 {
+                // Skip control / special Tekken tokens when sniffing visible payload start.
+                continue;
+            }
+            let s = tok.decode(&[t], true).unwrap_or_default();
+            for b in s.bytes() {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                self.post_think_sniffed = true;
+                if has_df2 && (b == b'{' || b == b'[') {
+                    self.prefer_df2 = true;
+                    self.df2_json_burst = true;
+                    self.df2_probe_rounds = 3;
+                    self.df2_probe_acc_sum = 0;
+                    self.df2_cooldown = 0;
+                    self.df2_low_streak = 0;
+                    self.mtp_high_streak = 0;
+                    self.df2_ema_acc = 8.0;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Unified `T >= 0` measured-rate dual-drafter bandit (`DFlash2 <-> MTP`) preserving NoPE MTP KV.
+    fn observe_hybrid_round(&mut self, accepted: usize, drafted: usize, round_ms: f32, has_df2: bool, has_mtp: bool) {
+        if !(has_df2 && has_mtp) || drafted == 0 {
+            return;
+        }
+        let tps = ((accepted + 1) as f32) / (round_ms.max(1.0) * 1e-3);
+        if self.last_neural_was_df2 {
+            self.df2_tps_ema = if self.df2_tps_ema <= 0.0 {
+                tps
+            } else {
+                self.df2_tps_ema * 0.65 + tps * 0.35
+            };
+            if self.df2_probe_rounds > 0 {
+                self.df2_probe_rounds -= 1;
+                self.df2_probe_acc_sum += accepted;
+                if self.df2_probe_rounds == 0 {
+                    let rate_lost = self.mtp_tps_ema > 0.0 && self.df2_tps_ema < self.mtp_tps_ema * 0.96;
+                    if self.df2_probe_acc_sum <= 5 || rate_lost {
+                        self.prefer_df2 = false;
+                        self.df2_json_burst = false;
+                        self.df2_cooldown = 12;
+                        self.df2_low_streak = 0;
+                    }
+                }
+            } else {
+                if accepted <= 2 {
+                    self.df2_low_streak = self.df2_low_streak.saturating_add(1);
+                } else {
+                    self.df2_low_streak = 0;
+                }
+                if self.df2_json_burst && accepted <= 2 {
+                    self.df2_json_burst = false;
+                }
+                let rate_lost = self.mtp_tps_ema > 0.0 && self.df2_tps_ema < self.mtp_tps_ema * 0.95;
+                if (self.df2_low_streak >= 2 && (self.df2_ema_acc < 3.2 || rate_lost))
+                    || (accepted == 0 && drafted >= 8 && self.df2_ema_acc < 2.5)
+                {
+                    self.prefer_df2 = false;
+                    self.df2_json_burst = false;
+                    self.df2_cooldown = 10;
+                    self.df2_low_streak = 0;
+                }
+            }
+        } else {
+            self.mtp_tps_ema = if self.mtp_tps_ema <= 0.0 {
+                tps
+            } else {
+                self.mtp_tps_ema * 0.65 + tps * 0.35
+            };
+            if self.df2_cooldown > 0 {
+                self.df2_cooldown -= 1;
+            }
+            if accepted >= 4 {
+                self.mtp_high_streak = self.mtp_high_streak.saturating_add(1);
+            } else {
+                self.mtp_high_streak = 0;
+            }
+            let rate_favors_df2 = self.df2_tps_ema > 0.0 && self.df2_tps_ema > self.mtp_tps_ema * 1.05;
+            if self.df2_cooldown == 0 && (self.mtp_high_streak >= 3 || rate_favors_df2) {
+                self.prefer_df2 = true;
+                self.df2_probe_rounds = 3;
+                self.df2_probe_acc_sum = 0;
+                self.mtp_high_streak = 0;
+                self.df2_low_streak = 0;
+                self.df2_ema_acc = 6.5;
+            }
         }
     }
     fn emit_tok_lp(
@@ -791,6 +936,9 @@ fn init_active_req(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result
             );
         }
     }
+    let has_df2_init = ctx.df2_bundle.is_some();
+    let has_mtp_init = ctx.mtp_on && ctx.model.mtp.is_some();
+    let starts_in_think = job.prompt_ids.last().copied() == Some(sp.think);
     Ok(ActiveReq {
         slot_idx,
         job,
@@ -817,15 +965,31 @@ fn init_active_req(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result
         cur_tok: 0,
         generated: 0,
         mtp_h_primed: false,
-        mtp_dyn: DynamicMtpDepth::new(ctx.mtp_depth, ctx.mtp_depth_dynamic),
+        mtp_dyn: DynamicMtpDepth::new_with_start(
+            ctx.mtp_depth,
+            ctx.mtp_depth_dynamic,
+            if ctx.model.has_mtp_3tap() { 5 } else { 3 },
+        ),
         prefix_boundaries,
         verbatim_h_ready: false,
         verbatim_first_tok: None,
-        df2_ema_acc: 8.0,
+        df2_ema_acc: 6.0,
         df2_last_acc: None,
         df2_carry_toks: Vec::new(),
         df2_carry_probs: Vec::new(),
         df2_carry_flag: false,
+        prefer_df2: has_df2_init && !has_mtp_init,
+        df2_probe_rounds: 0,
+        df2_probe_acc_sum: 0,
+        df2_cooldown: 0,
+        df2_low_streak: 0,
+        df2_json_burst: false,
+        mtp_high_streak: 0,
+        df2_tps_ema: 0.0,
+        mtp_tps_ema: 0.0,
+        in_think: starts_in_think,
+        post_think_sniffed: false,
+        last_neural_was_df2: false,
         sam,
         oov_ring,
         fr_mask,
@@ -1219,6 +1383,99 @@ fn chunk_needs_df2_taps(ctx: &WorkerCtx<'_>, req: &ActiveReq, c1: usize, p_len: 
     c1 > next_ckpt.saturating_sub(win)
 }
 
+/// Bridge a restored verbatim Phase-B prefix snapshot (`mtp_seq_len + 1 == c0`) up to `c0`
+/// using the snapshot's saved `slot_h_final`/`slot_h_mtp` paired with `prompt_ids[c0]`.
+/// Must run BEFORE `save_h_final_row_to_slot` overwrites `slot_h_final`/`slot_h_mtp`!
+fn prime_mtp_prefill_bridge_prev(
+    ctx: &mut WorkerCtx<'_>,
+    slot_idx: usize,
+    prompt_ids: &[u32],
+    c0: usize,
+) -> Result<()> {
+    if !ctx.mtp_on || ctx.model.mtp.is_none() || c0 == 0 || c0 >= prompt_ids.len() {
+        return Ok(());
+    }
+    if ctx.slots[slot_idx].mtp_seq_len + 1 == c0 && c0 <= ctx.slots[slot_idx].max_seq {
+        let bridge_tok = [prompt_ids[c0] as i32];
+        if let Some(c) = ctx.tp_coord.as_mut() {
+            c.broadcast(&TpOp::MtpStep {
+                slot_idx,
+                tok_ids_shifted: bridge_tok.to_vec(),
+                h_src: 2,
+                h_row_off: 0,
+                compute_last_logits: false,
+                use_graph: false,
+            })?;
+        }
+        let slot_h_ptr = dp(&ctx.slots[slot_idx].slot_h_final);
+        forward_mtp_step(
+            ctx.k,
+            ctx.model,
+            ctx.xport,
+            &mut ctx.slots[slot_idx],
+            ctx.sc,
+            &bridge_tok,
+            slot_h_ptr,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// Seed bundled MTP KV (KV-only write: skips attention, `wo`, AllReduce & MoE FFN) for trunk
+/// prefill chunk `[c0 .. c1)` whose trunk hidden states reside at `sc.h_final[h_row_off ..]`
+/// (automatically remapped to `sc.mtp_h_fused` when 3-tap fusion is active).
+/// - Bulk chunk (`c1 < prompt_ids.len()`): writes `[c0 .. c1)` -> `mtp_seq_len == c1`.
+/// - Final chunk (`c1 == prompt_ids.len()`): writes `[c0 .. c1 - 1)` -> `mtp_seq_len == p_len - 1`.
+fn prime_mtp_prefill_chunk(
+    ctx: &mut WorkerCtx<'_>,
+    slot_idx: usize,
+    prompt_ids: &[u32],
+    c0: usize,
+    c1: usize,
+    h_row_off: usize,
+) -> Result<()> {
+    if !ctx.mtp_on || ctx.model.mtp.is_none() || c1 <= c0 {
+        return Ok(());
+    }
+    let p_len = prompt_ids.len();
+    let mtp_end = if c1 < p_len { c1 } else { c1.saturating_sub(1) };
+    if mtp_end <= c0 || ctx.slots[slot_idx].mtp_seq_len != c0 {
+        return Ok(());
+    }
+    let room = ctx.slots[slot_idx].max_seq.saturating_sub(c0);
+    let n_write = (mtp_end - c0).min(room);
+    if n_write == 0 {
+        return Ok(());
+    }
+    let shifted: Vec<i32> = prompt_ids[c0 + 1..c0 + 1 + n_write]
+        .iter()
+        .map(|&t| t as i32)
+        .collect();
+    if let Some(c) = ctx.tp_coord.as_mut() {
+        c.broadcast(&TpOp::MtpStep {
+            slot_idx,
+            tok_ids_shifted: shifted.clone(),
+            h_src: 0,
+            h_row_off,
+            compute_last_logits: false,
+            use_graph: false,
+        })?;
+    }
+    let h_ptr = dp(&ctx.sc.h_final) + (h_row_off * ctx.model.cfg.dim * 2) as u64;
+    forward_mtp_step(
+        ctx.k,
+        ctx.model,
+        ctx.xport,
+        &mut ctx.slots[slot_idx],
+        ctx.sc,
+        &shifted,
+        h_ptr,
+        false,
+    )?;
+    Ok(())
+}
+
 fn step_prefill_chunk(
     ctx: &mut WorkerCtx<'_>,
     req: &mut ActiveReq,
@@ -1331,32 +1588,8 @@ fn step_prefill_chunk(
             )?;
         }
         // Seed bundled MTP KV with exact shifted prompt tokens `prompt_ids[c0+1..c1+1]` paired with `sc.h_final[0..c1-c0]`!
-        if ctx.mtp_on && ctx.model.mtp.is_some() && c1 + 1 <= p_len {
-            let shifted: Vec<i32> = req.job.prompt_ids[c0 + 1..c1 + 1]
-                .iter()
-                .map(|&t| t as i32)
-                .collect();
-            if let Some(c) = ctx.tp_coord.as_mut() {
-                c.broadcast(&TpOp::MtpStep {
-                    slot_idx,
-                    tok_ids_shifted: shifted.clone(),
-                    h_src: 0,
-                    h_row_off: 0,
-                    compute_last_logits: false,
-                    use_graph: false,
-                })?;
-            }
-            forward_mtp_step(
-                ctx.k,
-                ctx.model,
-                ctx.xport,
-                &mut ctx.slots[slot_idx],
-                ctx.sc,
-                &shifted,
-                dp(&ctx.sc.h_final),
-                false,
-            )?;
-        }
+        prime_mtp_prefill_bridge_prev(ctx, slot_idx, &req.job.prompt_ids, c0)?;
+        prime_mtp_prefill_chunk(ctx, slot_idx, &req.job.prompt_ids, c0, c1, 0)?;
         req.cur_prefill = c1;
         let tail_hit = c1 == req.bulk_end && req.bulk_end >= 64 && ctx.tier.tail_ckpt_mode != 0;
         let coarse_hit = c1 >= 4096 && !super::tier_pool::collect_coarse_grid_marks(c0, c1).is_empty();
@@ -1482,6 +1715,12 @@ fn step_prefill_chunk(
         }
         req.cur_prefill = c1;
 
+        // Prime bundled MTP KV on the final prompt chunk `[c0 .. p_len - 1)` BEFORE
+        // `save_h_final_row_to_slot` overwrites `slot_h_final`/`slot_h_mtp`, ensuring
+        // `mtp_seq_len == p_len - 1` at decode start even for single-chunk prompts `<= 4096`!
+        prime_mtp_prefill_bridge_prev(ctx, slot_idx, &req.job.prompt_ids, c0)?;
+        prime_mtp_prefill_chunk(ctx, slot_idx, &req.job.prompt_ids, c0, c1, 0)?;
+
         let last_h_row = chunk_ids.len() - 1;
         if let Some(c) = ctx.tp_coord.as_mut() {
             c.broadcast(&TpOp::SaveSlotHFinal {
@@ -1519,6 +1758,7 @@ fn step_prefill_chunk(
     };
     let tok_out = crate::think_budget::filter_tok(&mut req.tb, raw_first);
     req.cur_tok = tok_out;
+    req.observe_content_hint(&[tok_out], ctx.tok, ctx.df2_bundle.is_some());
     req.phase = ReqPhase::Decode;
     // ST-SERV-018: emit FirstToken BEFORE heavy GPU PrefixPool snapshot & penalty/CopySpan commits!
     let end_reason = req.emit_tok_lp(tok_out, lp);
@@ -1687,11 +1927,17 @@ fn build_spec_drafts_after_copy(
 
     // Tier 1C: Long exact Suffix-Automaton match (`mlen >= 10`) outperforming cold neural guessing
     if ctx.suffix_on {
-        let (mlen, toks) = req.sam.propose_chain(
-            &req.full_ctx,
-            10,
-            max_room.min(crate::suffix_draft::MAX_SAM_CHAIN),
-        );
+        let sam_cap = max_room.min(crate::suffix_draft::MAX_SAM_CHAIN);
+        let (mut mlen, mut toks) = req.sam.propose_chain(&req.full_ctx, 10, sam_cap);
+        if mlen < 10 && !req.job.sample.seed_explicit && req.job.sample.temperature > 0.0 {
+            if let Some(gsam) = ctx.global_sam.as_ref() {
+                let (gm, gt) = gsam.propose_chain(&req.full_ctx, 10, sam_cap);
+                if gm >= 10 {
+                    mlen = gm;
+                    toks = gt;
+                }
+            }
+        }
         if mlen >= 10 {
             let valid_len = toks.iter().take_while(|&&t| (t as usize) < vocab_sz).count();
             if valid_len >= 2 {
@@ -1703,7 +1949,11 @@ fn build_spec_drafts_after_copy(
     }
 
     // Tier 2A: External DFlash2 block-diffusion drafter (lossless at BOTH T == 0 AND T > 0!)
-    if ctx.df2_bundle.is_some() {
+    // When bundled MTP is also loaded (`hybrid` mode), route to DFlash2 only when `req.prefer_df2`
+    // is active (JSON sniff promotion or MTP high-acceptance streak).
+    let has_mtp_ready = ctx.mtp_on && ctx.model.mtp.is_some() && req.mtp_h_primed;
+    let try_df2_now = ctx.df2_bundle.is_some() && (!has_mtp_ready || req.prefer_df2);
+    if try_df2_now {
         let cur_seq = ctx.slots[slot_idx].seq_len;
         let full_head = ctx.df2_full_head;
         let df2_ready = ctx
@@ -1714,10 +1964,14 @@ fn build_spec_drafts_after_copy(
         if df2_ready {
             let (blk_len, cap, carry_opt) = {
                 let d = &ctx.df2_bundle.as_ref().unwrap().0;
-                if d.v25.is_some() {
+                let (b_use, c_use) = if req.df2_json_burst || req.df2_probe_rounds > 0 {
+                    let burst_max = d.block;
+                    let c = max_room.min(burst_max.saturating_sub(1));
+                    (burst_max.min(c + 1).max(2), c)
+                } else {
                     let (b_ema, c_ema) =
                         adapt_df2_blk_len(d.block, max_room, req.df2_last_acc, req.df2_ema_acc);
-                    let (b_use, c_use) = if req.df2_last_acc.is_some() {
+                    if req.df2_last_acc.is_some() {
                         let (_, c_surv) = ctx.spec_policy.recommend_df2_window(
                             d.block,
                             max_room,
@@ -1728,13 +1982,14 @@ fn build_spec_drafts_after_copy(
                         (b_pick.max(b_ema).min(d.block), c_pick.min(b_pick - 1))
                     } else {
                         (b_ema, c_ema)
-                    };
-                    let co = build_df2_carry_in(&[req], b_use - 1);
-                    (b_use, c_use, co)
+                    }
+                };
+                let co = if d.v25.is_some() {
+                    build_df2_carry_in(&[req], b_use - 1)
                 } else {
-                    let c = max_room.min(d.block - 1);
-                    (d.block.min(c + 1).max(2), c, None)
-                }
+                    None
+                };
+                (b_use, c_use, co)
             };
             if cap >= 1 {
                 let oov_ring = req.oov_ring.clone();
@@ -1785,6 +2040,7 @@ fn build_spec_drafts_after_copy(
                 if let Some(dr) = res.pop() {
                     let valid_len = dr.toks.iter().take_while(|&&t| (t as usize) < vocab_sz).count();
                     if valid_len > 0 {
+                        req.last_neural_was_df2 = true;
                         let toks = dr.toks[..valid_len].to_vec();
                         let qd = dr.q_cands[..valid_len].to_vec();
                         return Ok((toks, qd, false, None, None));
@@ -1796,6 +2052,7 @@ fn build_spec_drafts_after_copy(
 
     // Tier 2B: Bundled 1-layer MoE MTP (`depth = 1..=7`, CUDA-Graphed Two-Stage FR-Spec+DynOOV, `T == 0` & `T > 0`!)
     if ctx.mtp_on && ctx.model.mtp.is_some() && req.mtp_h_primed {
+        req.last_neural_was_df2 = false;
         let depth = req.mtp_dyn.depth().min(ctx.mtp_depth).min(max_room);
         if depth >= 1 {
             let mtp_start = ctx.slots[slot_idx].mtp_seq_len;
@@ -2227,6 +2484,21 @@ fn verify_and_commit_tree_step(
     let use_graph = ctx.graphs_on && n_act <= NC_MAX_VERIFY;
     let g_before = ctx.graphs.len();
     let want_taps = ctx.df2_bundle.is_some();
+    let w4_plan = build_w4cert_plan_tree(
+        ctx.sc,
+        slot_idx,
+        n_act,
+        pure_greedy,
+        req.job.sample.temperature,
+        req.job.sample.top_p,
+        req.job.sample.min_p,
+        req.job.sample.top_k,
+        req.job.sample.repetition_penalty,
+        req.job.sample.frequency_penalty,
+        req.job.sample.presence_penalty,
+        eos_mask.is_none(),
+        req.job.logprobs.is_some(),
+    );
     crate::l2_pin::set_persisting_l2_phase(ctx.dev, true);
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::VerifyTreeAndSample {
@@ -2240,6 +2512,7 @@ fn verify_and_commit_tree_step(
             eos_mask: eos_mask.clone(),
             want_taps,
             vp_cfg,
+            w4_cert: w4_plan.is_some(),
         })?;
     }
     let g_opt = if use_graph { Some(&mut *ctx.graphs) } else { None };
@@ -2247,7 +2520,7 @@ fn verify_and_commit_tree_step(
         .then_some(ctx.df2_bundle.as_ref())
         .flatten()
         .map(|(d, dw, _)| d.tap_spec(dw));
-    forward_trunk_tree_with_taps(
+    forward_trunk_tree_with_taps_w4c(
         ctx.k,
         ctx.model,
         ctx.xport,
@@ -2260,6 +2533,7 @@ fn verify_and_commit_tree_step(
         g_opt,
         slot_idx,
         tap_spec,
+        w4_plan.as_ref(),
     )?;
     let step_captured = ctx.graphs.len() > g_before || captured_graph;
     if let Some((ref eids, ref erows)) = eos_mask {
@@ -2479,8 +2753,17 @@ fn verify_and_commit_tree_step(
         }
     }
     req.mtp_h_primed = true;
+    req.observe_content_hint(&filtered_emitted, ctx.tok, ctx.df2_bundle.is_some());
     if is_df2 {
+        req.last_neural_was_df2 = true;
         req.update_df2_round(accepted, k_draft, &[]);
+        req.observe_hybrid_round(
+            accepted,
+            k_draft,
+            (step_t0.elapsed().as_secs_f64() * 1e3) as f32,
+            ctx.df2_bundle.is_some(),
+            ctx.mtp_on && ctx.model.mtp.is_some(),
+        );
         ctx.spec_policy
             .observe_survival(req.job.sample.temperature <= 0.0, accepted, k_draft);
         metrics::add(&metrics::SPEC_ROUNDS, 1);
@@ -2937,11 +3220,18 @@ fn step_decode_req(
             if let Some((toks, qd, prop)) = try_tier1_copy_drafts(ctx, req, max_room) {
                 (toks, qd, true, prop, None)
             } else {
-                let df2_ready = ctx
-                    .df2_bundle
-                    .as_ref()
-                    .and_then(|(_, _, dfl)| dfl[slot_idx].as_ref())
-                    .is_some_and(|dl| dl.pos == pre_pos);
+                let has_mtp_ready = ctx.mtp_on && ctx.model.mtp.is_some() && req.mtp_h_primed;
+                let df2_blk_cfg = ctx.df2_bundle.as_ref().map_or(0, |(d, _, _)| d.block);
+                let bypass_tree_for_burst = req.df2_json_burst
+                    || req.df2_probe_rounds > 0
+                    || (df2_blk_cfg >= 16 && req.df2_ema_acc >= 6.0);
+                let df2_ready = (!has_mtp_ready || req.prefer_df2)
+                    && !bypass_tree_for_burst
+                    && ctx
+                        .df2_bundle
+                        .as_ref()
+                        .and_then(|(_, _, dfl)| dfl[slot_idx].as_ref())
+                        .is_some_and(|dl| dl.pos == pre_pos);
                 if df2_ready {
                     return step_decode_req_df2_tree(
                         ctx, req, other_active, pre_pos, max_room, step_t0,
@@ -3205,7 +3495,18 @@ fn step_decode_req(
         .then(|| (req.job.eos_ids.clone(), (0..eos_lim).collect::<Vec<usize>>()));
     let g_before = ctx.graphs.len();
     let want_taps = ctx.df2_bundle.is_some();
-    let cs_argmax = cs_greedy_eligible(ctx.sc, ctx.model, m, pure_greedy_verify, eos_mask.is_none());
+    let w4_plan = if pure_greedy_verify {
+        build_w4cert_plan_greedy(ctx.sc, m, eos_mask.is_none(), want_lp)
+    } else if let Some((ref vp, _)) = gpu_vp_in {
+        build_w4cert_plan_vp(ctx.sc, std::slice::from_ref(vp), m, eos_mask.is_none(), want_lp)
+    } else {
+        None
+    };
+    let cs_argmax = if w4_plan.is_some() {
+        false
+    } else {
+        cs_greedy_eligible(ctx.sc, ctx.model, m, pure_greedy_verify, eos_mask.is_none())
+    };
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::VerifyAndSample {
             slot_idx,
@@ -3218,6 +3519,7 @@ fn step_decode_req(
             want_taps,
             gpu_vp: gpu_vp_in.clone(),
             cs_argmax,
+            w4_cert: w4_plan.is_some(),
         })?;
     }
     let g_opt = if use_graph { Some(&mut *ctx.graphs) } else { None };
@@ -3225,7 +3527,7 @@ fn step_decode_req(
         .then_some(ctx.df2_bundle.as_ref())
         .flatten()
         .map(|(d, dw, _)| d.tap_spec(dw));
-    forward_trunk_tokens_with_taps_ex(
+    forward_trunk_tokens_with_taps_w4c(
         ctx.k,
         ctx.model,
         ctx.xport,
@@ -3239,6 +3541,7 @@ fn step_decode_req(
         None,
         tap_spec,
         cs_argmax,
+        w4_plan.as_ref(),
     )?;
     let mut step_captured = ctx.graphs.len() > g_before;
     if let Some((ref eids, ref erows)) = eos_mask {
@@ -3383,12 +3686,27 @@ fn step_decode_req(
 
     if ctx.mtp_on && ctx.model.mtp.is_some() && req.mtp_h_primed {
         if let Some((mtp_start, mtp_written)) = mtp_draft_info {
-            let already = n_keep.min(mtp_written);
-            let cur_pos = (mtp_start + already).min(ctx.slots[slot_idx].max_seq);
+            // Position `mtp_start` (step d=0) used exact trunk `slot_h_final`/`slot_h_mtp`;
+            // positions `1..mtp_written` used self-rollout `sc.mtp_h`. Refresh all accepted
+            // draft positions `1..n_keep` from exact trunk `sc.h_final`/`sc.mtp_h_fused[0..accepted]`
+            // via KV-only MTP write (`compute_last_logits = false`, skips attention & MoE!).
+            let exact_kept = 1usize.min(mtp_written).min(n_keep);
+            let cur_pos = (mtp_start + exact_kept).min(ctx.slots[slot_idx].max_seq);
             mtp_set_pos = Some(cur_pos);
-            if n_keep > already {
-                mtp_commit_h_off = already - 1;
-                mtp_commit_extra = drafts[already - 1..accepted].iter().map(|&t| t as i32).collect();
+            if exact_kept == 0 {
+                mtp_commit_first_cur = Some(req.cur_tok as i32);
+                if accepted > 0 && cur_pos + 1 < ctx.slots[slot_idx].max_seq {
+                    let refresh_n = accepted.min(ctx.slots[slot_idx].max_seq - (cur_pos + 1));
+                    mtp_commit_h_off = 0;
+                    mtp_commit_extra = drafts[..refresh_n].iter().map(|&t| t as i32).collect();
+                }
+            } else if n_keep > exact_kept && cur_pos < ctx.slots[slot_idx].max_seq {
+                let refresh_n = (n_keep - exact_kept).min(ctx.slots[slot_idx].max_seq - cur_pos);
+                mtp_commit_h_off = exact_kept - 1;
+                mtp_commit_extra = drafts[exact_kept - 1..exact_kept - 1 + refresh_n]
+                    .iter()
+                    .map(|&t| t as i32)
+                    .collect();
             }
         } else {
             // Copy/suffix drafted without MTP: commit `(cur_tok, slot_h_final)`, then accepted drafts
@@ -3477,11 +3795,14 @@ fn step_decode_req(
     }
     if !save_h_done {
         save_h_final_row_to_slot(ctx.k, &ctx.slots[slot_idx], ctx.sc, accepted)?;
+    } else {
+        save_h_mtp_row_to_slot(ctx.k, &ctx.slots[slot_idx], ctx.sc, accepted)?;
     }
     if !pen_bump.is_empty() {
         pen_hist_bump_batch(ctx.k, ctx.model, ctx.sc, &[(slot_idx, pen_bump)])?;
     }
     req.mtp_h_primed = true;
+    req.observe_content_hint(&filtered_emitted, ctx.tok, ctx.df2_bundle.is_some());
 
     if used_copy {
         metrics::add(&metrics::COPYSPAN_ROUNDS, 1);
@@ -3494,8 +3815,18 @@ fn step_decode_req(
         metrics::add(&metrics::SPEC_ROUNDS, 1);
         metrics::add(&metrics::SPEC_DRAFTED, k_draft as u64);
         metrics::add(&metrics::SPEC_ACCEPTED, accepted as u64);
-        req.mtp_dyn.observe(accepted, k_draft);
-        req.update_df2_round(accepted, k_draft, &qdists);
+        if req.last_neural_was_df2 {
+            req.update_df2_round(accepted, k_draft, &qdists);
+        } else {
+            req.mtp_dyn.observe(accepted, k_draft);
+        }
+        req.observe_hybrid_round(
+            accepted,
+            k_draft,
+            (step_t0.elapsed().as_secs_f64() * 1e3) as f32,
+            ctx.df2_bundle.is_some(),
+            ctx.mtp_on && ctx.model.mtp.is_some(),
+        );
         ctx.spec_policy
             .observe_survival(req.job.sample.temperature <= 0.0, accepted, k_draft);
         if let Some(cs) = req.copy_span.as_mut() {
@@ -3603,9 +3934,9 @@ fn step_decode_batched(
     let vocab_sz = ctx.model.cfg.vocab_size;
     let b_cnt = ready.len();
 
-    // Packed multi-lane speculative verify (`M_tot <= NC_MAX_VERIFY = 32`), gated by online
+    // Packed multi-lane speculative verify (`M_tot <= 32` single-read m32 ceiling!), gated by online
     // `SpecPolicy` (`--spec-lanes-max auto` `S-C4XOVER`, `ST-SPEC-058`) and concave water-filling!
-    let verify_budget = NC_MAX_VERIFY;
+    let verify_budget = NC_MAX_VERIFY.min(32);
     let spare_budget = verify_budget.saturating_sub(b_cnt);
     let batch_greedy = ready.iter().all(|&i| active[i].job.sample.temperature <= 0.0);
     let do_spec = ctx
@@ -3777,8 +4108,15 @@ fn step_decode_batched(
                         }
                     }
                 }
+                // In hybrid mode at `B >= 4`, 1-layer batched GPU MTP beats 5-layer DFlash2 on
+                // both latency and throughput while keeping DFlash2 taps synced for `C=1..3` bursts!
+                let prefer_batched_mtp = ctx.mtp_on
+                    && ctx.model.mtp.is_some()
+                    && (ctx.df2_bundle.is_none() || b_cnt >= 4);
                 if !got_copy && !is_schema_masking {
-                    if let Some((_, _, ref dfl)) = *ctx.df2_bundle {
+                    if prefer_batched_mtp && active[idx].mtp_h_primed {
+                        mtp_candidates.push(b);
+                    } else if let Some((_, _, ref dfl)) = *ctx.df2_bundle {
                         let sidx = active[idx].slot_idx;
                         if dfl[sidx].as_ref().is_some_and(|dl| dl.pos == ctx.slots[sidx].seq_len) {
                             mtp_candidates.push(b);
@@ -3790,7 +4128,9 @@ fn step_decode_batched(
             }
 
             // Tier 2: Batched DFlash2 OR Batched MTP Drafting (ragged `SpecPolicy` budget `ST-SPEC-053`)!
-            if !mtp_candidates.is_empty() && ctx.df2_bundle.is_some() {
+            let run_batched_df2 = ctx.df2_bundle.is_some()
+                && !(ctx.mtp_on && ctx.model.mtp.is_some() && b_cnt >= 4);
+            if !mtp_candidates.is_empty() && run_batched_df2 {
                 let mut pre_caps = vec![0usize; b_cnt];
                 let mut pre_confs: Vec<Option<&[f32]>> = vec![None; b_cnt];
                 let copy_confs_ref: Vec<Vec<f32>> = confs_all.clone();
@@ -4355,13 +4695,26 @@ fn step_decode_batched(
             crate::l2_pin::set_persisting_l2_phase(ctx.dev, true);
             let g_before = ctx.graphs.len();
             let want_taps = ctx.df2_bundle.is_some();
-            let cs_argmax = cs_greedy_eligible(
-                ctx.sc,
-                ctx.model,
-                m_tot,
-                all_pure_greedy,
-                row_masks.is_none() && eos_mask.is_none(),
-            );
+            let any_lp_spec = ready.iter().any(|&idx| active[idx].job.logprobs.is_some());
+            let no_masks = row_masks.is_none() && eos_mask.is_none();
+            let w4_plan = if all_pure_greedy {
+                build_w4cert_plan_greedy(ctx.sc, m_tot, no_masks, any_lp_spec)
+            } else if let Some((ref vps, _)) = gpu_vp_in {
+                build_w4cert_plan_vp(ctx.sc, vps, m_tot, no_masks, any_lp_spec)
+            } else {
+                None
+            };
+            let cs_argmax = if w4_plan.is_some() {
+                false
+            } else {
+                cs_greedy_eligible(
+                    ctx.sc,
+                    ctx.model,
+                    m_tot,
+                    all_pure_greedy,
+                    no_masks,
+                )
+            };
             if let Some(c) = ctx.tp_coord.as_mut() {
                 c.broadcast(&TpOp::BatchedVerifyAndSample {
                     lanes: lanes.clone(),
@@ -4374,6 +4727,7 @@ fn step_decode_batched(
                     want_taps,
                     gpu_vp: gpu_vp_in.clone(),
                     cs_argmax,
+                    w4_cert: w4_plan.is_some(),
                 })?;
             }
             let g_opt = if ctx.graphs_on { Some(&mut *ctx.graphs) } else { None };
@@ -4381,7 +4735,7 @@ fn step_decode_batched(
                 .then_some(ctx.df2_bundle.as_ref())
                 .flatten()
                 .map(|(d, dw, _)| d.tap_spec(dw));
-            forward_trunk_batched_lanes_with_taps_ex(
+            forward_trunk_batched_lanes_with_taps_w4c(
                 ctx.k,
                 ctx.model,
                 ctx.xport,
@@ -4393,6 +4747,7 @@ fn step_decode_batched(
                 g_opt,
                 tap_spec,
                 cs_argmax,
+                w4_plan.as_ref(),
             )?;
             let mut spec_captured = ctx.graphs.len() > g_before;
             if let Some(ref rm) = row_masks {
@@ -4582,12 +4937,25 @@ fn step_decode_batched(
                 let mut mtp_commit_h_off = r0;
                 if ctx.mtp_on && ctx.model.mtp.is_some() && req.mtp_h_primed {
                     if let Some((mtp_start, mtp_written)) = mtp_info_all[b] {
-                        let already = n_keep.min(mtp_written);
-                        let cur_pos = (mtp_start + already).min(ctx.slots[sidx].max_seq);
+                        // Keep exact-trunk step d=0 (`mtp_start`), refresh accepted `1..n_keep`
+                        // from exact trunk `sc.h_final`/`sc.mtp_h_fused[r0..r0+accepted]` via KV-only write.
+                        let exact_kept = 1usize.min(mtp_written).min(n_keep);
+                        let cur_pos = (mtp_start + exact_kept).min(ctx.slots[sidx].max_seq);
                         mtp_set_pos = Some(cur_pos);
-                        if n_keep > already {
-                            mtp_commit_h_off = r0 + (already - 1);
-                            mtp_commit_extra = drafts_all[b][already - 1..accepted]
+                        if exact_kept == 0 {
+                            mtp_commit_first_cur = Some(req.cur_tok as i32);
+                            if accepted > 0 && cur_pos + 1 < ctx.slots[sidx].max_seq {
+                                let refresh_n = accepted.min(ctx.slots[sidx].max_seq - (cur_pos + 1));
+                                mtp_commit_h_off = r0;
+                                mtp_commit_extra = drafts_all[b][..refresh_n]
+                                    .iter()
+                                    .map(|&t| t as i32)
+                                    .collect();
+                            }
+                        } else if n_keep > exact_kept && cur_pos < ctx.slots[sidx].max_seq {
+                            let refresh_n = (n_keep - exact_kept).min(ctx.slots[sidx].max_seq - cur_pos);
+                            mtp_commit_h_off = r0 + (exact_kept - 1);
+                            mtp_commit_extra = drafts_all[b][exact_kept - 1..exact_kept - 1 + refresh_n]
                                 .iter()
                                 .map(|&t| t as i32)
                                 .collect();
@@ -4691,6 +5059,8 @@ fn step_decode_batched(
             for it in &commit_items {
                 if !it.save_h_done {
                     save_h_final_row_to_slot(ctx.k, &ctx.slots[it.slot_idx], ctx.sc, it.save_h_row)?;
+                } else {
+                    save_h_mtp_row_to_slot(ctx.k, &ctx.slots[it.slot_idx], ctx.sc, it.save_h_row)?;
                 }
             }
             if !pen_bumps.is_empty() {
@@ -4906,13 +5276,25 @@ fn step_decode_batched(
             crate::l2_pin::set_persisting_l2_phase(ctx.dev, true);
             let plain_g_before = ctx.graphs.len();
             let want_taps = ctx.df2_bundle.is_some();
-            let cs_argmax = cs_greedy_eligible(
-                ctx.sc,
-                ctx.model,
-                cb,
-                all_pure_greedy,
-                row_masks.is_none() && eos_mask.is_none(),
-            );
+            let no_masks = row_masks.is_none() && eos_mask.is_none();
+            let w4_plan = if all_pure_greedy {
+                build_w4cert_plan_greedy(ctx.sc, cb, no_masks, any_lp)
+            } else if let Some((ref vps, _)) = gpu_vp_in {
+                build_w4cert_plan_vp(ctx.sc, vps, cb, no_masks, any_lp)
+            } else {
+                None
+            };
+            let cs_argmax = if w4_plan.is_some() {
+                false
+            } else {
+                cs_greedy_eligible(
+                    ctx.sc,
+                    ctx.model,
+                    cb,
+                    all_pure_greedy,
+                    no_masks,
+                )
+            };
             if let Some(c) = ctx.tp_coord.as_mut() {
                 c.broadcast(&TpOp::BatchedVerifyAndSample {
                     lanes: lanes.clone(),
@@ -4925,6 +5307,7 @@ fn step_decode_batched(
                     want_taps,
                     gpu_vp: gpu_vp_in.clone(),
                     cs_argmax,
+                    w4_cert: w4_plan.is_some(),
                 })?;
             }
             let g_opt = if ctx.graphs_on { Some(&mut *ctx.graphs) } else { None };
@@ -4932,7 +5315,7 @@ fn step_decode_batched(
                 .then_some(ctx.df2_bundle.as_ref())
                 .flatten()
                 .map(|(d, dw, _)| d.tap_spec(dw));
-            forward_trunk_batched_lanes_with_taps_ex(
+            forward_trunk_batched_lanes_with_taps_w4c(
                 ctx.k,
                 ctx.model,
                 ctx.xport,
@@ -4944,6 +5327,7 @@ fn step_decode_batched(
                 g_opt,
                 tap_spec,
                 cs_argmax,
+                w4_plan.as_ref(),
             )?;
             let mut plain_captured = ctx.graphs.len() > plain_g_before;
             if let Some(ref rm) = row_masks {
@@ -5151,6 +5535,8 @@ fn step_decode_batched(
             for it in &commit_items {
                 if !it.save_h_done {
                     save_h_final_row_to_slot(ctx.k, &ctx.slots[it.slot_idx], ctx.sc, it.save_h_row)?;
+                } else {
+                    save_h_mtp_row_to_slot(ctx.k, &ctx.slots[it.slot_idx], ctx.sc, it.save_h_row)?;
                 }
             }
             if !pen_bumps.is_empty() {
@@ -5351,6 +5737,11 @@ fn try_step_packed_prefills(
         }
     }
 
+    for &(i, c0, _) in &packed_sel {
+        let sidx = active[i].slot_idx;
+        prime_mtp_prefill_bridge_prev(ctx, sidx, &active[i].job.prompt_ids, c0)?;
+    }
+
     crate::l2_pin::set_persisting_l2_phase(ctx.dev, false);
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::BatchedPrefill {
@@ -5387,6 +5778,10 @@ fn try_step_packed_prefills(
             ctx.model.cfg.dsa.topk,
             &nl_up,
         )?;
+    }
+    for (bi, &(i, c0, c1)) in packed_sel.iter().enumerate() {
+        let sidx = active[i].slot_idx;
+        prime_mtp_prefill_chunk(ctx, sidx, &active[i].job.prompt_ids, c0, c1, lanes[bi].row_start)?;
     }
 
     for &(i, _, c1) in &packed_sel {
@@ -5438,6 +5833,7 @@ fn try_step_packed_prefills(
             req.mtp_h_primed = true;
             let tok_out = crate::think_budget::filter_tok(&mut req.tb, raw_first);
             req.cur_tok = tok_out;
+            req.observe_content_hint(&[tok_out], ctx.tok, ctx.df2_bundle.is_some());
             req.phase = ReqPhase::Decode;
             if has_penalties(&req.job.sample) {
                 pen_updates.push((slot_idx, vec![tok_out]));
@@ -5821,6 +6217,12 @@ pub(super) fn run_continuous_scheduler(
 
         for &(i, er) in &finished {
             let _ = active[i].job.tx.send(WorkerEvent::Done(er));
+            if let Some(gsam) = ctx.global_sam.as_mut() {
+                if !active[i].job.sample.seed_explicit {
+                    let tail = &active[i].full_ctx[active[i].full_ctx.len().saturating_sub(2048)..];
+                    gsam.extend(tail);
+                }
+            }
             if let Some(cr) = ctx.copy_rec.as_mut() {
                 let p_len = active[i].job.prompt_ids.len();
                 let _ = cr.add_prompt(&active[i].job.prompt_ids);

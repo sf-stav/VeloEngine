@@ -29,7 +29,7 @@ use super::*;
 
 /// `--gaad auto|on|off` (default: ON).
 #[inline]
-pub(super) fn gaad_enabled() -> bool {
+pub fn gaad_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         crate::opts::var(crate::opt!("gaad"))

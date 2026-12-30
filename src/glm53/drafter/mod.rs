@@ -41,6 +41,14 @@ fn drafter_graphs_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DrafterBatchInjectItem {
+    pub slot_idx: usize,
+    pub pos_start: usize,
+    pub tap_row_off: usize,
+    pub m: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct DrafterSampleCfg {
     pub temperature: f32,
@@ -182,7 +190,7 @@ impl DrafterKvSlot {
         let (nl, kvh, hd) = DrafterConfig::load(draft_dir)
             .map(|c| (c.num_hidden_layers, c.num_key_value_heads, c.head_dim))
             .unwrap_or((5, 8, 128));
-        let kvh_local = (kvh / world.max(1)).max(1);
+        let kvh_local = kvh.div_ceil(world.max(1)).max(1);
         let kv_slots: u64 = (0..init_slots.max(1))
             .map(|si| Self::estimate_bytes_for_dims(nl, kvh_local, hd, max_seq_len, si))
             .sum();
@@ -342,6 +350,8 @@ pub struct DrafterWorkspace {
     pub logits_local: CudaSlice<u16>,    // [16 * vocab_local]
     pub shortlist_ids: CudaSlice<i32>,   // [16 * 512] Wave 7A-3 2-bit shortlist candidates
     pub shortlist_vals: CudaSlice<f32>,  // [16 * 512] exact rescored logits
+    pub oov_rows_dev: MappedBuf<i32>,    // [64] DynOOV-64 local vocab row IDs (-1 padded)
+    pub tap_row_map_dev: MappedBuf<i32>, // [DRAFTER_MAX_INJECT] batched tap row gather indices
     pub topk_vals: MappedBuf<f32>,       // [16 * 64] zero-copy mapped
     pub topk_ids: MappedBuf<i32>,        // [16 * 64] zero-copy mapped
     pub gather_f32: CudaSlice<f32>,      // [world * 2 * 16 * 64] (RDMA device memory)
@@ -403,6 +413,8 @@ impl DrafterWorkspace {
             logits_local: dev.alloc_zeros::<u16>(16 * vocab_local)?,
             shortlist_ids: dev.alloc_zeros::<i32>(16 * 512)?,
             shortlist_vals: dev.alloc_zeros::<f32>(16 * 512)?,
+            oov_rows_dev: MappedBuf::alloc_zeros(dev, 64)?,
+            tap_row_map_dev: MappedBuf::alloc_zeros(dev, DRAFTER_MAX_INJECT)?,
             topk_vals: MappedBuf::alloc_zeros(dev, 16 * 64)?,
             topk_ids: MappedBuf::alloc_zeros(dev, 16 * 64)?,
             gather_f32: dev.alloc_zeros::<f32>(w.world * 2 * 16 * 64)?,
@@ -448,7 +460,23 @@ impl Glm53Drafter {
         nvfp4_calibrate: bool,
     ) -> Result<Self> {
         let kernels = Glm53Kernels::global(dev)?;
-        let weights = DrafterWeights::load(dev, kernels, dir, target, nvfp4_calibrate)?;
+        Self::load_with_kernels(dev, kernels, dir, target, nvfp4_calibrate)
+    }
+
+    pub fn load_with_kernels(
+        dev: &Arc<CudaDevice>,
+        kernels: &'static Glm53Kernels,
+        dir: &Path,
+        target: &Glm53Weights,
+        nvfp4_calibrate: bool,
+    ) -> Result<Self> {
+        let mut weights = DrafterWeights::load(dev, kernels, dir, target, nvfp4_calibrate)?;
+        if let Some(b_ov) = crate::opts::lookup("df2-block")
+            .and_then(crate::opts::get)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            weights.cfg.apply_runtime_block_size(b_ov)?;
+        }
         ensure!(
             weights.cfg.hidden_size == target.cfg.hidden_size,
             "drafter hidden_size {} != target hidden_size {}",
@@ -601,10 +629,7 @@ impl Glm53Drafter {
             && m <= 16
             && taps_ptr == dp(&ws.taps_bf16)
             && !slot.k_ring.is_empty();
-        if !can_graph {
-            // Prefill chunks / non-zero `tap_row_off` may invoke `inject_ctx_sub` back-to-back without sync!
-            k.sync()?;
-        }
+        k.sync_if_dirty()?;
         slot.inj_pos_dev.as_mut_slice()[0] = pos_start as i32;
         fence(Ordering::Release);
 
@@ -740,7 +765,188 @@ impl Glm53Drafter {
             }
             Ok(())
         })?;
+        k.mark_dirty();
         slot.ctx_len = pos_start + m;
+        Ok(())
+    }
+
+    /// Wave-B2 Batched context injection across concurrent decode slots: executes ONE tap gather +
+    /// ONE `fc` + ONE `all_reduce_bf16` + ONE `rmsnorm` + ONE `k_proj`/`v_proj` sweep per layer before
+    /// scattering each slot's slice into its SWA ring & HiDraft archive (`0-ULP` bit-exact).
+    pub fn inject_ctx_batch(
+        &self,
+        ws: &mut DrafterWorkspace,
+        slots: &mut [DrafterKvSlot],
+        xport: &Glm53Xport,
+        items: &[DrafterBatchInjectItem],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let it = items[0];
+            return self.inject_ctx_slice(ws, &mut slots[it.slot_idx], xport, it.pos_start, it.tap_row_off, it.m);
+        }
+        let total_m: usize = items.iter().map(|it| it.m).sum();
+        if total_m == 0 {
+            return Ok(());
+        }
+        if total_m > DRAFTER_MAX_INJECT {
+            for &it in items {
+                self.inject_ctx_slice(ws, &mut slots[it.slot_idx], xport, it.pos_start, it.tap_row_off, it.m)?;
+            }
+            return Ok(());
+        }
+
+        let k = self.kernels;
+        let w = &self.weights;
+        let h = w.cfg.hidden_size;
+        let hd = w.cfg.head_dim;
+        let kv_dim = w.kvh_local * hd;
+        let tap_full = w.cfg.tap_concat_dim();
+        let (fc_col0, fc_cols) = if w.world > 1 {
+            (w.fc_col0, w.fc_cols_local)
+        } else {
+            (0usize, tap_full)
+        };
+
+        k.sync_if_dirty()?;
+        {
+            let rm = ws.tap_row_map_dev.as_mut_slice();
+            let mut off = 0usize;
+            for &it in items {
+                slots[it.slot_idx].inj_pos_dev.as_mut_slice()[0] = it.pos_start as i32;
+                for j in 0..it.m {
+                    rm[off + j] = (it.tap_row_off + j) as i32;
+                }
+                off += it.m;
+            }
+        }
+        fence(Ordering::Release);
+
+        let tot_gather = total_m * fc_cols;
+        k.launch(
+            "glm53_drafter_tap_gather_rows_bf16",
+            (((tot_gather + 255) / 256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&ws.taps_bf16))
+                .v(dp(&ws.taps_slice))
+                .v(dp(&ws.tap_row_map_dev))
+                .v(total_m as i32)
+                .v(tap_full as i32)
+                .v(fc_col0 as i32)
+                .v(fc_cols as i32),
+        )?;
+        k.linear_forward(
+            &w.fc,
+            dp(&ws.taps_slice),
+            dp(&ws.proj_out),
+            dp(&ws.a_h128),
+            dp(&ws.c_raw),
+            total_m,
+            "glm53_drafter_fc_batch",
+        )?;
+        self.all_reduce_bf16(xport, dp(&ws.proj_out), ws, total_m * h)?;
+        k.launch(
+            "glm53_drafter_rmsnorm_bf16",
+            (total_m as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            KArgs::new()
+                .v(dp(&ws.proj_out))
+                .v(dp(&w.hidden_norm))
+                .v(dp(&ws.th_bf16))
+                .v(total_m as i32)
+                .v(h as i32)
+                .v(w.cfg.rms_norm_eps),
+        )?;
+
+        for (li, lw) in w.layers.iter().enumerate() {
+            k.linear_forward(
+                &lw.k_proj,
+                dp(&ws.th_bf16),
+                dp(&ws.k_raw),
+                dp(&ws.a_h128),
+                dp(&ws.c_raw),
+                total_m,
+                "glm53_drafter_ctx_k_batch",
+            )?;
+            k.linear_forward(
+                &lw.v_proj,
+                dp(&ws.th_bf16),
+                dp(&ws.v_raw),
+                dp(&ws.a_h128),
+                dp(&ws.c_raw),
+                total_m,
+                "glm53_drafter_ctx_v_batch",
+            )?;
+            let mut off = 0usize;
+            for &it in items {
+                if it.m == 0 {
+                    continue;
+                }
+                let slot = &slots[it.slot_idx];
+                let (ak_fp8, ak_sc, av_fp8, av_sc, arch_cap) =
+                    if slot.arch_cap > 0 && li < slot.arch_k_fp8.len() {
+                        (
+                            dp(&slot.arch_k_fp8[li]),
+                            dp(&slot.arch_k_sc[li]),
+                            dp(&slot.arch_v_fp8[li]),
+                            dp(&slot.arch_v_sc[li]),
+                            slot.arch_cap as i32,
+                        )
+                    } else {
+                        (0u64, 0u64, 0u64, 0u64, 0i32)
+                    };
+                let k_sub = dp(&ws.k_raw) + (off * kv_dim * 2) as u64;
+                let v_sub = dp(&ws.v_raw) + (off * kv_dim * 2) as u64;
+                k.launch(
+                    "glm53_drafter_k_ingest_archive_ptr_bf16",
+                    ((it.m * w.kvh_local) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(k_sub)
+                        .v(dp(&lw.k_norm))
+                        .v(dp(&slot.k_ring[li]))
+                        .v(ak_fp8)
+                        .v(ak_sc)
+                        .v(it.m as i32)
+                        .v(w.kvh_local as i32)
+                        .v(hd as i32)
+                        .v(dp(&slot.inj_pos_dev))
+                        .v(DRAFTER_RING_CAP as i32)
+                        .v(arch_cap)
+                        .v(w.cfg.rope_theta)
+                        .v(w.cfg.rms_norm_eps),
+                )?;
+                k.launch(
+                    "glm53_drafter_v_ingest_archive_ptr_bf16",
+                    ((it.m * w.kvh_local) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    KArgs::new()
+                        .v(v_sub)
+                        .v(dp(&slot.v_ring[li]))
+                        .v(av_fp8)
+                        .v(av_sc)
+                        .v(it.m as i32)
+                        .v(w.kvh_local as i32)
+                        .v(hd as i32)
+                        .v(dp(&slot.inj_pos_dev))
+                        .v(DRAFTER_RING_CAP as i32)
+                        .v(arch_cap),
+                )?;
+                off += it.m;
+            }
+        }
+        for &it in items {
+            if it.m > 0 {
+                slots[it.slot_idx].ctx_len = it.pos_start + it.m;
+            }
+        }
         Ok(())
     }
 
@@ -868,6 +1074,7 @@ impl Glm53Drafter {
             0,
             0,
             false,
+            &[],
         )
     }
 
@@ -887,6 +1094,7 @@ impl Glm53Drafter {
         gumbel_seed: u64,
         tree_budget: usize,
         capture_log: bool,
+        oov_tokens: &[u32],
     ) -> Result<DrafterProposal> {
         let k = self.kernels;
         let w = &self.weights;
@@ -914,6 +1122,7 @@ impl Glm53Drafter {
             DRAFTER_MAX_SWA_SPLITS
         };
 
+        k.sync_if_dirty()?;
         let hidraft_packed = self.hidraft_refresh_ring(ws, slot)?;
         let eff_ctx = if hidraft_packed {
             crate::hidraft::HIDRAFT_EFFECTIVE_CTX
@@ -928,6 +1137,12 @@ impl Glm53Drafter {
             }
             ws.pos_start_dev.as_mut_slice()[0] = eff_ctx as i32;
             ws.ctx_len_dev.as_mut_slice()[0] = eff_ctx as i32;
+            let oov_arr = crate::nemochonk::gpu::weights::extract_oov_local_rows(
+                oov_tokens,
+                target.shard.v0,
+                v_loc,
+            );
+            ws.oov_rows_dev.as_mut_slice().copy_from_slice(&oov_arr);
         }
         fence(Ordering::Release);
 
@@ -1250,13 +1465,14 @@ impl Glm53Drafter {
                             .v(v_loc as i32),
                     )?;
                     k.launch(
-                        "glm53_drafter_shortlist_512",
+                        "glm53_drafter_shortlist_512_oov",
                         (n_draft as u32, 1, 1),
                         (256, 1, 1),
                         0,
                         KArgs::new()
                             .v(dp(&ws_r.logits_local))
                             .v(dp(&ws_r.shortlist_ids))
+                            .v(dp(&ws_r.oov_rows_dev))
                             .v(n_draft as i32)
                             .v(v_loc as i32),
                     )?;
@@ -1434,8 +1650,13 @@ impl Glm53Drafter {
                     "glm53_df2_hidden_proj",
                 )?;
             }
+            if w.world > 1 {
+                let total_f32 = w.world * 2 * per_rank;
+                xport.all_reduce(&self.dev, k.stream, dp(&ws_r.gather_f32), total_f32)?;
+            }
             Ok(())
         })?;
+        k.mark_dirty();
 
         let all_pairs: Vec<(f32, i32)> = if w.world == 1 {
             k.sync()?;
@@ -1445,7 +1666,6 @@ impl Glm53Drafter {
             my_vals.iter().copied().zip(my_ids.iter().copied()).collect()
         } else {
             let total_f32 = w.world * 2 * per_rank;
-            xport.all_reduce(&self.dev, k.stream, dp(&ws.gather_f32), total_f32)?;
             k.sync()?;
             if w.rank != 0 {
                 return Ok(DrafterProposal {

@@ -117,7 +117,7 @@ More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (benchmark ta
 
 **Correctness gates are the contract:** greedy losslessness (SPRT-tested), batch invariance (`--probe-binv`), distribution-exact `temperature > 0` stochastic sampling, `0` new PTX `.local` spills, and TP byte-identity must all be green for a build to ship.
 
-**Status:** actively developed — see [CHANGELOG.md](CHANGELOG.md) for the latest release (`v0.9.0`). Pair it with [VeloBenchmark](https://velobenchmark.com) for point-and-click benchmarking of any OpenAI-compatible endpoint.
+**Status:** actively developed — see [CHANGELOG.md](CHANGELOG.md) for the latest release (`v0.9.3`). Pair it with [VeloBenchmark](https://velobenchmark.com) for point-and-click benchmarking of any OpenAI-compatible endpoint.
 
 ---
 

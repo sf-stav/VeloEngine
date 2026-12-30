@@ -1128,6 +1128,7 @@ mod tests {
         "ple_cache", // cross-family automatic local-NVMe PLE streaming cache (--ple-local-cache, --ple-cache-dir)
         "cli",
         "epistemic", // Native opt-in mid-thought epistemic web lookup (--cognitive-lookup, wired via crate::server)
+        "cublaslt_quant", // Shared CUDA 13 Blackwell cuBLASLt block-scaled W8A8 MXFP8 & W4A4 NVFP4 GEMM plumbing
         "family_caps",
         "gpu_kit",
         "hf_cache",

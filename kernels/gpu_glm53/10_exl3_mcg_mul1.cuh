@@ -58,6 +58,12 @@ __device__ __forceinline__ void g53x_cp16(unsigned dst_smem, const void* src_glo
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_smem), "l"(src_glob) : "memory");
 }
 
+__device__ __forceinline__ unsigned g53x_ld_cg(const uint32_t* p) {
+    unsigned v;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    return v;
+}
+
 // 1a. EXL3 input Hadamard-128 prep: out_f16[row, k] = fp16(H128(x_bf16[row, :] * suh_f16[:]))
 // grid: (K / 128, M), block: 32
 extern "C" __global__ __launch_bounds__(32) void glm53_exl3_prep_h128(
@@ -183,13 +189,13 @@ __device__ __forceinline__ void g53x_gemm_tile16_sk(
             const uint32_t* ring1 = ring + kstride;
             #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                lo0[q] = ring[S.i1[q]];
-                hi0[q] = ring[S.i0[q]];
+                lo0[q] = g53x_ld_cg(&ring[S.i1[q]]);
+                hi0[q] = g53x_ld_cg(&ring[S.i0[q]]);
             }
             #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                lo1[q] = ring1[S.i1[q]];
-                hi1[q] = ring1[S.i0[q]];
+                lo1[q] = g53x_ld_cg(&ring1[S.i1[q]]);
+                hi1[q] = g53x_ld_cg(&ring1[S.i0[q]]);
             }
             ring = ring1 + kstride;
 
@@ -245,8 +251,8 @@ __device__ __forceinline__ void g53x_gemm_tile16_sk(
             unsigned lo[8], hi[8];
             #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                lo[q] = ring[S.i1[q]];
-                hi[q] = ring[S.i0[q]];
+                lo[q] = g53x_ld_cg(&ring[S.i1[q]]);
+                hi[q] = g53x_ld_cg(&ring[S.i0[q]]);
             }
             unsigned bf[2][2];
             #pragma unroll
@@ -326,6 +332,171 @@ extern "C" __global__ __launch_bounds__(128, 4) void glm53_exl3_dense_gemm_k6(
     }
 }
 
+// BM=32 single-fetch split-K EXL3 Dense GEMM (M = 17..=32): reads trellis ONCE across two 16-row tiles!
+template <int KA, int CB>
+__device__ __forceinline__ void g53x_gemm_tile16_sk_m32(
+        const uint32_t* __restrict__ trellis_u32,
+        const __half* __restrict__ A,
+        float* __restrict__ C,
+        float* __restrict__ s_red_lo,
+        float* __restrict__ s_red_hi,
+        int M, int N, int K, int m0, int n_tile, int g_idx, int g_splits) {
+    const int kslot = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int nb = N >> 4;
+    const int nkb = K >> 4;
+    constexpr int WR = 8 * KA;
+    const size_t kstride = (size_t)nb * WR;
+
+    const int g_chunk = (nkb + g_splits - 1) / g_splits;
+    const int g0 = g_idx * g_chunk;
+    const int g1 = (g0 + g_chunk < nkb) ? (g0 + g_chunk) : nkb;
+    const int g_len = (g1 > g0) ? (g1 - g0) : 0;
+
+    const int w_chunk = (g_len + 3) >> 2;
+    const int k0 = g0 + kslot * w_chunk;
+    const int k1 = (k0 + w_chunk < g1) ? (k0 + w_chunk) : g1;
+
+    float acc_lo[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    float acc_hi[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+
+    const int r0 = m0 + gid;
+    const int r1 = m0 + gid + 8;
+    const int r2 = m0 + 16 + gid;
+    const int r3 = m0 + 24 + gid;
+    const bool ok0 = (r0 < M), ok1 = (r1 < M);
+    const bool has_hi = (m0 + 16 < M);
+    const bool ok2 = (r2 < M), ok3 = (r3 < M);
+
+    if (n_tile < nb && k0 < k1) {
+        G53xSlots S;
+        g53x_slots<KA>(lane, S);
+        const uint32_t* ring = trellis_u32 + ((size_t)k0 * nb + n_tile) * WR;
+        const __half* ap0 = A + (size_t)(ok0 ? r0 : 0) * K + tig * 2;
+        const __half* ap1 = A + (size_t)(ok1 ? r1 : 0) * K + tig * 2;
+        const __half* ap2 = A + (size_t)(ok2 ? r2 : 0) * K + tig * 2;
+        const __half* ap3 = A + (size_t)(ok3 ? r3 : 0) * K + tig * 2;
+
+        for (int kb = k0; kb < k1; ++kb, ring += kstride) {
+            unsigned lo[8], hi[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                lo[q] = g53x_ld_cg(&ring[S.i1[q]]);
+                hi[q] = g53x_ld_cg(&ring[S.i0[q]]);
+            }
+            unsigned bf[2][2];
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned w0 = g53x_dq_val<CB>(g53x_dq_idx(lo[h * 4 + 0], hi[h * 4 + 0], S.sf[h * 4 + 0]));
+                const unsigned w1 = g53x_dq_val<CB>(g53x_dq_idx(lo[h * 4 + 1], hi[h * 4 + 1], S.sf[h * 4 + 1]));
+                const unsigned w2 = g53x_dq_val<CB>(g53x_dq_idx(lo[h * 4 + 2], hi[h * 4 + 2], S.sf[h * 4 + 2]));
+                const unsigned w3 = g53x_dq_val<CB>(g53x_dq_idx(lo[h * 4 + 3], hi[h * 4 + 3], S.sf[h * 4 + 3]));
+                bf[h][0] = w0 | (w1 << 16);
+                bf[h][1] = w2 | (w3 << 16);
+            }
+            const int koff = kb << 4;
+            const uint32_t a0 = ok0 ? *(const uint32_t*)(ap0 + koff) : 0u;
+            const uint32_t a1 = ok1 ? *(const uint32_t*)(ap1 + koff) : 0u;
+            const uint32_t a2 = ok0 ? *(const uint32_t*)(ap0 + koff + 8) : 0u;
+            const uint32_t a3 = ok1 ? *(const uint32_t*)(ap1 + koff + 8) : 0u;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc_lo[h][0]), "+f"(acc_lo[h][1]), "+f"(acc_lo[h][2]), "+f"(acc_lo[h][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bf[h][0]), "r"(bf[h][1]));
+            }
+            if (has_hi) {
+                const uint32_t b0 = ok2 ? *(const uint32_t*)(ap2 + koff) : 0u;
+                const uint32_t b1 = ok3 ? *(const uint32_t*)(ap3 + koff) : 0u;
+                const uint32_t b2 = ok2 ? *(const uint32_t*)(ap2 + koff + 8) : 0u;
+                const uint32_t b3 = ok3 ? *(const uint32_t*)(ap3 + koff + 8) : 0u;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc_hi[h][0]), "+f"(acc_hi[h][1]), "+f"(acc_hi[h][2]), "+f"(acc_hi[h][3])
+                        : "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(bf[h][0]), "r"(bf[h][1]));
+                }
+            }
+        }
+    }
+
+    const int base_off = (kslot * 8) * 32 + lane;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s_red_lo[base_off + (h * 4 + r) * 32] = acc_lo[h][r];
+            s_red_hi[base_off + (h * 4 + r) * 32] = acc_hi[h][r];
+        }
+    }
+    __syncthreads();
+    if (kslot != 0 || n_tile >= nb) return;
+    #pragma unroll
+    for (int j = 1; j < 4; ++j) {
+        const int w_off = (j * 8) * 32 + lane;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                acc_lo[h][r] = __fadd_rn(acc_lo[h][r], s_red_lo[w_off + (h * 4 + r) * 32]);
+                acc_hi[h][r] = __fadd_rn(acc_hi[h][r], s_red_hi[w_off + (h * 4 + r) * 32]);
+            }
+        }
+    }
+
+    float* Cg = C + (size_t)g_idx * M * N;
+    const int cbase = n_tile * 16 + tig * 2;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int col = cbase + h * 8;
+        if (ok0) { Cg[(size_t)r0 * N + col + 0] = acc_lo[h][0]; Cg[(size_t)r0 * N + col + 1] = acc_lo[h][1]; }
+        if (ok1) { Cg[(size_t)r1 * N + col + 0] = acc_lo[h][2]; Cg[(size_t)r1 * N + col + 1] = acc_lo[h][3]; }
+        if (ok2) { Cg[(size_t)r2 * N + col + 0] = acc_hi[h][0]; Cg[(size_t)r2 * N + col + 1] = acc_hi[h][1]; }
+        if (ok3) { Cg[(size_t)r3 * N + col + 0] = acc_hi[h][2]; Cg[(size_t)r3 * N + col + 1] = acc_hi[h][3]; }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 3) void glm53_exl3_dense_gemm_m32(
+        const uint32_t* __restrict__ trellis_u32,
+        const __half* __restrict__ A_h128,
+        float* __restrict__ C_raw,
+        int M, int N, int K, int bits, int cb, int g_splits) {
+    GLM53_PDL_ENTRY();
+    __shared__ float s_red_lo[4 * 8 * 32];
+    __shared__ float s_red_hi[4 * 8 * 32];
+    const int n_tile = blockIdx.x;
+    const int m0 = blockIdx.y * 32;
+    const int g_idx = blockIdx.z;
+    if (n_tile * 16 >= N || m0 >= M || g_idx >= g_splits) return;
+    if (cb == 1) {
+        switch (bits) {
+            case 2: g53x_gemm_tile16_sk_m32<2, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 3: g53x_gemm_tile16_sk_m32<3, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 4: g53x_gemm_tile16_sk_m32<4, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 5: g53x_gemm_tile16_sk_m32<5, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 6: g53x_gemm_tile16_sk_m32<6, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 8: g53x_gemm_tile16_sk_m32<8, 1>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            default: break;
+        }
+    } else {
+        switch (bits) {
+            case 2: g53x_gemm_tile16_sk_m32<2, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 3: g53x_gemm_tile16_sk_m32<3, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 4: g53x_gemm_tile16_sk_m32<4, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 5: g53x_gemm_tile16_sk_m32<5, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 6: g53x_gemm_tile16_sk_m32<6, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            case 8: g53x_gemm_tile16_sk_m32<8, 2>(trellis_u32, A_h128, C_raw, s_red_lo, s_red_hi, M, N, K, m0, n_tile, g_idx, g_splits); break;
+            default: break;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128, 3) void glm53_exl3_dense_gemm(
         const uint32_t* __restrict__ trellis_u32,
         const __half* __restrict__ A_h128,
@@ -361,7 +532,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void glm53_exl3_dense_gemm(
 }
 
 // =============================================================================
-// High-bandwidth coalesced cp.async.cg 128-col EXL3-K6 Dense GEMM (`M <= 16`)
+// High-bandwidth coalesced cp.async.cg 128-col EXL3 Dense GEMM (`M <= 16`, K=2,3,4,6)
 // with fused H128 * svh -> BF16 epilogue when `g_splits == 1`!
 // =============================================================================
 union G53xDenseK6Smem {
@@ -369,8 +540,8 @@ union G53xDenseK6Smem {
     float out[16][128];
 };
 
-template <int CB>
-__device__ __forceinline__ void g53x_dense_k6_fast_body(
+template <int KA, int CB>
+__device__ __forceinline__ void g53x_dense_fast_body(
         const uint32_t* __restrict__ trellis_u32,
         const __half* __restrict__ A_h128,
         const __half* __restrict__ svh,
@@ -385,7 +556,9 @@ __device__ __forceinline__ void g53x_dense_k6_fast_body(
     const int tig = lane & 3;
     const int nb = N >> 4;
     const int nkb = K >> 4;
-    constexpr int WR = 48; // 8 * 6
+    constexpr int WR = 8 * KA;
+    constexpr int STEP_U32 = 8 * WR;
+    constexpr int CPN = 16 * KA; // 16B chunks per kb-step
     const size_t kstride_bytes = (size_t)nb * (size_t)(WR * 4);
     const unsigned char* tr_base = reinterpret_cast<const unsigned char*>(trellis_u32)
         + (size_t)(blk * 8) * (size_t)(WR * 4);
@@ -405,14 +578,14 @@ __device__ __forceinline__ void g53x_dense_k6_fast_body(
 
     if (k0 < k1) {
         G53xSlots S;
-        g53x_slots<6>(lane, S);
+        g53x_slots<KA>(lane, S);
 
-        const int kk_cp = (tid >= 96) ? 1 : 0;
-        const int cc_cp = tid - kk_cp * 96;
+        const int kk_cp = (tid >= CPN) ? 1 : 0;
+        const int cc_cp = tid - kk_cp * CPN;
         const unsigned smem_base0 = (unsigned)__cvta_generic_to_shared(&smem.tr[0][0]);
         const unsigned smem_base1 = (unsigned)__cvta_generic_to_shared(&smem.tr[1][0]);
 
-        if (tid < 192 && k0 + kk_cp < k1) {
+        if (tid < 2 * CPN && k0 + kk_cp < k1) {
             const unsigned char* src = tr_base + (size_t)(k0 + kk_cp) * kstride_bytes + (size_t)cc_cp * 16;
             g53x_cp16(smem_base0 + (unsigned)(tid * 16), src);
         }
@@ -423,7 +596,7 @@ __device__ __forceinline__ void g53x_dense_k6_fast_body(
             const int nxt = cur ^ 1;
             const bool has_nxt = (kb + 2 < k1);
             if (has_nxt) {
-                if (tid < 192 && kb + 2 + kk_cp < k1) {
+                if (tid < 2 * CPN && kb + 2 + kk_cp < k1) {
                     const unsigned char* src = tr_base + (size_t)(kb + 2 + kk_cp) * kstride_bytes + (size_t)cc_cp * 16;
                     g53x_cp16((nxt ? smem_base1 : smem_base0) + (unsigned)(tid * 16), src);
                 }
@@ -460,7 +633,7 @@ __device__ __forceinline__ void g53x_dense_k6_fast_body(
             }
 
             if (kb + 1 < k1) {
-                const uint32_t* ring1 = &smem.tr[cur][384 + warp * WR];
+                const uint32_t* ring1 = &smem.tr[cur][STEP_U32 + warp * WR];
                 unsigned bf1[2][2];
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -535,6 +708,37 @@ __device__ __forceinline__ void g53x_dense_k6_fast_body(
     }
 }
 
+extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_dense_fast(
+        const uint32_t* __restrict__ trellis_u32,
+        const __half* __restrict__ A_h128,
+        const __half* __restrict__ svh,
+        float* __restrict__ C_raw,
+        __nv_bfloat16* __restrict__ Y_bf16,
+        int M, int N, int K, int bits, int cb, int g_splits) {
+    GLM53_PDL_ENTRY();
+    __shared__ __align__(16) G53xDenseK6Smem smem;
+    const int blk = blockIdx.x;
+    const int g_idx = blockIdx.z;
+    if (blk * 128 >= N || g_idx >= g_splits) return;
+    if (cb == 1) {
+        switch (bits) {
+            case 2: g53x_dense_fast_body<2, 1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 3: g53x_dense_fast_body<3, 1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 4: g53x_dense_fast_body<4, 1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 6: g53x_dense_fast_body<6, 1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            default: break;
+        }
+    } else {
+        switch (bits) {
+            case 2: g53x_dense_fast_body<2, 2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 3: g53x_dense_fast_body<3, 2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 4: g53x_dense_fast_body<4, 2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            case 6: g53x_dense_fast_body<6, 2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits); break;
+            default: break;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_dense_k6_fast(
         const uint32_t* __restrict__ trellis_u32,
         const __half* __restrict__ A_h128,
@@ -548,9 +752,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_dense_k6_fast(
     const int g_idx = blockIdx.z;
     if (blk * 128 >= N || g_idx >= g_splits) return;
     if (cb == 1) {
-        g53x_dense_k6_fast_body<1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits);
+        g53x_dense_fast_body<6, 1>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits);
     } else {
-        g53x_dense_k6_fast_body<2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits);
+        g53x_dense_fast_body<6, 2>(trellis_u32, A_h128, svh, C_raw, Y_bf16, smem, M, N, K, blk, g_idx, g_splits);
     }
 }
 
@@ -622,9 +826,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_dense_k6_fast_qk
     const __half* a_src = A_qkv3 + (size_t)which * (size_t)M * (size_t)K;
 
     if (cb == 1) {
-        g53x_dense_k6_fast_body<1>(tr, a_src, svh, nullptr, y_dst, smem, M, N_each, K, blk, 0, 1);
+        g53x_dense_fast_body<6, 1>(tr, a_src, svh, nullptr, y_dst, smem, M, N_each, K, blk, 0, 1);
     } else {
-        g53x_dense_k6_fast_body<2>(tr, a_src, svh, nullptr, y_dst, smem, M, N_each, K, blk, 0, 1);
+        g53x_dense_fast_body<6, 2>(tr, a_src, svh, nullptr, y_dst, smem, M, N_each, K, blk, 0, 1);
     }
 }
 
@@ -663,8 +867,8 @@ __device__ __forceinline__ void g53x_gemm_m64(
         unsigned lo[8], hi[8];
         #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            lo[q] = ring[S.i1[q]];
-            hi[q] = ring[S.i0[q]];
+            lo[q] = g53x_ld_cg(&ring[S.i1[q]]);
+            hi[q] = g53x_ld_cg(&ring[S.i0[q]]);
         }
         unsigned bf[2][2];
         #pragma unroll
@@ -733,6 +937,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void glm53_exl3_dense_gemm_m64(
             case 4: g53x_gemm_m64<4, 1>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             case 5: g53x_gemm_m64<5, 1>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             case 6: g53x_gemm_m64<6, 1>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
+            case 8: g53x_gemm_m64<8, 1>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             default: break;
         }
     } else {
@@ -742,6 +947,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void glm53_exl3_dense_gemm_m64(
             case 4: g53x_gemm_m64<4, 2>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             case 5: g53x_gemm_m64<5, 2>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             case 6: g53x_gemm_m64<6, 2>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
+            case 8: g53x_gemm_m64<8, 2>(trellis_u32, A_h128, C_raw, M, N, K, m0, n_tile); break;
             default: break;
         }
     }
@@ -923,15 +1129,14 @@ extern "C" __global__ __launch_bounds__(256) void glm53_exl3_moe_plan(
     }
 }
 
-// Coalesced cp.async.cg 128-col EXL3-K4 Grouped MoE body (`KA = 4`, `WR = 32` u32 = 128B/tile):
-//   8 warps/CTA = 1 contiguous 128-col block (1,024 B/kb-step -> 2 kb-steps = 2,048 B = 512 u32s!)
-template <int CB>
-__device__ __forceinline__ void g53x_moe_k4_fast_body(
+// Coalesced cp.async.cg 128-col EXL3 Grouped MoE body (`KA in {2, 3, 4, 6}`, `WR = 8 * KA` u32/tile):
+template <int KA, int CB>
+__device__ __forceinline__ void g53x_moe_fast_body(
         const uint32_t* __restrict__ trellis_u32,
         const __half* __restrict__ A_pairs,
         float* __restrict__ C_pairs,
         const int* __restrict__ s_pairs,
-        uint32_t (&s_tr)[2][512],
+        uint32_t (&s_tr)[2][2 * 384],
         int len, int N, int K, int blk) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -940,7 +1145,9 @@ __device__ __forceinline__ void g53x_moe_k4_fast_body(
     const int tig = lane & 3;
     const int nb = N >> 4;
     const int nkb = K >> 4;
-    constexpr int WR = 32; // 8 * 4 u32s = 128 bytes per 16-col tile
+    constexpr int WR = 8 * KA;
+    constexpr int STEP_U32 = 8 * WR;
+    constexpr int CPN = 16 * KA;
     const size_t kstride_bytes = (size_t)nb * (size_t)(WR * 4);
     const unsigned char* tr_base = reinterpret_cast<const unsigned char*>(trellis_u32)
         + (size_t)(blk * 8) * (size_t)(WR * 4);
@@ -956,15 +1163,14 @@ __device__ __forceinline__ void g53x_moe_k4_fast_body(
 
     if (nkb > 0) {
         G53xSlots S;
-        g53x_slots<4>(lane, S);
+        g53x_slots<KA>(lane, S);
 
-        // 2 kb-steps x 1,024 B = 2,048 B = 128 x 16B chunks (tid < 128: kk_cp = tid >> 6 in 0..1, cc_cp = tid & 63)
-        const int kk_cp = tid >> 6;
-        const int cc_cp = tid & 63;
+        const int kk_cp = (tid >= CPN) ? 1 : 0;
+        const int cc_cp = tid - kk_cp * CPN;
         const unsigned smem_base0 = (unsigned)__cvta_generic_to_shared(&s_tr[0][0]);
         const unsigned smem_base1 = (unsigned)__cvta_generic_to_shared(&s_tr[1][0]);
 
-        if (tid < 128 && kk_cp < nkb) {
+        if (tid < 2 * CPN && kk_cp < nkb) {
             const unsigned char* src = tr_base + (size_t)kk_cp * kstride_bytes + (size_t)cc_cp * 16;
             g53x_cp16(smem_base0 + (unsigned)(tid * 16), src);
         }
@@ -975,7 +1181,7 @@ __device__ __forceinline__ void g53x_moe_k4_fast_body(
             const int nxt = cur ^ 1;
             const bool has_nxt = (kb + 2 < nkb);
             if (has_nxt) {
-                if (tid < 128 && kb + 2 + kk_cp < nkb) {
+                if (tid < 2 * CPN && kb + 2 + kk_cp < nkb) {
                     const unsigned char* src = tr_base + (size_t)(kb + 2 + kk_cp) * kstride_bytes + (size_t)cc_cp * 16;
                     g53x_cp16((nxt ? smem_base1 : smem_base0) + (unsigned)(tid * 16), src);
                 }
@@ -989,7 +1195,7 @@ __device__ __forceinline__ void g53x_moe_k4_fast_body(
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 if (kb + s < nkb) {
-                    const uint32_t* ring = &s_tr[cur][s * 256 + warp * WR];
+                    const uint32_t* ring = &s_tr[cur][s * STEP_U32 + warp * WR];
                     unsigned bf[2][2];
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -1035,6 +1241,102 @@ __device__ __forceinline__ void g53x_moe_k4_fast_body(
     }
 }
 
+extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w13_grouped_fast(
+        const uint32_t* const* __restrict__ w1_tr_ptrs,
+        const uint32_t* const* __restrict__ w3_tr_ptrs,
+        const int* __restrict__ sorted_pairs,
+        const int* __restrict__ tile_loc,
+        const int* __restrict__ tile_start,
+        const int* __restrict__ tile_len,
+        const int* __restrict__ ntiles_ptr,
+        const __half* __restrict__ A1_h128,
+        const __half* __restrict__ A3_h128,
+        float* __restrict__ G_raw,
+        float* __restrict__ U_raw,
+        int I, int D, int bits, int cb) {
+    GLM53_PDL_ENTRY();
+    const int tid_tile = blockIdx.y;
+    const int ntiles = ntiles_ptr[0];
+    if (tid_tile >= ntiles) return;
+    const int blk = blockIdx.x;
+    if (blk * 128 >= I) return;
+
+    __shared__ __align__(16) uint32_t s_tr[2][2 * 384];
+    __shared__ int s_pairs[16];
+    const int loc = tile_loc[tid_tile];
+    const int st = tile_start[tid_tile];
+    const int len = tile_len[tid_tile];
+    if (threadIdx.x < len) s_pairs[threadIdx.x] = sorted_pairs[st + threadIdx.x];
+    __syncthreads();
+
+    const int is_w3 = blockIdx.z;
+    const uint32_t* tr = (is_w3 ? w3_tr_ptrs : w1_tr_ptrs)[loc];
+    const __half* ap = is_w3 ? A3_h128 : A1_h128;
+    float* cp = is_w3 ? U_raw : G_raw;
+    if (cb == 1) {
+        switch (bits) {
+            case 2: g53x_moe_fast_body<2, 1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 3: g53x_moe_fast_body<3, 1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 4: g53x_moe_fast_body<4, 1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 6: g53x_moe_fast_body<6, 1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            default: break;
+        }
+    } else {
+        switch (bits) {
+            case 2: g53x_moe_fast_body<2, 2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 3: g53x_moe_fast_body<3, 2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 4: g53x_moe_fast_body<4, 2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            case 6: g53x_moe_fast_body<6, 2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk); break;
+            default: break;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w2_grouped_fast(
+        const uint32_t* const* __restrict__ w2_tr_ptrs,
+        const int* __restrict__ sorted_pairs,
+        const int* __restrict__ tile_loc,
+        const int* __restrict__ tile_start,
+        const int* __restrict__ tile_len,
+        const int* __restrict__ ntiles_ptr,
+        const __half* __restrict__ A_h128,
+        float* __restrict__ C_raw,
+        int D, int I, int bits, int cb) {
+    GLM53_PDL_ENTRY();
+    const int tid_tile = blockIdx.y;
+    const int ntiles = ntiles_ptr[0];
+    if (tid_tile >= ntiles) return;
+    const int blk = blockIdx.x;
+    if (blk * 128 >= D) return;
+
+    __shared__ __align__(16) uint32_t s_tr[2][2 * 384];
+    __shared__ int s_pairs[16];
+    const int loc = tile_loc[tid_tile];
+    const int st = tile_start[tid_tile];
+    const int len = tile_len[tid_tile];
+    if (threadIdx.x < len) s_pairs[threadIdx.x] = sorted_pairs[st + threadIdx.x];
+    __syncthreads();
+
+    const uint32_t* tr = w2_tr_ptrs[loc];
+    if (cb == 1) {
+        switch (bits) {
+            case 2: g53x_moe_fast_body<2, 1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 3: g53x_moe_fast_body<3, 1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 4: g53x_moe_fast_body<4, 1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 6: g53x_moe_fast_body<6, 1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            default: break;
+        }
+    } else {
+        switch (bits) {
+            case 2: g53x_moe_fast_body<2, 2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 3: g53x_moe_fast_body<3, 2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 4: g53x_moe_fast_body<4, 2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            case 6: g53x_moe_fast_body<6, 2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk); break;
+            default: break;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w13_grouped_k4(
         const uint32_t* const* __restrict__ w1_tr_ptrs,
         const uint32_t* const* __restrict__ w3_tr_ptrs,
@@ -1055,7 +1357,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w13_grouped_
     const int blk = blockIdx.x;
     if (blk * 128 >= I) return;
 
-    __shared__ __align__(16) uint32_t s_tr[2][512];
+    __shared__ __align__(16) uint32_t s_tr[2][2 * 384];
     __shared__ int s_pairs[16];
     const int loc = tile_loc[tid_tile];
     const int st = tile_start[tid_tile];
@@ -1068,9 +1370,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w13_grouped_
     const __half* ap = is_w3 ? A3_h128 : A1_h128;
     float* cp = is_w3 ? U_raw : G_raw;
     if (cb == 1) {
-        g53x_moe_k4_fast_body<1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk);
+        g53x_moe_fast_body<4, 1>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk);
     } else {
-        g53x_moe_k4_fast_body<2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk);
+        g53x_moe_fast_body<4, 2>(tr, ap, cp, s_pairs, s_tr, len, I, D, blk);
     }
 }
 
@@ -1091,7 +1393,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w2_grouped_k
     const int blk = blockIdx.x;
     if (blk * 128 >= D) return;
 
-    __shared__ __align__(16) uint32_t s_tr[2][512];
+    __shared__ __align__(16) uint32_t s_tr[2][2 * 384];
     __shared__ int s_pairs[16];
     const int loc = tile_loc[tid_tile];
     const int st = tile_start[tid_tile];
@@ -1101,9 +1403,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void glm53_exl3_moe_w2_grouped_k
 
     const uint32_t* tr = w2_tr_ptrs[loc];
     if (cb == 1) {
-        g53x_moe_k4_fast_body<1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk);
+        g53x_moe_fast_body<4, 1>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk);
     } else {
-        g53x_moe_k4_fast_body<2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk);
+        g53x_moe_fast_body<4, 2>(tr, A_h128, C_raw, s_pairs, s_tr, len, D, I, blk);
     }
 }
 
@@ -1145,7 +1447,7 @@ __device__ __forceinline__ void g53x_gemm_tile16_sk_grouped(
         for (int kb = k0; kb < k1; ++kb, ring += kstride) {
             unsigned lo[8], hi[8];
             #pragma unroll
-            for (int q = 0; q < 8; ++q) { lo[q] = ring[S.i1[q]]; hi[q] = ring[S.i0[q]]; }
+            for (int q = 0; q < 8; ++q) { lo[q] = g53x_ld_cg(&ring[S.i1[q]]); hi[q] = g53x_ld_cg(&ring[S.i0[q]]); }
             unsigned bf[2][2];
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -1558,6 +1860,68 @@ extern "C" __global__ __launch_bounds__(128) void glm53_bf16_gemm_m16(
 
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
+        const float v = glm53_warp_sum(acc[r]);
+        if (lane == 0 && r < mrem) {
+            Y[(size_t)(m0 + r) * N + n] = __float2bfloat16_rn(v);
+        }
+    }
+}
+
+// 32-row weight-stationary BF16 GEMM (M = 17..=32): reads W ONCE for up to 32 rows!
+// grid: ((N + 3) / 4, (M + 31) / 32), block: 128
+extern "C" __global__ __launch_bounds__(128) void glm53_bf16_gemm_m32(
+        const __nv_bfloat16* __restrict__ X,
+        const __nv_bfloat16* __restrict__ W,
+        __nv_bfloat16* __restrict__ Y,
+        int M, int N, int K) {
+    GLM53_PDL_ENTRY();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp;
+    const int m0 = blockIdx.y * 32;
+    if (n >= N || m0 >= M) return;
+
+    const int k8 = K >> 3;
+    const int mrem = min(32, M - m0);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (size_t)n * K);
+    const uint4* x4_base = reinterpret_cast<const uint4*>(X + (size_t)m0 * K);
+
+    float acc[32];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) acc[r] = 0.0f;
+
+    if (mrem == 32) {
+        for (int i = lane; i < k8; i += 32) {
+            const uint4 wv = w4[i];
+            const uint32_t wvx = wv.x, wvy = wv.y, wvz = wv.z, wvw = wv.w;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const uint4 xv = x4_base[(size_t)r * k8 + i];
+                acc[r] = g53_fma_bf162_u32(xv.x, wvx, acc[r]);
+                acc[r] = g53_fma_bf162_u32(xv.y, wvy, acc[r]);
+                acc[r] = g53_fma_bf162_u32(xv.z, wvz, acc[r]);
+                acc[r] = g53_fma_bf162_u32(xv.w, wvw, acc[r]);
+            }
+        }
+    } else {
+        for (int i = lane; i < k8; i += 32) {
+            const uint4 wv = w4[i];
+            const uint32_t wvx = wv.x, wvy = wv.y, wvz = wv.z, wvw = wv.w;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                if (r < mrem) {
+                    const uint4 xv = x4_base[(size_t)r * k8 + i];
+                    acc[r] = g53_fma_bf162_u32(xv.x, wvx, acc[r]);
+                    acc[r] = g53_fma_bf162_u32(xv.y, wvy, acc[r]);
+                    acc[r] = g53_fma_bf162_u32(xv.z, wvz, acc[r]);
+                    acc[r] = g53_fma_bf162_u32(xv.w, wvw, acc[r]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
         const float v = glm53_warp_sum(acc[r]);
         if (lane == 0 && r < mrem) {
             Y[(size_t)(m0 + r) * N + n] = __float2bfloat16_rn(v);

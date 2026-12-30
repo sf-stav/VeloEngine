@@ -574,34 +574,75 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
         }
     }
 
-    // Hash PlanSrc::Generated rank shards (e.g. Kimi-K3.1 pre-sliced `moe_L{01..92}.tffp5`) in parallel.
-    let gen_vec: Vec<(String, u64, std::sync::Arc<dyn crate::shard_plan::GenSource>)> =
-        gen_jobs.into_values().collect();
-    if !gen_vec.is_empty() {
-        let gen_out: std::sync::Mutex<BTreeMap<String, PackHashEntry>> = std::sync::Mutex::new(BTreeMap::new());
-        let next_g = std::sync::atomic::AtomicUsize::new(0);
-        let g_errs: std::sync::Mutex<Vec<anyhow::Error>> = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|sc| {
-            for _ in 0..threads.min(gen_vec.len()) {
-                sc.spawn(|| loop {
-                    let i = next_g.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= gen_vec.len() { break; }
-                    let (ref sk, sz, ref g) = gen_vec[i];
-                    let res = match g.known_hash() {
-                        Some(h) => Ok(h),
-                        None => g.hash(),
-                    };
-                    match res {
-                        Ok(sha256) => {
-                            gen_out.lock().unwrap().insert(sk.clone(), PackHashEntry { size: sz, sha256 });
-                        }
-                        Err(e) => g_errs.lock().unwrap().push(e),
+    // Hash PlanSrc::Generated rank shards in parallel, grouped by source_path so each source
+    // file is read ONCE sequentially across all ranks instead of world times!
+    if !gen_jobs.is_empty() {
+        let mut grouped: std::collections::BTreeMap<PathBuf, Vec<(String, u64, std::sync::Arc<dyn crate::shard_plan::GenSource>)>> =
+            std::collections::BTreeMap::new();
+        let mut ungrouped: Vec<(String, u64, std::sync::Arc<dyn crate::shard_plan::GenSource>)> = Vec::new();
+        for (_k, (sk, sz, g)) in gen_jobs {
+            if let Some(sp) = g.source_path() {
+                grouped.entry(sp.to_path_buf()).or_default().push((sk, sz, g));
+            } else {
+                ungrouped.push((sk, sz, g));
+            }
+        }
+        if !grouped.is_empty() {
+            SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for (sp, items) in grouped {
+                let batch_out: std::sync::Mutex<Vec<Result<(String, String)>>> = std::sync::Mutex::new(Vec::new());
+                std::thread::scope(|sc| {
+                    for (sk, _sz, g) in &items {
+                        let batch_out = &batch_out;
+                        sc.spawn(move || {
+                            let res = match g.known_hash() {
+                                Some(h) => Ok(h),
+                                None => g.hash(),
+                            }
+                            .map(|sha256| (sk.clone(), sha256));
+                            batch_out.lock().unwrap().push(res);
+                        });
                     }
                 });
+                crate::kimi31::tfq5::evict_tfq5_ship_cache_path(&sp);
+                if let Ok(f) = std::fs::File::open(&sp) {
+                    evict_file_cache(&f, 0, 0);
+                }
+                for r in batch_out.into_inner().unwrap() {
+                    let (sk, sha256) = r?;
+                    let sz = items.iter().find(|x| x.0 == sk).map_or(0, |x| x.1);
+                    segments.insert(sk, PackHashEntry { size: sz, sha256 });
+                }
             }
-        });
-        if let Some(e) = g_errs.into_inner().unwrap().into_iter().next() { return Err(e); }
-        segments.extend(gen_out.into_inner().unwrap());
+            SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            crate::kimi31::tfq5::clear_tfq5_ship_cache();
+        }
+        if !ungrouped.is_empty() {
+            let gen_out: std::sync::Mutex<BTreeMap<String, PackHashEntry>> = std::sync::Mutex::new(BTreeMap::new());
+            let next_g = std::sync::atomic::AtomicUsize::new(0);
+            let g_errs: std::sync::Mutex<Vec<anyhow::Error>> = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|sc| {
+                for _ in 0..threads.min(ungrouped.len()) {
+                    sc.spawn(|| loop {
+                        let i = next_g.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= ungrouped.len() { break; }
+                        let (ref sk, sz, ref g) = ungrouped[i];
+                        let res = match g.known_hash() {
+                            Some(h) => Ok(h),
+                            None => g.hash(),
+                        };
+                        match res {
+                            Ok(sha256) => {
+                                gen_out.lock().unwrap().insert(sk.clone(), PackHashEntry { size: sz, sha256 });
+                            }
+                            Err(e) => g_errs.lock().unwrap().push(e),
+                        }
+                    });
+                }
+            });
+            if let Some(e) = g_errs.into_inner().unwrap().into_iter().next() { return Err(e); }
+            segments.extend(gen_out.into_inner().unwrap());
+        }
     }
 
     let n_files = files.len();
