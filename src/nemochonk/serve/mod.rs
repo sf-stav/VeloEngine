@@ -43,7 +43,7 @@ pub(super) mod tier_pool;
 pub const DEFAULT_CTX: usize = 262_144;
 pub const DEFAULT_MAX_TOKENS: usize = 65_536;
 pub const PREFIX_CACHE_MAX_ENTRIES: usize = 128;
-pub const PREFIX_CACHE_MAX_TOKENS: usize = 262_144;
+pub const PREFIX_CACHE_MAX_TOKENS: usize = 1_048_576;
 pub const MAX_LANES: usize = 32;
 
 pub fn is_nemochonk_pack(dir: &str) -> bool {
@@ -788,6 +788,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 spec_lanes_mode,
                 spec_policy,
                 int_tbl,
+                busy_slots: Vec::new(),
             };
             run_continuous_scheduler(&mut ctx, &mut job_rx);
 

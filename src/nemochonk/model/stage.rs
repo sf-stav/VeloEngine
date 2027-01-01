@@ -354,6 +354,7 @@ pub fn frontier_replay_gdp(
         }
     }
     slot.seq_len = target_pos;
+    slot.mtp_seq_len = slot.mtp_seq_len.min(target_pos);
     slot.page_sigs.truncate(target_pos / crate::nemochonk::model::scratch::DSA_PAGE_SIZE);
     if let Some(fr_m) = slot.frontier.as_mut() {
         fr_m.clamp(target_pos);

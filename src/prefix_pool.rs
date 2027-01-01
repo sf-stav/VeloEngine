@@ -596,6 +596,41 @@ impl<B> Pool<B> {
         Some(out)
     }
 
+    /// Bytes the pool holds once the entries in `old` (with their descendants) are removed.
+    pub fn bytes_without(&self, old: &[u64]) -> u64 {
+        let mut gone: Vec<u64> = old.iter().flat_map(|&id| self.family(id)).collect();
+        gone.sort_unstable();
+        gone.dedup();
+        let freed: u64 = self.entries.iter().filter(|e| gone.binary_search(&e.id).is_ok()).map(|e| e.bytes).sum();
+        self.bytes.saturating_sub(freed)
+    }
+
+    /// Would `make_room_keeping(bytes, entrant_toks, keep_id)` make the room once the entries in `old` (with their
+    /// descendants) are removed? Reads only, so a caller can decide before it removes anything. When this says no,
+    /// `make_room_keeping` refuses on the pool as it stands too.
+    pub fn would_fit(&self, bytes: u64, entrant_toks: usize, keep_id: Option<u64>, old: &[u64]) -> bool {
+        let dropped: Vec<u64> = old.iter().flat_map(|&id| self.family(id)).collect();
+        let protected: Vec<u64> = keep_id
+            .filter(|pid| !dropped.contains(pid))
+            .and_then(|pid| self.index_of(pid).map(|i| self.chain(i)))
+            .unwrap_or_default();
+        let entrant_credit = (entrant_toks as u64).saturating_mul(LANDLORD_SCALE);
+        // an entry can go only together with its descendants, so each of them has to be evictable
+        let free: u64 = self
+            .entries
+            .iter()
+            .filter(|e| {
+                self.family(e.id).iter().all(|id| {
+                    dropped.contains(id)
+                        || (!protected.contains(id)
+                            && self.entries.iter().any(|x| x.id == *id && x.credit <= entrant_credit))
+                })
+            })
+            .map(|e| e.bytes)
+            .sum();
+        self.bytes.saturating_sub(free).saturating_add(bytes) <= self.cap
+    }
+
     /// Evict the least recently used entry, with its children when it is a root (empty when the pool is).
     pub fn pop_lru(&mut self) -> Vec<Entry<B>> {
         if self.entries.is_empty() { Vec::new() } else { self.evict_lru() }
@@ -1155,6 +1190,100 @@ mod tests {
         // If another 2000 B entrant tries to make room while keeping `t3`, nothing else can be evicted -> refused!
         assert!(p.make_room_keeping(2000, 5000, Some(t3)).is_none());
         assert_eq!(p.len(), 3);
+    }
+
+    /// A random pool and a random question to it: (pool, bytes, entrant tokens, keep, old). Same seed, same answer.
+    fn random_case(seed: u64) -> (Pool<u32>, u64, usize, Option<u64>, Vec<u64>) {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut r = move |n: u64| -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut p: Pool<u32> = Pool::new(200 + r(800));
+        let n_ins = 1 + r(14) as u32;
+        for k in 0..n_ins {
+            let ids = p.ids();
+            let parent = if !ids.is_empty() && r(3) > 0 { Some(ids[r(ids.len() as u64) as usize]) } else { None };
+            let plen = parent.and_then(|id| p.index_of(id)).and_then(|i| p.get(i)).map_or(0, |e| e.toks.len());
+            let n = plen + 1 + r(120) as usize;
+            let bytes = 1 + r(150);
+            if r(2) == 0 {
+                let _ = p.make_room_keeping(bytes, n, parent); // spreads the credits, evicts some
+            }
+            p.insert_marked(t(n, k * 10_000), bytes, k, vec![], parent.map(|id| (id, plen)), vec![(n, k as u64)]);
+            if r(3) == 0 {
+                let i = r(p.len() as u64) as usize;
+                p.touch(i);
+            }
+        }
+        let bytes = 1 + r(p.cap_bytes() + 20);
+        let toks = 1 + r(400) as usize;
+        let ids = p.ids();
+        let keep = if r(4) > 0 { Some(ids[r(ids.len() as u64) as usize]) } else { None };
+        let n_old = r(4) as usize;
+        let old: Vec<u64> = (0..n_old).map(|_| ids[r(ids.len() as u64) as usize]).collect();
+        (p, bytes, toks, keep, old)
+    }
+
+    #[test]
+    fn would_fit_gives_the_answer_of_make_room_keeping() {
+        let (mut yes, mut no, mut only_without_old) = (0, 0, 0);
+        for seed in 1..=4000u64 {
+            let (mut a, bytes, toks, keep, old) = random_case(seed);
+            let (mut b, ..) = random_case(seed);
+            let as_it_is = a.would_fit(bytes, toks, keep, &[]);
+            let without_old = a.would_fit(bytes, toks, keep, &old);
+
+            // the pool as it stands
+            let before = (a.len(), a.bytes());
+            let room = a.make_room_keeping(bytes, toks, keep);
+            assert_eq!(as_it_is, room.is_some(), "seed {seed}");
+            if !without_old {
+                assert!(room.is_none(), "seed {seed}: a no must hold with the old entries in place too");
+                assert_eq!((a.len(), a.bytes()), before, "seed {seed}");
+            }
+
+            // the same pool after the old entries went
+            for &id in &old {
+                b.remove_id(id);
+            }
+            assert_eq!(without_old, b.make_room_keeping(bytes, toks, keep).is_some(), "seed {seed}");
+            if without_old {
+                assert!(b.bytes() + bytes <= b.cap_bytes(), "seed {seed}");
+                yes += 1;
+            } else {
+                no += 1;
+            }
+            only_without_old += i32::from(without_old && !as_it_is);
+        }
+        assert!(yes > 500 && no > 500 && only_without_old > 50, "one-sided cases: {yes} {no} {only_without_old}");
+    }
+
+    #[test]
+    fn a_refused_full_copy_leaves_the_last_one_that_fitted() {
+        let mut p: Pool<u8> = Pool::new(1000);
+        let (root, _) = p.insert_marked(t(300, 0), 300, 1, vec![], None, vec![(300, 1)]);
+        let (last, _) = p.insert_marked(t(900, 0), 600, 2, vec![], Some((root, 300)), vec![(900, 1)]);
+        // 950 tokens fit in place of the last copy, 1050 do not
+        assert!(p.would_fit(650, 950, Some(root), &[last]));
+        assert!(!p.would_fit(750, 1050, Some(root), &[last]));
+        assert!(p.make_room_keeping(750, 1050, Some(root)).is_none());
+        // the refusal charged its rent to the last copy; a touch makes it worth its tokens again
+        let i = p.index_of(last).unwrap();
+        assert_eq!(p.credit_toks(i), Some(0));
+        p.touch(i);
+        assert_eq!(p.credit_toks(i), Some(900));
+
+        // a deeper conversation in the pool: the shallow one cannot push it out and keeps its copy as well
+        let mut q: Pool<u8> = Pool::new(1000);
+        q.insert(t(700, 50_000), 700, 1);
+        let (root, _) = q.insert_marked(t(50, 0), 50, 2, vec![], None, vec![(50, 1)]);
+        let (last, _) = q.insert_marked(t(250, 0), 200, 3, vec![], Some((root, 50)), vec![(250, 1)]);
+        assert!(!q.would_fit(260, 310, Some(root), &[last]));
+        assert!(q.would_fit(240, 290, Some(root), &[last]));
+        assert_eq!(q.len(), 3);
     }
 
     #[test]

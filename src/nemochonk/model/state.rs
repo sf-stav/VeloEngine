@@ -37,7 +37,7 @@ pub fn helix_local_cap(max_seq: usize, world: usize) -> usize {
 /// Add stripe-boundary headroom to global row count passed to `PlanePool::ensure` when Helix is active.
 #[inline]
 pub fn vmm_ensure_rows(global_rows: usize, helix_world: usize) -> usize {
-    if helix_world > 1 {
+    if helix_world > 1 && global_rows > 0 {
         global_rows.saturating_add(15 * helix_world)
     } else {
         global_rows
@@ -63,6 +63,8 @@ pub fn vmm_fork_local_on_stream(
     for &v in victims {
         let _ = pool.truncate(v, 0, stream)?;
     }
+    // The lane's previous conversation may have been longer: give back the rest.
+    let _ = pool.truncate(dst, want_vmm, stream)?;
     let plan = pool.alias_fork(src, dst, reuse, stream)?;
     if let Err(e) = pool.ensure(dst, want_vmm) {
         pool.alias_rollback(dst, &plan, stream);
@@ -1003,6 +1005,10 @@ impl NemoChonkState {
             k.ptx.dtod_async(dp(&self.gdp_conv_k), dp(&snap.gdp_conv_k), self.gdp_conv_k.len() * 2)?;
             k.ptx.dtod_async(dp(&self.gdp_conv_v), dp(&snap.gdp_conv_v), self.gdp_conv_v.len() * 2)?;
             self.seq_len = snap.seq_len;
+            // The replay ring and its checkpoints belong to the lane's previous conversation.
+            if let Some(fr) = self.frontier.as_mut() {
+                fr.reset();
+            }
             self.mtp_seq_len = snap.mtp_seq_len;
             self.page_sigs = snap.page_sigs.clone();
             self.page_sigs.truncate(snap.seq_len / crate::nemochonk::model::scratch::DSA_PAGE_SIZE);
@@ -1012,6 +1018,13 @@ impl NemoChonkState {
                 .max_seq
                 .div_ceil(crate::nemochonk::model::scratch::DSA_PAGE_SIZE)
                 .max(1);
+            // After a fork (`lo == seq_len`) the full 2 MiB pages of the bounds plane are shared and read-only,
+            // and already right: build only what lies past them (8 bytes per row, 262,144 rows per page).
+            let bnd0 = if lo >= snap.seq_len {
+                snap.seq_len / 262_144 * (262_144 / crate::nemochonk::model::scratch::DSA_PAGE_SIZE)
+            } else {
+                0
+            };
             if self.helix_world <= 1 {
                 let np_dsa = self.seq_len / crate::nemochonk::model::scratch::DSA_PAGE_SIZE;
                 if np_dsa > 0 {
@@ -1021,8 +1034,8 @@ impl NemoChonkState {
                             k.dsa_page_bounds_build_range(
                                 lc.idx_k_ptr(),
                                 pb_ptr,
-                                0,
-                                np_dsa,
+                                bnd0,
+                                np_dsa.saturating_sub(bnd0),
                                 max_pages,
                             )?;
                         }
@@ -1036,8 +1049,8 @@ impl NemoChonkState {
                     k.dsa_page_bounds_build_range(
                         mc.idx_k_ptr(),
                         pb_ptr,
-                        0,
-                        np_mtp,
+                        bnd0,
+                        np_mtp.saturating_sub(bnd0),
                         max_pages,
                     )?;
                 }

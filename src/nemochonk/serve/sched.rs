@@ -102,6 +102,8 @@ pub(super) struct WorkerCtx<'a> {
     pub spec_lanes_mode: super::policy::SpecLanesMode,
     pub spec_policy: super::policy::SpecPolicy,
     pub int_tbl: super::int_draft::NcAsciiIntTable,
+    /// Lanes whose request has started: never a victim, whatever its place in the active list.
+    pub busy_slots: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,8 +208,8 @@ struct ActiveReq {
     prefill_started: bool,
     cur_prefill: usize,
     bulk_end: usize,
-    /// Pending coalesced `(reset_before, vmm_prepare)` for the first `TpOp::PrefillChunk` (`ST-SERV-004`).
-    pending_first_rpc: Option<(bool, Option<(usize, usize, Vec<usize>)>)>,
+    /// The first `TpOp::PrefillChunk` carries the slot reset (`ST-SERV-004`).
+    pending_reset: bool,
     rng: SplitMixRng,
     token_counts: HashMap<u32, usize>,
     tb: Option<crate::think_budget::ThinkBudget>,
@@ -531,7 +533,14 @@ fn evict_prefix_if_pressure(ctx: &mut WorkerCtx<'_>) {
     evict_prefix_with_extra(ctx, 0);
 }
 
-fn vmm_compute_victims(
+/// Raised before any message goes to the peers, so only this request has to end, not the engine.
+const POOL_FULL: &str = "kv-vmm: KV pool full, request refused";
+
+pub(super) fn is_pool_full(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(POOL_FULL)
+}
+
+pub(super) fn vmm_compute_victims(
     pool: &crate::kv_vmm::planes::PlanePool,
     slots_len: usize,
     slot_idx: usize,
@@ -549,10 +558,22 @@ fn vmm_compute_victims(
             v.push(s);
         }
     }
+    let (free, gain) = (pool.free_pages(), pool.victims_pages_freed(&v)?);
+    if need > free + gain && keep == 0 {
+        // The lane keeps nothing: give back its own pages too, also those it shares with a victim, and map anew.
+        v.push(slot_idx);
+        if pool.extent_pages(slot_idx, want)? <= free + pool.victims_pages_freed(&v)? {
+            return Ok(v);
+        }
+    }
+    anyhow::ensure!(
+        need <= free + gain,
+        "{POOL_FULL} (needs {need} pages, {free} free, {gain} evictable)"
+    );
     Ok(v)
 }
 
-fn vmm_prepare_local(
+pub(super) fn vmm_prepare_local(
     k: &NemoChonkKernels,
     pool: &crate::kv_vmm::planes::PlanePool,
     slot_idx: usize,
@@ -564,7 +585,11 @@ fn vmm_prepare_local(
     for &v in victims {
         let _ = pool.truncate(v, 0, k.stream())?;
     }
-    if keep > 0 && pool.needs_privatize(slot_idx, keep)? {
+    if keep == 0 {
+        // Nothing of the lane's last conversation is kept: give back the pages past `want`.
+        let _ = pool.truncate(slot_idx, want, k.stream())?;
+    }
+    if pool.needs_privatize(slot_idx, keep)? {
         let _ = pool.privatize_past(slot_idx, keep, k.stream())?;
     }
     pool.ensure(slot_idx, want)?;
@@ -582,7 +607,20 @@ fn vmm_prepare_slot_busy(
     let Some(pool) = ctx.vmm_pool else {
         return Ok(());
     };
-    let victims = vmm_compute_victims(pool, ctx.slots.len(), slot_idx, keep, want, busy)?;
+    let want_vmm = crate::nemochonk::model::state::vmm_ensure_rows(want, hw);
+    let victims = match vmm_compute_victims(pool, ctx.slots.len(), slot_idx, keep, want_vmm, busy) {
+        Ok(v) => v,
+        // `ensure` asks for spare rows ahead of time. A running lane whose next rows are mapped can go on.
+        Err(e)
+            if is_pool_full(&e)
+                && keep > 0
+                && pool.mapped_rows(slot_idx) >= want_vmm + NC_MAX_VERIFY
+                && !pool.needs_privatize(slot_idx, keep).unwrap_or(true) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::VmmPrepare {
             slot_idx,
@@ -591,7 +629,6 @@ fn vmm_prepare_slot_busy(
             victims: victims.clone(),
         })?;
     }
-    let want_vmm = crate::nemochonk::model::state::vmm_ensure_rows(want, hw);
     vmm_prepare_local(ctx.k, pool, slot_idx, keep, want_vmm, &victims)
 }
 
@@ -600,9 +637,9 @@ fn vmm_prepare_slot(
     slot_idx: usize,
     keep: usize,
     want: usize,
-    active: &[ActiveReq],
+    _active: &[ActiveReq],
 ) -> Result<()> {
-    let busy: Vec<usize> = active.iter().map(|r| r.slot_idx).collect();
+    let busy = ctx.busy_slots.clone();
     vmm_prepare_slot_busy(ctx, slot_idx, keep, want, &busy)
 }
 
@@ -621,7 +658,12 @@ fn try_vmm_fork_from_active(
     // Only fork from an existing cached prefix entry whose exact GDP state snapshot we hold!
     let mut best_src: Option<(usize, usize, u64)> = None;
     for r in active {
-        if r.slot_idx == dst_slot || r.job.vl_digest != vl_digest || r.full_ctx.len() < 64 {
+        // A lane that has not started (or was refused) still holds its previous conversation.
+        if r.slot_idx == dst_slot
+            || !ctx.busy_slots.contains(&r.slot_idx)
+            || r.job.vl_digest != vl_digest
+            || r.full_ctx.len() < 64
+        {
             continue;
         }
         let raw_lcp = toks
@@ -660,7 +702,7 @@ fn try_vmm_fork_from_active(
     };
     let want = want_rows.max(toks.len());
     let want_vmm = crate::nemochonk::model::state::vmm_ensure_rows(want, hw);
-    let busy: Vec<usize> = active.iter().map(|r| r.slot_idx).collect();
+    let busy = ctx.busy_slots.clone();
     let victims: Vec<usize> = if pool.fork_pages_needed(src_slot, dst_slot, reuse, want_vmm)? > pool.free_pages() {
         (0..ctx.slots.len())
             .filter(|&s| s != dst_slot && s != src_slot && !busy.contains(&s) && pool.mapped_rows(s) > 0)
@@ -668,6 +710,9 @@ fn try_vmm_fork_from_active(
     } else {
         Vec::new()
     };
+    if pool.fork_pages_needed(src_slot, dst_slot, reuse, want_vmm)? > pool.free_pages() + pool.victims_pages_freed(&victims)? {
+        return Ok(0);
+    }
     if let Some(c) = ctx.tp_coord.as_mut() {
         c.broadcast(&TpOp::VmmFork {
             src: src_slot,
@@ -709,8 +754,14 @@ fn try_vmm_fork_from_active(
     Ok(reuse)
 }
 
-fn save_prefix_checkpoint(ctx: &mut WorkerCtx<'_>, slot_idx: usize, toks: &[u32], vl_digest: u64) {
-    save_prefix_checkpoint_ex(ctx, slot_idx, toks, vl_digest, false, None);
+fn save_prefix_checkpoint(
+    ctx: &mut WorkerCtx<'_>,
+    slot_idx: usize,
+    toks: &[u32],
+    vl_digest: u64,
+    must_keep: bool,
+) {
+    save_prefix_checkpoint_ex(ctx, slot_idx, toks, vl_digest, false, None, must_keep);
 }
 
 fn save_prefix_checkpoint_ex(
@@ -720,6 +771,7 @@ fn save_prefix_checkpoint_ex(
     vl_digest: u64,
     include_h: bool,
     first_tok: Option<u32>,
+    must_keep: bool,
 ) {
     if !ctx.prefix_on {
         return;
@@ -736,6 +788,7 @@ fn save_prefix_checkpoint_ex(
         vl_digest,
         include_h,
         first_tok,
+        must_keep,
     );
 }
 
@@ -880,6 +933,10 @@ fn encode_uncached_req_images(ctx: &mut WorkerCtx<'_>, req: &mut ActiveReq, cach
 }
 
 fn init_active_req(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result<ActiveReq> {
+    // The lane belongs to this request now: an unfinished background prefill in it must not go on.
+    if let Some(t) = ctx.tier.turn_pending.get_mut(slot_idx) {
+        *t = None;
+    }
     let vis_emb_host = Vec::new();
     let vis_tok_map = vec![None; job.prompt_ids.len()];
 
@@ -911,7 +968,11 @@ fn init_active_req(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result
     let mut prefix_boundaries = Vec::new();
     for pos in 64..bulk_end {
         let prev = job.prompt_ids[pos - 1];
-        if prev == sp.end_system_prompt || prev == sp.eos || prev == sp.end_tool_results {
+        if prev == sp.end_system_prompt
+            || prev == sp.end_available_tools
+            || prev == sp.eos
+            || prev == sp.end_tool_results
+        {
             prefix_boundaries.push(pos);
         }
     }
@@ -948,7 +1009,7 @@ fn init_active_req(ctx: &mut WorkerCtx<'_>, slot_idx: usize, job: Job) -> Result
         prefill_started: false,
         cur_prefill: 0,
         bulk_end,
-        pending_first_rpc: None,
+        pending_reset: false,
         rng,
         token_counts: HashMap::new(),
         tb,
@@ -1109,6 +1170,12 @@ fn prepare_first_prefill(
             .vmm_pool
             .map_or(true, |pool| pool.mapped_rows(slot_idx) >= 64);
         if mapped_ok {
+            let pool_best = ctx
+                .prefix_pool
+                .lookup_matching(&req.job.prompt_ids[..req.bulk_end], req.bulk_end, |&(_, d, ref ps)| {
+                    d == req.job.vl_digest && ps.kv_dtype == ctx.kv_dtype
+                })
+                .map_or(0, |(_, n)| n);
             if let Some(fr_len) = ctx.tier.try_frontier_replay_live_slot(
                 ctx.k,
                 ctx.model,
@@ -1121,6 +1188,7 @@ fn prepare_first_prefill(
                 &req.job.prompt_ids[..req.bulk_end],
                 req.job.vl_digest,
                 ctx.kv_dtype,
+                pool_best,
             )? {
                 vmm_prepare_slot(ctx, slot_idx, fr_len, p_len, other_active)?;
                 cached = fr_len;
@@ -1154,6 +1222,14 @@ fn prepare_first_prefill(
                         parts.push((e.buf.0, lo, hi));
                         let is_leaf = ei == idx;
                         ctx.slots[slot_idx].restore_snapshot_slice(ctx.k, &e.buf.2, lo, hi, is_leaf)?;
+                        if is_leaf {
+                            // The peers do the same in `RestorePrefix`; the MTP bridge row is built from it.
+                            crate::nemochonk::model::stage::restore_snapshot_h_final(
+                                ctx.k,
+                                &ctx.slots[slot_idx],
+                                &e.buf.2,
+                            )?;
+                        }
                         if let (Some((d, _, dfl)), Some(ref ds)) = (ctx.df2_bundle.as_mut(), e.buf.2.df2.as_ref()) {
                             let dl = d.ensure_slot(dfl, slot_idx, ctx.max_seq_len)?;
                             d.restore_snapshot_slice(ctx.k, dl, ds, lo, hi, is_leaf)?;
@@ -1162,6 +1238,11 @@ fn prepare_first_prefill(
                 } else {
                     let e = ctx.prefix_pool.get(idx).unwrap();
                     ctx.slots[slot_idx].restore_snapshot_slice(ctx.k, &e.buf.2, 0, hit_len, true)?;
+                    crate::nemochonk::model::stage::restore_snapshot_h_final(
+                        ctx.k,
+                        &ctx.slots[slot_idx],
+                        &e.buf.2,
+                    )?;
                     if let (Some((d, _, dfl)), Some(ref ds)) = (ctx.df2_bundle.as_mut(), e.buf.2.df2.as_ref()) {
                         let dl = d.ensure_slot(dfl, slot_idx, ctx.max_seq_len)?;
                         d.restore_snapshot_slice(ctx.k, dl, ds, 0, hit_len, true)?;
@@ -1228,16 +1309,11 @@ fn prepare_first_prefill(
         if ctx.prefix_on && req.bulk_end >= 64 {
             crate::metrics::pfx_pool_miss();
         }
-        let vmm_prep = if let Some(pool) = ctx.vmm_pool {
-            let busy: Vec<usize> = other_active.iter().map(|r| r.slot_idx).collect();
-            let victims = vmm_compute_victims(pool, ctx.slots.len(), slot_idx, 0, p_len, &busy)?;
-            vmm_prepare_local(ctx.k, pool, slot_idx, 0, p_len, &victims)?;
-            Some((0usize, p_len, victims))
-        } else {
-            None
-        };
-        // Defer `Reset` + `VmmPrepare` RPCs into the immediately following `PrefillChunk` (`ST-SERV-004`).
-        req.pending_first_rpc = Some((true, vmm_prep));
+        // Page work must reach the peers in the order the head does it: a deferred eviction can be
+        // overtaken by another lane's prepare, or never be sent when the client hangs up first.
+        vmm_prepare_slot(ctx, slot_idx, 0, p_len, other_active)?;
+        // Defer only the `Reset` into the immediately following `PrefillChunk` (`ST-SERV-004`).
+        req.pending_reset = true;
         ctx.slots[slot_idx].reset(ctx.k)?;
         sync_pen_hist_clear(ctx.k, ctx.sc, slot_idx)?;
         if let Some((d, _, dfl)) = ctx.df2_bundle.as_mut() {
@@ -1273,6 +1349,7 @@ fn prepare_first_prefill(
     encode_uncached_req_images(ctx, req, cached)?;
     let _ = req.job.tx.send(WorkerEvent::Admitted(cached));
     req.prefill_started = true;
+    ctx.busy_slots.push(slot_idx);
     Ok(())
 }
 
@@ -1535,7 +1612,7 @@ fn step_prefill_chunk(
         crate::l2_pin::set_persisting_l2_phase(ctx.dev, false);
         let need_df2_taps = chunk_needs_df2_taps(ctx, req, c1, p_len);
         let df2_commit_p0 = (ctx.df2_bundle.is_some() && need_df2_taps).then_some(c0);
-        let (reset_before, vmm_prepare) = req.pending_first_rpc.take().unwrap_or((false, None));
+        let reset_before = std::mem::take(&mut req.pending_reset);
         if let Some(c) = ctx.tp_coord.as_mut() {
             // `ST-VIS-010`: Rank 0 distributes vision embeddings via RDMA splice in trunk; zero TCP blob.
             c.broadcast(&TpOp::PrefillChunk {
@@ -1546,7 +1623,6 @@ fn step_prefill_chunk(
                 compute_last_logits: false,
                 df2_commit_p0,
                 reset_before,
-                vmm_prepare,
             })?;
         }
         let vis_dev = if !vis_slice.is_empty() {
@@ -1596,7 +1672,16 @@ fn step_prefill_chunk(
         let hit_boundary = tail_hit || coarse_hit || next_bnd == Some(c1);
         if hit_boundary {
             let snap_toks = req.job.prompt_ids[..c1].to_vec();
-            save_prefix_checkpoint(ctx, slot_idx, &snap_toks, req.job.vl_digest);
+            let end_inst = ctx.tok.special_ids.end_inst;
+            let user_end = req.job.prompt_ids.iter().rposition(|&t| t == end_inst).map_or(0, |p| p + 1);
+            ctx.tier.last_user_end = user_end;
+            // The ends of the system prompt and of the tool list are always kept: other conversations share them.
+            let shared_end = req.prefix_boundaries.first() == Some(&c1)
+                || req.job.prompt_ids[c1 - 1] == ctx.tok.special_ids.end_available_tools;
+            ctx.tier.link_step = if shared_end { 0 } else { super::tier_pool::link_step(req.bulk_end) };
+            // The next turn starts at one of these two; a grid point or a boundary in between is only a fallback.
+            let must_keep = tail_hit || c1 == user_end || c1 + 1 == user_end;
+            save_prefix_checkpoint(ctx, slot_idx, &snap_toks, req.job.vl_digest, must_keep);
         }
         return Ok(None);
     }
@@ -1662,7 +1747,7 @@ fn step_prefill_chunk(
         let vis_slice = vis_emb.as_deref().unwrap_or(&[]);
         crate::l2_pin::set_persisting_l2_phase(ctx.dev, false);
         let df2_commit_p0 = ctx.df2_bundle.is_some().then_some(c0);
-        let (reset_before, vmm_prepare) = req.pending_first_rpc.take().unwrap_or((false, None));
+        let reset_before = std::mem::take(&mut req.pending_reset);
         if let Some(c) = ctx.tp_coord.as_mut() {
             c.broadcast(&TpOp::PrefillChunk {
                 slot_idx,
@@ -1672,7 +1757,6 @@ fn step_prefill_chunk(
                 compute_last_logits: true,
                 df2_commit_p0,
                 reset_before,
-                vmm_prepare,
             })?;
         }
         let vis_dev = if !vis_slice.is_empty() {
@@ -1768,7 +1852,7 @@ fn step_prefill_chunk(
             && req.schema_tr.is_none()
             && req.job.logprobs.is_none())
         .then_some(raw_first);
-        save_prefix_checkpoint_ex(ctx, slot_idx, &req.job.prompt_ids, req.job.vl_digest, true, greedy_clean);
+        save_prefix_checkpoint_ex(ctx, slot_idx, &req.job.prompt_ids, req.job.vl_digest, true, greedy_clean, true);
     }
     if has_penalties(&req.job.sample) {
         let up = vec![(slot_idx, vec![tok_out])];
@@ -5631,7 +5715,7 @@ fn try_step_packed_prefills(
         let (left, rest) = active.split_at_mut(i);
         let (req, _) = rest.split_first_mut().unwrap();
         if let Err(e) = prepare_first_prefill(ctx, req, left) {
-            if crate::server::sticky_cuda_error(&e) || ctx.tp_coord.is_some() {
+            if crate::server::sticky_cuda_error(&e) || (ctx.tp_coord.is_some() && !is_pool_full(&e)) {
                 return Err(e);
             }
             errored.push((i, format!("{e:#}")));
@@ -5698,19 +5782,9 @@ fn try_step_packed_prefills(
 
     for &(i, _, _) in &packed_sel {
         let slot_idx = active[i].slot_idx;
-        if let Some((reset_before, vmm_prepare)) = active[i].pending_first_rpc.take() {
+        if std::mem::take(&mut active[i].pending_reset) {
             if let Some(c) = ctx.tp_coord.as_mut() {
-                if reset_before {
-                    c.broadcast(&TpOp::Reset { slot_idx })?;
-                }
-                if let Some((keep, want, victims)) = vmm_prepare {
-                    c.broadcast(&TpOp::VmmPrepare {
-                        slot_idx,
-                        keep,
-                        want,
-                        victims,
-                    })?;
-                }
+                c.broadcast(&TpOp::Reset { slot_idx })?;
             }
         }
     }
@@ -5868,7 +5942,7 @@ fn try_step_packed_prefills(
                     && !has_penalties(&active[i].job.sample)
                     && active[i].job.logprobs.is_none())
                 .then_some(ft);
-                save_prefix_checkpoint_ex(ctx, sidx, &toks, vl, true, greedy_clean);
+                save_prefix_checkpoint_ex(ctx, sidx, &toks, vl, true, greedy_clean, true);
             }
         }
     }
@@ -6113,10 +6187,15 @@ pub(super) fn run_continuous_scheduler(
         let mut finished: Vec<(usize, EndReason)> = Vec::new();
         let mut errored: Vec<(usize, String)> = Vec::new();
         let mut fatal_err: Option<anyhow::Error> = None;
+        // A lane whose client hung up is never stepped again: its pages may go to others right away.
+        ctx.busy_slots = active
+            .iter()
+            .filter(|r| r.prefill_started && !r.job.tx.is_closed())
+            .map(|r| r.slot_idx)
+            .collect();
         if let Err(e) = try_step_packed_prefills(ctx, &mut active, &mut finished, &mut errored) {
             fatal_err = Some(e);
         }
-        let busy_slots: Vec<usize> = active.iter().map(|r| r.slot_idx).collect();
         let mut decode_idxs: Vec<usize> = Vec::new();
 
         for i in 0..active.len() {
@@ -6150,7 +6229,7 @@ pub(super) fn run_continuous_scheduler(
                 Ok(Some(er)) => finished.push((i, er)),
                 Ok(None) => {}
                 Err(e) => {
-                    if crate::server::sticky_cuda_error(&e) || ctx.tp_coord.is_some() {
+                    if crate::server::sticky_cuda_error(&e) || (ctx.tp_coord.is_some() && !is_pool_full(&e)) {
                         fatal_err = Some(e);
                         break;
                     }
@@ -6160,6 +6239,27 @@ pub(super) fn run_continuous_scheduler(
             let _ = crate::thermal::pace_pass(false, || ctx.k.sync());
         }
 
+        // Take the pages of a batched step before any draft is sent: a lane that gets none ends alone.
+        if let (Some(pool), true) = (ctx.vmm_pool, fatal_err.is_none() && decode_idxs.len() >= 2) {
+            for i in std::mem::take(&mut decode_idxs) {
+                let s = active[i].slot_idx;
+                let pos = ctx.slots[s].seq_len;
+                let want = pos + NC_MAX_VERIFY;
+                if fatal_err.is_some() || pos == 0 || pool.extent_rows(want) <= pool.mapped_rows(s) {
+                    decode_idxs.push(i);
+                    continue;
+                }
+                match vmm_prepare_slot(ctx, s, pos, want, &[]) {
+                    Ok(()) => decode_idxs.push(i),
+                    Err(e) if is_pool_full(&e) => {
+                        finished.push((i, EndReason::Length));
+                        ctx.busy_slots.retain(|&b| b != s);
+                    }
+                    Err(e) => fatal_err = Some(e),
+                }
+            }
+        }
+
         if fatal_err.is_none() && decode_idxs.len() == 1 {
             let i = decode_idxs[0];
             let (left, rest) = active.split_at_mut(i);
@@ -6167,6 +6267,7 @@ pub(super) fn run_continuous_scheduler(
             match step_decode_req(ctx, req, left) {
                 Ok(Some(er)) => finished.push((i, er)),
                 Ok(None) => {}
+                Err(e) if is_pool_full(&e) => finished.push((i, EndReason::Length)),
                 Err(e) => {
                     if crate::server::sticky_cuda_error(&e) || ctx.tp_coord.is_some() {
                         fatal_err = Some(e);
@@ -6177,8 +6278,9 @@ pub(super) fn run_continuous_scheduler(
             }
             let _ = crate::thermal::pace_pass(false, || ctx.k.sync());
         } else if fatal_err.is_none() && decode_idxs.len() >= 2 {
+            let busy_slots = ctx.busy_slots.clone();
             if let Err(e) = step_decode_batched(ctx, &mut active, &decode_idxs, &busy_slots, &mut finished, &mut errored) {
-                if crate::server::sticky_cuda_error(&e) || ctx.tp_coord.is_some() {
+                if crate::server::sticky_cuda_error(&e) || (ctx.tp_coord.is_some() && !is_pool_full(&e)) {
                     fatal_err = Some(e);
                 } else {
                     let msg = format!("{e:#}");
@@ -6246,7 +6348,8 @@ pub(super) fn run_continuous_scheduler(
             ctx.tier.record_release(
                 req.slot_idx,
                 normal_fin,
-                &req.full_ctx,
+                // A lane that never started still holds the rows of its previous conversation.
+                if req.prefill_started { &req.full_ctx } else { &[] },
                 req.job.vl_digest,
                 ctx.kv_dtype,
             );
@@ -6256,6 +6359,16 @@ pub(super) fn run_continuous_scheduler(
                 if !keep_live_kv {
                     let _ = ctx.k.sync();
                     let _ = pool.truncate(req.slot_idx, 0, ctx.k.stream());
+                    // The peers hold the same pages for this lane: without this they keep them, the head counts
+                    // them as free, picks no victims, and a later prompt ends the peer with "pool exhausted".
+                    if let Some(c) = ctx.tp_coord.as_mut() {
+                        let _ = c.broadcast(&TpOp::VmmPrepare {
+                            slot_idx: req.slot_idx,
+                            keep: 0,
+                            want: 0,
+                            victims: vec![req.slot_idx],
+                        });
+                    }
                 }
             }
             free_slots.push_back(req.slot_idx);
@@ -6270,6 +6383,31 @@ pub(super) fn run_continuous_scheduler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt that replaces everything in its lane fits when the lane's own pages and an idle lane's make
+    /// the room, also where the two lanes share pages.
+    #[test]
+    fn vmm_victims_count_pages_shared_with_an_idle_lane_gpu() {
+        use crate::kv_vmm::{planes::PlanePool, Mode, PAGE};
+        let dev = CudaDevice::new(0).expect("cuda dev 0");
+        dev.bind_to_thread().unwrap();
+        // 4,096 rows are one page; 8 pages in all. An extent has 1,024 spare rows.
+        let mut pool = PlanePool::new(dev.clone(), Mode::Lazy, Some(8 * PAGE), 2, 32_768, 0).unwrap();
+        let _base = pool.reserve_slab_linear(1, 32_768, 512, 1, false).unwrap();
+        pool.seal_and_map_floor().unwrap();
+        let null_stream: cudarc::driver::sys::CUstream = std::ptr::null_mut();
+        pool.ensure(0, 15_000).unwrap();
+        pool.alias_fork(0, 1, 16_384, null_stream).unwrap();
+        pool.ensure(1, 19_000).unwrap();
+        assert_eq!((pool.free_pages(), pool.shared_mappings()), (3, 4));
+        assert!(vmm_compute_victims(&pool, 2, 1, 0, 31_000, &[0, 1]).is_err(), "lane 0 is busy");
+        let victims = vmm_compute_victims(&pool, 2, 1, 0, 27_000, &[1]).unwrap();
+        for &v in &victims {
+            pool.truncate(v, 0, null_stream).unwrap();
+        }
+        pool.ensure(1, 27_000).unwrap();
+        assert_eq!(pool.free_pages(), 1);
+    }
 
     #[test]
     fn pfxpool2_five_level_chain_restores_ascending_with_leaf_only_gdp() {

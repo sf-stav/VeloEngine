@@ -4,6 +4,7 @@
 //! `512`-Grid Checkpoints (`ST-KV-026`/`ST-PF-013`), and Packed Multi-Prompt Prefill Coalescing.
 
 use super::hash_prefix_tokens;
+use super::sched::{is_pool_full, vmm_compute_victims, vmm_prepare_local};
 use crate::host_kv_stage::resolve_host_prefix_pool_bytes;
 use crate::kv_spill::{NVME_READ_BPS, PREFILL_TPS};
 use crate::moe_tier::slab::PinnedHostBuf;
@@ -57,6 +58,10 @@ pub struct TurnCompactJob {
 }
 
 pub struct TierMgr {
+    /// End of the last user message in the prompt that is being read (token count).
+    pub last_user_end: usize,
+    /// New tokens a checkpoint inside a prompt has to bring (`link_step`), set next to `last_user_end`.
+    pub link_step: usize,
     pub host_pool: Pool<(u64, u64, HostSnapMeta, Arc<PinnedHostBuf>)>,
     pub stager: Option<NcStageCtx>,
     pub spill: Option<SpillTier>,
@@ -169,6 +174,8 @@ impl TierMgr {
         }
 
         Self {
+            last_user_end: 0,
+            link_step: 0,
             host_pool: Pool::new(host_cap),
             stager: None,
             spill,
@@ -415,7 +422,8 @@ impl TierMgr {
     }
 
     /// Estimate snapshot byte size, evict pressure & displaced entries *before* allocation, guard
-    /// UMA/VRAM headroom on head + every TP worker, and insert atomically.
+    /// UMA/VRAM headroom on head + every TP worker, and insert atomically. `must_keep`: a later turn starts
+    /// exactly here, so the snapshot is made even when a slightly shorter one exists.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_prefix_snapshot(
         &mut self,
@@ -430,6 +438,7 @@ impl TierMgr {
         vl_digest: u64,
         include_h: bool,
         first_tok: Option<u32>,
+        must_keep: bool,
     ) {
         if !prefix_pool.on()
             || toks.len() < 64
@@ -448,9 +457,11 @@ impl TierMgr {
             return;
         }
         let t0 = Instant::now();
-        let key = hash_prefix_tokens(toks) ^ vl_digest;
+        // With and without the final hidden row are two entries: they need two keys, or the peers keep one copy.
+        let key = hash_prefix_tokens(toks) ^ vl_digest ^ if include_h { 0x9E37_79B9_7F4A_7C15 } else { 0 };
         let find_parent = |pool: &Pool<(u64, u64, NemoChonkKvSnapshot)>| -> Option<(u64, usize)> {
-            pool.best_parent_by_prefix(toks, PFXPOOL2_MAX_DEPTH, |&(_, dig, ref ps)| {
+            // One level more for the end-of-prompt entry: one row on top of the entry at `p_len - 1`, not a second full copy.
+            pool.best_parent_by_prefix(toks, PFXPOOL2_MAX_DEPTH + usize::from(include_h), |&(_, dig, ref ps)| {
                 dig == vl_digest && ps.kv_dtype == kvd
             })
             .and_then(|(pi, plen)| (plen >= 64 && plen < toks.len()).then(|| (pool.get(pi).unwrap().id, plen)))
@@ -470,6 +481,107 @@ impl TierMgr {
                     .unwrap_or(0)
         };
         let mut est_bytes = est_for(row_start);
+        if est_for(0) > prefix_pool.cap_bytes() {
+            // Can never fit: do not evict or age the other entries for it.
+            crate::metrics::pfx_pool_refused();
+            return;
+        }
+        // Past the depth limit every grid entry holds all rows from the same parent on, nearly a full copy.
+        // Keep the newest one that fits, and the one at the end of the last user message: the next user turn
+        // starts there when the template drops the thinking of the steps in between.
+        let at_limit = keep_parent
+            .and_then(|pid| prefix_pool.index_of(pid))
+            .and_then(|i| prefix_pool.get(i))
+            .is_some_and(|p| p.depth + 1 >= PFXPOOL2_MAX_DEPTH);
+        // The chain has few levels. Spread them over the whole prompt: links close together at its start would leave
+        // one full copy per later checkpoint, and nothing between the start and the end to come back to.
+        if !include_h && !must_keep && !at_limit && toks.len() - row_start < self.link_step {
+            crate::metrics::pfx_pool_skip();
+            return;
+        }
+        if !include_h && at_limit {
+            let user_end = self.last_user_end;
+            let pool: &Pool<(u64, u64, NemoChonkKvSnapshot)> = prefix_pool;
+            let all = || (0..pool.len()).filter_map(move |i| pool.get(i));
+            // The full copies this conversation has now: every prefix of it beyond the shared parent.
+            let own: Vec<usize> = (0..pool.len())
+                .filter(|&i| {
+                    pool.get(i).is_some_and(|e| {
+                        let n = e.toks.len();
+                        n > row_start
+                            && n < toks.len()
+                            && e.buf.1 == vl_digest
+                            && e.buf.2.kv_dtype == kvd
+                            && toks[..n] == e.toks[..]
+                    })
+                })
+                .collect();
+            let have = own.iter().filter_map(|&i| pool.get(i)).map(|e| e.toks.len()).max();
+            if !must_keep && have.is_some_and(|n| toks.len() - n < full_copy_step(toks.len())) {
+                crate::metrics::pfx_pool_skip();
+                return;
+            }
+            let mut old: Vec<u64> = own
+                .iter()
+                .filter_map(|&i| pool.get(i))
+                .filter(|e| {
+                    let n = e.toks.len();
+                    e.parent == keep_parent
+                        && n != user_end
+                        && n + 1 != user_end
+                        && !all().any(|c| c.parent == Some(e.id) && c.toks.len() == user_end)
+                })
+                .map(|e| e.id)
+                .collect();
+            // The newest copy from before the last user message is where an edited last message starts again.
+            // It stays while that leaves a quarter of the pool free.
+            let before_user = old
+                .iter()
+                .filter_map(|&id| pool.index_of(id).and_then(|i| pool.get(i)))
+                .filter(|e| e.toks.len() < user_end)
+                .max_by_key(|e| e.toks.len())
+                .map(|e| e.id);
+            if let Some(spare) = before_user {
+                let rest: Vec<u64> = old.iter().copied().filter(|&id| id != spare).collect();
+                let after = pool.bytes_without(&rest).saturating_add(est_bytes);
+                // as `reclaim_prefix_headroom` asks below, or keeping it would push another conversation out
+                let room = est_bytes.saturating_add(2 << 30);
+                let roomy = crate::prefix_pool::uma_pressure_deficit_live_with_extra(room) == 0
+                    && crate::prefix_pool::discrete_vram_pressure_deficit_live(room) == 0;
+                if roomy && after <= pool.cap_bytes() / 4 * 3 {
+                    old = rest;
+                }
+            }
+            // Decide before anything is removed: the next turn needs the last copy that fitted.
+            if !prefix_pool.would_fit(est_bytes, toks.len(), keep_parent, &old) {
+                // This refuses too and only charges the rent, which must not fall on our own copies.
+                let _ = prefix_pool.make_room_keeping(est_bytes, toks.len(), keep_parent);
+                for &i in &own {
+                    prefix_pool.touch(i);
+                }
+                crate::metrics::pfx_pool_refused();
+                return;
+            }
+            let shared: u64 = keep_parent
+                .and_then(|pid| prefix_pool.index_of(pid))
+                .map_or(Vec::new(), |i| prefix_pool.chain(i))
+                .into_iter()
+                .filter_map(|id| prefix_pool.index_of(id).and_then(|i| prefix_pool.get(i)).map(|e| e.bytes))
+                .sum();
+            if copy_memory_short(dev, est_bytes, prefix_pool.bytes().saturating_sub(shared)) {
+                crate::metrics::pfx_pool_refused();
+                return;
+            }
+            let mut gone = Vec::new();
+            for id in old {
+                gone.extend(prefix_pool.remove_id(id));
+            }
+            if !gone.is_empty() {
+                let _ = k.sync();
+                self.handle_tier1_evictions(dev, k, tp_coord, gone);
+                crate::uma_mem::trim(dev);
+            }
+        }
 
         self.reclaim_prefix_headroom(dev, k, prefix_pool, tp_coord, est_bytes.max(2u64 << 30));
         if keep_parent.is_some_and(|pid| prefix_pool.index_of(pid).is_none()) {
@@ -497,30 +609,17 @@ impl TierMgr {
             crate::uma_mem::trim(dev);
         }
 
-        let floor_target = crate::prefix_pool::uma_effective_floor_bytes_for_margin(3u64 << 30);
-        if crate::memwatch::is_integrated_uma() && floor_target > 0 {
-            let need = floor_target.saturating_add(est_bytes);
-            if crate::memwatch::mem_available_bytes().is_some_and(|av| av < need) {
-                crate::uma_mem::trim(dev);
-                if crate::memwatch::mem_available_bytes().is_some_and(|av2| av2 < need) {
-                    crate::metrics::pfx_pool_refused();
-                    if n_ev > 0 {
-                        crate::metrics::pfx_pool_evict(n_ev);
-                        crate::metrics::pfx_pool_state(
-                            prefix_pool.cap_bytes(),
-                            prefix_pool.bytes(),
-                            prefix_pool.len() as u64,
-                        );
-                    }
-                    return;
-                }
+        if copy_memory_short(dev, est_bytes, 0) {
+            crate::metrics::pfx_pool_refused();
+            if n_ev > 0 {
+                crate::metrics::pfx_pool_evict(n_ev);
+                crate::metrics::pfx_pool_state(
+                    prefix_pool.cap_bytes(),
+                    prefix_pool.bytes(),
+                    prefix_pool.len() as u64,
+                );
             }
-        } else if !crate::memwatch::is_integrated_uma() {
-            let need_vram = est_bytes.saturating_add(512u64 << 20);
-            if crate::memwatch::device_available_bytes().is_some_and(|vf| vf < need_vram) {
-                crate::metrics::pfx_pool_refused();
-                return;
-            }
+            return;
         }
 
         let mut snap = match slots[slot_idx].save_snapshot_from(dev, k, row_start) {
@@ -783,6 +882,7 @@ impl TierMgr {
         prompt: &[u32],
         vl_digest: u64,
         kv_dtype: NemoChonkKvDtype,
+        min_len: usize,
     ) -> Result<Option<usize>> {
         if slot_idx >= self.slot_tokens.len() {
             return Ok(None);
@@ -791,19 +891,20 @@ impl TierMgr {
             return Ok(None);
         }
         let held = &self.slot_tokens[slot_idx];
-        let max_lcp = held.len().min(prompt.len().saturating_sub(1));
+        // `held` ends with the last sampled token, which never ran through the model.
+        let max_lcp = held.len().min(prompt.len().saturating_sub(1)).min(slots[slot_idx].seq_len);
         let lcp = held[..max_lcp]
             .iter()
             .zip(prompt[..max_lcp].iter())
             .take_while(|(a, b)| a == b)
             .count();
-        if lcp < 64 {
+        if lcp < 64 || lcp < min_len {
             return Ok(None);
         }
         if vmm_pool.is_some_and(|pool| pool.mapped_rows(slot_idx) < lcp) {
             return Ok(None);
         }
-        if lcp == slots[slot_idx].seq_len && slots[slot_idx].seq_len == held.len() {
+        if lcp == slots[slot_idx].seq_len {
             if let Some((d, _, dfl)) = df2_bundle.as_mut() {
                 if dfl.get(slot_idx).and_then(|o| o.as_ref()).is_some_and(|dl| dl.pos == lcp) {
                     return Ok(Some(lcp));
@@ -924,28 +1025,55 @@ impl TierMgr {
                 self.turn_pending[sl] = Some(tj);
                 continue;
             }
+            // Other lanes may have taken this lane's pages since its last chunk.
+            if tj.started && vmm_pool.is_some_and(|p| p.mapped_rows(sl) < tj.hint.len()) {
+                continue;
+            }
             if !tj.started {
                 if tj.base == 0 || slots[sl].seq_len < tj.base {
                     continue;
                 }
                 if let Some((_ei, n)) = prefix_pool.lookup_matching(&tj.hint, tj.base, |&(_, vd, _)| vd == 0) {
                     if let Some(snap_key) = prefix_pool.get(_ei).map(|e| e.buf.0) {
+                        // A linked entry holds only its own rows, and the lane's may be gone or from another
+                        // conversation: take every row from the chain, ancestors first.
+                        let Some(mut rows) = prefix_pool.row_parts(_ei, n) else { continue };
+                        rows.reverse();
+                        let parts: Vec<(u64, usize, usize)> =
+                            rows.iter().map(|&(ei, lo, hi)| (prefix_pool.get(ei).unwrap().buf.0, lo, hi)).collect();
                         if let Some(pool) = vmm_pool {
-                            let hw = slots[sl].helix_world;
-                            pool.ensure(sl, vmm_ensure_rows(tj.hint.len(), hw))?;
+                            let want = vmm_ensure_rows(tj.hint.len(), slots[sl].helix_world);
+                            let victims = match vmm_compute_victims(pool, slots.len(), sl, 0, want, busy_slots) {
+                                Ok(v) => v,
+                                Err(e) if is_pool_full(&e) => continue,
+                                Err(e) => return Err(e),
+                            };
+                            if let Some(c) = tp_coord.as_mut() {
+                                c.broadcast(&TpOp::VmmPrepare {
+                                    slot_idx: sl,
+                                    keep: 0,
+                                    want: tj.hint.len(),
+                                    victims: victims.clone(),
+                                })?;
+                            }
+                            vmm_prepare_local(k, pool, sl, 0, want, &victims)?;
                         }
+                        // What the lane held is overwritten from here on. `record_release` names the new tokens at the end.
+                        self.slot_tokens[sl].clear();
                         if let Some(c) = tp_coord.as_mut() {
                             c.broadcast(&TpOp::RestorePrefix {
                                 slot_idx: sl,
                                 key: snap_key,
-                                parts: Vec::new(),
+                                parts,
                             })?;
                         }
-                        if let Some(e) = prefix_pool.get(_ei) {
-                            slots[sl].restore_snapshot_slice(k, &e.buf.2, 0, n, true)?;
+                        for (ei, lo, hi) in rows {
+                            let e = prefix_pool.get(ei).unwrap();
+                            let leaf = ei == _ei;
+                            slots[sl].restore_snapshot_slice(k, &e.buf.2, lo, hi, leaf)?;
                             if let (Some((d, _, dfl)), Some(ref ds)) = (df2_bundle.as_mut(), e.buf.2.df2.as_ref()) {
                                 let dl = d.ensure_slot(dfl, sl, slots[sl].max_seq)?;
-                                d.restore_snapshot_slice(k, dl, ds, 0, n, true)?;
+                                d.restore_snapshot_slice(k, dl, ds, lo, hi, leaf)?;
                             }
                         }
                         tj.pos = n;
@@ -973,7 +1101,6 @@ impl TierMgr {
                         compute_last_logits: false,
                         df2_commit_p0: df2_p0,
                         reset_before: false,
-                        vmm_prepare: None,
                     })?;
                 }
                 if let Some((d, dw, dfl)) = df2_bundle.as_mut() {
@@ -1028,6 +1155,7 @@ impl TierMgr {
                         0,
                         false,
                         None,
+                        true,
                     );
                     crate::turn_resume::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
@@ -1093,6 +1221,38 @@ impl TierMgr {
             }
         }
     }
+}
+
+/// New tokens a checkpoint inside a prompt of `prompt` tokens has to bring. Five links cover the prompt, which leaves
+/// levels for its end, for the end of the last user message and for the next turn.
+pub(super) fn link_step(prompt: usize) -> usize {
+    (prompt / 6).max(1024)
+}
+
+/// How many new tokens a full copy of `toks` tokens has to bring before it is worth making. A copy on every
+/// 4096-token grid point would move the whole conversation again for each chunk of a long prompt.
+fn full_copy_step(toks: usize) -> usize {
+    (toks / 16).max(32_768)
+}
+
+/// Is memory too short for a snapshot of `bytes`, even after `freed` bytes of pool entries are given back?
+fn copy_memory_short(dev: &Arc<CudaDevice>, bytes: u64, freed: u64) -> bool {
+    let short = || {
+        if crate::memwatch::is_integrated_uma() {
+            let floor = crate::prefix_pool::uma_effective_floor_bytes_for_margin(3u64 << 30);
+            floor > 0
+                && crate::memwatch::mem_available_bytes()
+                    .is_some_and(|av| av.saturating_add(freed) < floor.saturating_add(bytes))
+        } else {
+            crate::memwatch::device_available_bytes()
+                .is_some_and(|vf| vf.saturating_add(freed) < bytes.saturating_add(512u64 << 20))
+        }
+    };
+    if !short() {
+        return false;
+    }
+    crate::uma_mem::trim(dev);
+    short()
 }
 
 /// Grid checkpoints (`512`, `1024`, ...) and coarse `4096`-token milestones crossed by `[prev..end)`.
@@ -1207,5 +1367,37 @@ mod tests {
         assert!(collect_grid_marks(0, 511).is_empty());
         assert_eq!(collect_grid_marks(0, 512), vec![512]);
         assert_eq!(collect_grid_marks(512, 1600), vec![1024, 1536]);
+    }
+
+    #[test]
+    fn the_links_of_a_long_prompt_cover_all_of_it() {
+        for prompt in [3_000usize, 30_000, 218_000, 438_000, 1_000_000] {
+            let (mut links, mut last, mut gap) = (0usize, 0usize, 0usize);
+            for at in (0..prompt).step_by(4095).skip(1) {
+                if at - last >= link_step(prompt) {
+                    links += 1;
+                    gap = gap.max(at - last);
+                    last = at;
+                }
+            }
+            gap = gap.max(prompt - last);
+            assert!(links + 2 < PFXPOOL2_MAX_DEPTH, "{prompt}: {links} links");
+            assert!(gap <= prompt / 3 + 4095, "{prompt}: a gap of {gap}");
+        }
+    }
+
+    #[test]
+    fn a_long_prompt_makes_few_full_copies() {
+        assert_eq!(full_copy_step(40_000), 32_768);
+        assert_eq!(full_copy_step(1_048_576), 65_536);
+        // 900K tokens read in 4095-token chunks, the first full copy at 36K
+        let (mut have, mut copies) = (36_000usize, 1usize);
+        for at in (have..900_000).step_by(4095) {
+            if at - have >= full_copy_step(at) {
+                copies += 1;
+                have = at;
+            }
+        }
+        assert!((15..=30).contains(&copies), "{copies} copies");
     }
 }

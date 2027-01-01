@@ -753,6 +753,12 @@ impl PlanePool {
         Ok(unmapped.saturating_add(shared_w.min(shared_e)))
     }
 
+    /// Pages a lane with `rows` rows maps when it starts from nothing.
+    pub fn extent_pages(&self, slot: usize, rows: usize) -> Result<usize> {
+        ensure!(slot < self.slots, "kv-vmm: slot {slot} >= {}", self.slots);
+        Ok(union_page_count(&self.extent_ranges(slot, self.extent_rows(rows))))
+    }
+
     /// Read-only dry-run: exact net new physical pages required for an active-lane fork `src -> dst`.
     pub fn fork_pages_needed(&self, src: usize, dst: usize, reuse: usize, rows: usize) -> Result<usize> {
         ensure!(src < self.slots && dst < self.slots && src != dst, "kv-vmm: invalid fork {src} -> {dst}");

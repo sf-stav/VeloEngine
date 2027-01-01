@@ -404,10 +404,14 @@ fn apply_vmm_prepare(
     for &v in victims {
         let _ = pool.truncate(v, 0, k.stream())?;
     }
-    if keep > 0 && pool.needs_privatize(slot_idx, keep)? {
+    let want = crate::nemochonk::model::state::vmm_ensure_rows(want, helix_world);
+    if keep == 0 {
+        let _ = pool.truncate(slot_idx, want, k.stream())?;
+    }
+    if pool.needs_privatize(slot_idx, keep)? {
         let _ = pool.privatize_past(slot_idx, keep, k.stream())?;
     }
-    pool.ensure(slot_idx, crate::nemochonk::model::state::vmm_ensure_rows(want, helix_world))?;
+    pool.ensure(slot_idx, want)?;
     Ok(())
 }
 
@@ -606,12 +610,7 @@ fn node_loop(
                 compute_last_logits,
                 df2_commit_p0,
                 reset_before,
-                vmm_prepare,
             } => {
-                if let Some((keep, want, victims)) = vmm_prepare {
-                    let hw = slots.first().map_or(1, |s| s.helix_world);
-                    apply_vmm_prepare(k, vmm_pool, slot_idx, keep, want, hw, &victims)?;
-                }
                 if reset_before {
                     apply_slot_reset(k, slots, sc, df2_bundle, slot_idx, max_seq_len)?;
                 }
@@ -1602,9 +1601,7 @@ fn node_loop(
                         d.update_nonlocal_dsa_from_sc(k, dw, dfl, dp(&sc.dsa_topk_idx), model.cfg.dsa.topk, &nl_up)?;
                     }
                 }
-                for it in &items {
-                    slots[it.slot_idx].frontier_after_commit(dev, k)?;
-                }
+                // No replay checkpoint here: the head saves none in a batched round, and both must hold the same.
             }
             TpOp::EnsureFrontier { slot_idx } => {
                 if let Some(st) = slots.get_mut(slot_idx) {
@@ -1623,7 +1620,10 @@ fn node_loop(
                 ext_base_pos,
             } => {
                 if let Some(st) = slots.get_mut(slot_idx) {
-                    let _ = stage::frontier_replay_gdp(k, model, st, sc, target_pos, ext_base_pos)?;
+                    anyhow::ensure!(
+                        stage::frontier_replay_gdp(k, model, st, sc, target_pos, ext_base_pos)?.is_some(),
+                        "nemochonk peer cannot replay slot {slot_idx} to {target_pos}: checkpoints differ from the head"
+                    );
                     k.sync()?;
                 }
             }

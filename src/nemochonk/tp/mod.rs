@@ -77,9 +77,6 @@ pub enum TpOp {
         /// Coalesced `Reset` before prefill (`ST-SERV-004`: saves 1 TCP RPC round-trip on miss).
         #[serde(default)]
         reset_before: bool,
-        /// Coalesced `VmmPrepare { keep, want, victims }` before prefill (`ST-SERV-004`).
-        #[serde(default)]
-        vmm_prepare: Option<(usize, usize, Vec<usize>)>,
     },
     DecodeOrVerify {
         slot_idx: usize,
