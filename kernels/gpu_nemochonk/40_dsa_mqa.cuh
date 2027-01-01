@@ -5578,8 +5578,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void nemochonk_dsa_mqa_tc_split_
                 if (pos >= 0) {
                     const uint8_t* kvc = (s_kv_src[j] == 0u) ? kv0 : kv1;
                     const uint8_t* kv_row = kvc + (size_t)pos * NC_KV_STRIDE_FP8;
-                    const int sb = d8 >> 3;
-                    const float ks = s_kv_sc[j][sb], vs = s_kv_sc[j][2 + (sb & 1)];
+                    // One scale per 128 dims (K0, K1, V0, V1); `d8` covers 8 dims, so the half is `d8 >> 4`.
+                    const int half = d8 >> 4;
+                    const float ks = s_kv_sc[j][half], vs = s_kv_sc[j][2 + half];
                     auto dq = [&](const uint8_t* p, float sc, uint16_t* dst) {
                         const uint2 p8 = *reinterpret_cast<const uint2*>(p + d8 * 8);
                         const uint32_t words[2] = { p8.x, p8.y };
