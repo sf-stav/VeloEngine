@@ -1058,7 +1058,11 @@ async fn chat_completions(
             let _ = sse_tx.send(Ok(format!("data: {role_chunk_str}\n\n"))).await;
 
             let sp = tok.special_ids;
-            while let Some(ev) = rx.recv().await {
+            loop {
+                // A client that hangs up while nothing is being sent (prompt reading, held-back text) is seen
+                // here, not at the next chunk: dropping `rx` frees the lane on both ranks.
+                let ev = tokio::select! { ev = rx.recv() => ev, _ = sse_tx.closed() => return };
+                let Some(ev) = ev else { break };
                 match ev {
                     WorkerEvent::Admitted(c) => {
                         cached_toks = c;
@@ -1756,7 +1760,11 @@ async fn text_completions(State(a): State<Arc<AppState>>, body: String) -> Respo
                     }
                 }
             }
-            while let Some(ev) = rx.recv().await {
+            loop {
+                // A client that hangs up while nothing is being sent (prompt reading, held-back text) is seen
+                // here, not at the next chunk: dropping `rx` frees the lane on both ranks.
+                let ev = tokio::select! { ev = rx.recv() => ev, _ = sse_tx.closed() => return };
+                let Some(ev) = ev else { break };
                 match ev {
                     WorkerEvent::Admitted(c) => {
                         cached_toks = c;
