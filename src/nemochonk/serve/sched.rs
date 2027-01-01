@@ -1843,7 +1843,9 @@ fn spec_budget_for_req(ctx: &WorkerCtx<'_>, req: &ActiveReq) -> (usize, bool) {
             && !req.reprobe.confirm_pending
             && !req.seed_plain_probe);
     let can_spec = max_room >= 1
-        && req.schema_tr.as_ref().map_or(true, |st| !st.is_masking())
+        // A schema lane that is not armed yet (still inside [THINK]) must not speculate either:
+        // drafts and the bonus token after [/THINK] would be verified without the mask.
+        && req.schema_tr.is_none()
         && reprobe_ok;
     (max_room, can_spec)
 }
@@ -3966,8 +3968,11 @@ fn step_decode_batched(
             || (req.reprobe.phase != crate::mtp_reprobe::Phase::Off
                 && !req.reprobe.confirm_pending
                 && !req.seed_plain_probe);
+        // Armed schema lanes get masked rows; before arming nothing masks a draft that crosses [/THINK].
+        let schema_ok = req.schema_tr.as_ref().map_or(true, |st| st.is_armed());
         let ok = do_spec
             && room >= 1
+            && schema_ok
             && reprobe_ok;
         max_rooms.push(room);
         lane_can_spec.push(ok);
