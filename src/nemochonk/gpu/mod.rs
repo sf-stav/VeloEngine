@@ -10296,6 +10296,66 @@ mod tests {
         assert!(bcos > 0.999, "batched TC split cos={bcos:.6}");
     }
 
+    /// The two-query union kernel (TP >= 2, draft checks past `topk`) against the scalar reference in all 4 KV modes.
+    /// K0, K1, V0 and V1 differ in size, so a scale taken from the wrong 128-dim group shows.
+    #[test]
+    fn nemochonk_dsa_union_g2_kv_modes_gpu_parity() {
+        let dev = CudaDevice::new(0).expect("CUDA dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
+        let mut seed = 0x6A11_F8F8_0227_1A5Du64;
+        let dpf = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr();
+        let dpi = |s: &cudarc::driver::CudaSlice<i32>| *s.device_ptr();
+        let dpb = |s: &cudarc::driver::CudaSlice<u8>| *s.device_ptr();
+
+        let (seq_kv, topk, n_sp) = (320usize, 64usize, 4usize);
+        let po = dev.alloc_zeros::<f32>(16 * 8 * 8 * 256).unwrap();
+        let pm = dev.alloc_zeros::<f32>(16 * 8 * 8).unwrap();
+        let pl = dev.alloc_zeros::<f32>(16 * 8 * 8).unwrap();
+        for &h in &[4usize, 8] {
+            let qkv_stride = (h + 2) * 256;
+            let qkv: Vec<u16> = (0..seq_kv * qkv_stride)
+                .map(|i| {
+                    let c = i % qkv_stride;
+                    let scale = if c < h * 256 {
+                        0.75f32
+                    } else {
+                        [0.75f32, 3.0, 0.1, 12.0][(c - h * 256) / 128]
+                    };
+                    f32_to_bf16(det_f32(&mut seed, scale))
+                })
+                .collect();
+            let dqkv = dev.htod_sync_copy(&qkv).unwrap();
+            let k_ptr0 = dp(&dqkv) + (h * 256 * 2) as u64;
+            let v_ptr0 = k_ptr0 + (256 * 2) as u64;
+            for &kv_mode in &[0i32, 1, 2, 3] {
+                let stride = match kv_mode { 0 => 528usize, 1 => 1024, 2 => 800, _ => 296 };
+                let dkv = dev.alloc_zeros::<u8>(seq_kv * stride).unwrap();
+                k.dsa_kv_write(k_ptr0, v_ptr0, 0, dpb(&dkv), 0, 0, seq_kv, 0, kv_mode, qkv_stride, qkv_stride).unwrap();
+                for &m in &[2usize, 3, 8, 16] {
+                    let sp0 = seq_kv - m;
+                    let dq_off = dp(&dqkv) + (sp0 * qkv_stride * 2) as u64;
+                    // Ascending per row, partly shared between neighbouring rows, all below `sp0`.
+                    let tk_h: Vec<i32> = (0..m * topk)
+                        .map(|i| {
+                            let (r, j) = (i / topk, i % topk);
+                            (j * 4 + ((r * j) & 3)) as i32
+                        })
+                        .collect();
+                    let dtk = dev.htod_sync_copy(&tk_h).unwrap();
+                    let o_ref = dev.alloc_zeros::<u16>(m * h * 256).unwrap();
+                    let o_un = dev.alloc_zeros::<u16>(m * h * 256).unwrap();
+                    k.dsa_mqa_attn(dq_off, dpb(&dkv), dpi(&dtk), dpf(&po), dpf(&pm), dpf(&pl), dp(&o_ref), 0, m, h, sp0, topk, n_sp, kv_mode, qkv_stride).unwrap();
+                    k.dsa_mqa_tc_split_union_g2(dq_off, dpb(&dkv), 0, dpi(&dtk), dpf(&po), dpf(&pm), dpf(&pl), dp(&o_un), 0, 0, 0, m, h, sp0, topk, 0, n_sp, kv_mode, qkv_stride).unwrap();
+                    k.sync().unwrap();
+                    let a: Vec<f32> = dev.dtoh_sync_copy(&o_ref).unwrap().into_iter().map(bf16_to_f32).collect();
+                    let b: Vec<f32> = dev.dtoh_sync_copy(&o_un).unwrap().into_iter().map(bf16_to_f32).collect();
+                    let (cos, md) = cos_and_max(&a, &b);
+                    assert!(cos > 0.999, "union g2 mode={kv_mode} H={h} M={m}: cos={cos:.6} md={md:.4}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn nemochonk_dsa_pruned_indexer_gpu_parity() {
         let dev = CudaDevice::new(0).expect("CUDA dev 0");
