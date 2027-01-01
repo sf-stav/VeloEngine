@@ -1703,5 +1703,7 @@ fn node_loop(
             TpOp::IdleNop => {}
             TpOp::Shutdown => return Ok(()),
         }
+        // Same check as on the head: an aborted fabric never fails a collective by itself.
+        xport.check("after a node step")?;
     }
 }

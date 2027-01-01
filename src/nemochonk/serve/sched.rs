@@ -1760,6 +1760,8 @@ fn step_prefill_chunk(
     req.cur_tok = tok_out;
     req.observe_content_hint(&[tok_out], ctx.tok, ctx.df2_bundle.is_some());
     req.phase = ReqPhase::Decode;
+    // After an abort the sums are partial and the token is garbage. Same check at every place that sends tokens.
+    ctx.xport.check("before tokens go out")?;
     // ST-SERV-018: emit FirstToken BEFORE heavy GPU PrefixPool snapshot & penalty/CopySpan commits!
     let end_reason = req.emit_tok_lp(tok_out, lp);
     if !req.verbatim_h_ready && ctx.prefix_on && p_len >= 64 && p_len <= PREFIX_CACHE_MAX_TOKENS {
@@ -2795,6 +2797,7 @@ fn verify_and_commit_tree_step(
             ctx.reprobe_cfg.ema_w,
         );
     }
+    ctx.xport.check("before tokens go out")?;
     let mut end_reason = None;
     for (tok_out, lp) in filtered_emitted.into_iter().zip(tree_lps.into_iter()) {
         req.cur_tok = tok_out;
@@ -3197,6 +3200,7 @@ fn step_decode_req(
         metrics::add(&metrics::SPEC_ROUNDS, 1);
         metrics::add(&metrics::SPEC_DRAFTED, k_f as u64);
         metrics::add(&metrics::SPEC_ACCEPTED, k_f as u64);
+        ctx.xport.check("before tokens go out")?;
         let mut end_reason = None;
         for (tok_out, lp) in filtered_gaad.into_iter().zip(emitted_lps.into_iter()) {
             req.cur_tok = tok_out;
@@ -3451,6 +3455,7 @@ fn step_decode_req(
                 req.spec_ema_n = 0;
             }
         }
+        ctx.xport.check("before tokens go out")?;
         return Ok(req.emit_tok_lp(tok_out, lp));
     }
 
@@ -3881,6 +3886,7 @@ fn step_decode_req(
         }
     }
 
+    ctx.xport.check("before tokens go out")?;
     let mut end_reason = None;
     for (tok_out, lp) in filtered_emitted.into_iter().zip(emitted_lps.into_iter()) {
         req.cur_tok = tok_out;
@@ -5078,6 +5084,7 @@ fn step_decode_batched(
                     }
                 }
             }
+            ctx.xport.check("before tokens go out")?;
             for b in 0..b_cnt {
                 let idx = ready[b];
                 let req = &mut active[idx];
@@ -5547,6 +5554,7 @@ fn step_decode_batched(
             if !plain_captured && chunk.len() == b_cnt {
                 ctx.spec_policy.observe_arm(0, batch_greedy, b_cnt, cb, ms);
             }
+            ctx.xport.check("before tokens go out")?;
             for (b, &idx) in chunk.iter().enumerate() {
                 let req = &mut active[idx];
                 req.mtp_h_primed = true;
@@ -5824,6 +5832,7 @@ fn try_step_packed_prefills(
             out
         };
 
+        ctx.xport.check("before tokens go out")?;
         let mut pen_updates = Vec::new();
         for (di, &bi) in done_bi.iter().enumerate() {
             let i = packed_sel[bi].0;
@@ -5999,7 +6008,14 @@ pub(super) fn run_continuous_scheduler(
             } else {
                 if last_hb.elapsed() >= Duration::from_secs(5) {
                     if let Some(c) = ctx.tp_coord.as_mut() {
-                        let _ = c.broadcast(&TpOp::IdleNop);
+                        // An idle head has no other way to see that its peer is gone.
+                        if let Err(e) = c.broadcast(&TpOp::IdleNop) {
+                            let why = format!("nemochonk TP peer lost while idle: {e:#}");
+                            crate::boot_report::warn(&why);
+                            crate::server::set_engine_dead(&why);
+                            super::exit_if_asked_when_dead();
+                            return;
+                        }
                     }
                     last_hb = Instant::now();
                 }
@@ -6190,6 +6206,15 @@ pub(super) fn run_continuous_scheduler(
             let _ = crate::thermal::pace_pass(false, || ctx.k.sync());
         }
 
+        // A fabric abort (watchdog, dead peer) does not make the collectives fail: the kernels no-op, so every
+        // reduce after it is a partial sum and the tokens are garbage. Every place that sends tokens asks the link
+        // itself; this one covers the passes that send none (prompt chunks).
+        if fatal_err.is_none() {
+            if let Err(e) = ctx.xport.check("after a scheduler pass") {
+                fatal_err = Some(e);
+            }
+        }
+
         if let Some(e) = fatal_err {
             let why = format!("nemochonk fatal worker error: {e:#}");
             crate::boot_report::warn(&why);
@@ -6203,6 +6228,7 @@ pub(super) fn run_continuous_scheduler(
             if let Some(c) = ctx.tp_coord.as_mut() {
                 let _ = c.broadcast(&TpOp::Shutdown);
             }
+            super::exit_if_asked_when_dead();
             return;
         }
 

@@ -67,6 +67,7 @@ mod rdma_ffi {
         pub fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int);
         pub fn net_set_probe(hold_ms: u32);
         pub fn net_set_abort_fd(fd: c_int);
+        pub fn net_set_wdog_ns(ns: u64);
         pub fn net_abort_check() -> c_int;
         pub fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
                         tcp_port: c_int, dev_name: *const c_char,
@@ -142,6 +143,7 @@ mod rdma_ffi {
     pub unsafe fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int) {}
     pub unsafe fn net_set_probe(hold_ms: u32) {}
     pub unsafe fn net_set_abort_fd(fd: c_int) {}
+    pub unsafe fn net_set_wdog_ns(ns: u64) {}
     pub unsafe fn net_abort_check() -> c_int { 0 }
     pub unsafe fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
                            tcp_port: c_int, dev_name: *const c_char,
@@ -1178,6 +1180,9 @@ fn push_net_opts() {
     // --proxy-owed-wait: default wfet on FEAT_WFxT (GB10); explicit "spin" disables owed WFET parking.
     let owed_wfet = opts::var(opt!("proxy-owed-wait")).map_or(true, |v| v.trim() != "spin") as c_int;
     unsafe { net_set_proxy_owed(owed_wfet) }
+    // --tp-watchdog-secs: the RDMA shim only (the IPC shim keeps its own limit).
+    let wdog_secs = opts::ranged(opt!("tp-watchdog-secs")).unwrap_or(10) as u64;
+    unsafe { rdma_ffi::net_set_wdog_ns(wdog_secs.saturating_mul(1_000_000_000)) }
     unsafe { net_set_opts(spin, tail, oneshot, diag); net_set_probe(probe);
               net_set_abort_fd(HEAD_LIVENESS_FD.load(std::sync::atomic::Ordering::Relaxed)) }
 }

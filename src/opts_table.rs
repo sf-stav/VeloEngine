@@ -140,6 +140,8 @@ pub const REG: &[Opt] = &[
     // scope, as used today: parsed in the exl3 head process; no node-side reader exists.
     Opt { flag: "exit-on-fatal", env: "", ty: Ty::Bool, def: "on", cat: Cat::Serve, scope: Scope::Head, vis: Vis::Day,
           help: "sticky CUDA error / scheduler panic: exit 70 so a supervisor restarts (default; off = engine DEAD, /health 503)" },
+    Opt { flag: "exit-on-dead", env: "", ty: Ty::Bool, def: "off", cat: Cat::Serve, scope: Scope::Head, vis: Vis::Day,
+          help: "NemoChonk server: when the engine goes DEAD (fatal worker error, lost peer, worker panic), exit 70 so a service manager restarts it (default off = stay up and answer 503)" },
     Opt { flag: "exl3-a1b3", env: "GB10_EXL3_A1B3", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "A-once 3-bit expert entry (tunable moe.a1b3 override)" },
     Opt { flag: "exl3-chain-pair", env: "GB10_EXL3_CHAIN_PAIR", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
@@ -634,6 +636,8 @@ pub const REG: &[Opt] = &[
           help: "TP bench_accept depth (set = run the accept branch)" },
     Opt { flag: "tp-agree-drill", env: "GB10_TP_AGREE_DRILL", ty: Ty::IntRange(0, i64::MAX), def: "unset", cat: Cat::Diag, scope: Scope::Local, vis: Vis::Adv,
           help: "test drill, NVFP4 packs, one-sided (per box: it acts on the box whose command line carries it): corrupt THIS rank's agree hash at scheduler step N, once per head session (a resident node supervisor started with this flag re-arms it for every head that connects; the corruption depends on the rank, so a drill armed on two ranks cannot cancel). Inert, with a boot line saying so, on EXL3 packs (use --tp-width-drill) and at TP=1" },
+    Opt { flag: "tp-watchdog-secs", env: "", ty: Ty::IntRange(1, 55), def: "10", cat: Cat::Tp, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "RDMA TP: seconds a posted epoch may stay unmatched (and a per-step agree unanswered) before the link is aborted as dead. Raise it when a peer can be slow but alive (busy box, page reclaim, large copies). Set on the head, which sends it to the nodes. At most 55: the NemoChonk and DeepSeek V4.1 receive kernels give up by themselves after 60 s (the gpu_batch ones still after 5 s)" },
     Opt { flag: "tp-width-drill", env: "", ty: Ty::IntRange(1, 31), def: "unset", cat: Cat::Diag, scope: Scope::Local, vis: Vis::Adv,
           help: "test drill, EXL3 packs, one-sided (per box) and ONE-SHOT per head session (a resident node supervisor started with this flag re-arms it for every head that connects): THIS rank reports verify width N-1-rank (N-1 on the head) in the post-round lockstep word of the FIRST N-row round, then tells the truth; the forward is untouched. The lie depends on the rank, so a drill armed on two ranks is still caught. A boot line says the drill is armed, or why it is inert (NVFP4 pack, TP=1, N <= rank)" },
     Opt { flag: "tp-batch-probe", env: "GB10_TP_BATCH_PROBE", ty: Ty::Int, def: "unset", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,

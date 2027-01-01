@@ -102,6 +102,18 @@ struct AliveGuard(Arc<AtomicBool>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
+        if std::thread::panicking() {
+            crate::server::set_engine_dead("nemochonk worker thread panicked");
+            exit_if_asked_when_dead();
+        }
+    }
+}
+
+/// The engine is DEAD: with `--exit-on-dead on`, end the process (70) so a service manager restarts it.
+fn exit_if_asked_when_dead() {
+    if crate::opts::var(crate::opt!("exit-on-dead")).map_or(false, |v| v != "0") {
+        std::thread::sleep(std::time::Duration::from_millis(300)); // let the error events reach the clients
+        crate::logq::flush_and_exit(std::time::Duration::from_millis(300), 70);
     }
 }
 

@@ -204,7 +204,7 @@ __device__ __forceinline__ int nc_xc_poll_abort(tp_dev_ctx* c, const unsigned lo
     if (nc_xc_ld(ab)) return 1;
     const unsigned long long now = nc_xc_now();
     if (t0 == 0ull) { t0 = now; return 0; }
-    if (now - t0 >= K1_GATE_WAIT_NS) {
+    if (now - t0 >= TP_PEER_WAIT_NS) {
         nc_xc_st_rel(nc_xc_flag(c, TP_F_ABORT), 11ull);
         return 1;
     }

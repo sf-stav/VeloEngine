@@ -93,6 +93,9 @@ static inline void net_shim_log_prefix(void) {
 // 10 = dead peer in exchange, 11 = device-side payload-tail timeout (K2'/maxloc_g stage B fired —
 // EXPERT_GPU_ALLREDUCE §3.2; 1 user, 2 tail-guard, 3 post_send, 4 CQE, 5 agree-post already in use).
 #define TP_WDOG_NS 10000000000ull
+// The limit in force (--tp-watchdog-secs, default TP_WDOG_NS). Set before net_init, so before any proxy thread.
+static uint64_t g_tp_wdog_ns = TP_WDOG_NS;
+void net_set_wdog_ns(uint64_t ns) { if (ns) g_tp_wdog_ns = ns; }
 // Dead-peer probe cadence for net_exchange. The QP runs retry_cnt=7 (INFINITE retries) by design, so
 // a peer that dies after ACKing our send produces NO error CQE for a passive waiter — without an
 // out-of-band check, net_exchange waiting on the peer's WITH_IMM is an infinite 100%-CPU spin (the

@@ -49,6 +49,10 @@
                                         payload may still be legitimately in flight (a slow peer is
                                         legal); the same bound the K1 reuse gate tolerates, well
                                         inside the 10 s watchdog. On expiry: status 11 (I9). */
+/* Receive side: how long a kernel waits for the peer's data before it gives up by itself. The proxy
+   watchdog (--tp-watchdog-secs, at most 55) decides first: it sets the abort word these loops poll. A peer that is
+   alive but busy with other GPU work must not end the run after 5 s. */
+#define TP_PEER_WAIT_NS 60000000000ull
 #define K1_GATE_WAIT_NS  5000000000ull /* K1 reuse-gate (I3) deadline: a stalled send DMA (no CQE —
                                         the C2C-freeze class) would bind the tx_retired spin forever;
                                         on expiry K1 publishes device status 11 (cooperative I9) so

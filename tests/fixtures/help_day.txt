@@ -24,6 +24,7 @@ DAY-TO-DAY LAUNCH OPTIONS (everything the binary accepts: --help-advanced; resol
     --cognitive-lookup-visible <on|off>
                                        Stream injected [Web evidence ...] blocks visibly inside reasoning_content (on/off, default on).  [on] (per box)
     --cognitive-max-think <TEXT>       Universal reasoning-length limiter across all families and TP topologies: off (default, zero overhead), %1..=%95 (percent of effective max_tokens), or N (absolute token cap). Skipped when max_tokens < 500; injects a visible wrap-up nudge at 85%, forces close at 100%, and blocks <think> reopen.  [off]
+    --exit-on-dead <on|off>            NemoChonk server: when the engine goes DEAD (fatal worker error, lost peer, worker panic), exit 70 so a service manager restarts it (default off = stay up and answer 503)  [off]
     --exit-on-fatal <on|off>           sticky CUDA error / scheduler panic: exit 70 so a supervisor restarts (default; off = engine DEAD, /health 503)  [on]
     --host <TEXT>                      HTTP API bind address: an IPv4/IPv6 address or a host name (e.g. 127.0.0.1 = this machine only). 0.0.0.0 (default) = every interface  [0.0.0.0]
     --kv-spill <PATH>                  SSD spill tier: when a new conversation takes over a lane that holds another one, save the old conversation's prompt state to disk and restore it when it returns (only when the disk read beats re-reading the prompt; text and image prompts). Default off (owner decision 2026-10-23). A snapshot carries only the rows the conversation uses plus the recurrent state (about 80 MB per machine for a 4K-token conversation at TP=4). auto = on, in /tmp/gb10_kv_spill; a directory = on, there; off = no tier. Under TP every machine writes its own share and the machines agree on every save and restore  [off]
@@ -43,6 +44,6 @@ DAY-TO-DAY LAUNCH OPTIONS (everything the binary accepts: --help-advanced; resol
     --expert-tier <auto|vram|ram|ssd>  Tiered MoE expert placement (auto=resident when model fits, vram=force resident, ram=L1+L2 discrete DDR5, ssd=L1+L3 NVMe)  [auto]
     --expert-vram-gb <TEXT>            VRAM budget in GiB for tiered MoE L1 hot expert cache + Tideway prefill staging (auto, or float GiB)  [auto] (per box)
 
-  1498 further options (diagnostics, test drills, probes, tunables): --help-advanced.   Resolved values: --print-config.
+  1499 further options (diagnostics, test drills, probes, tunables): --help-advanced.   Resolved values: --print-config.
 
   A value that really starts with "--" must be written --option=value; a value-taking option is never taken from the next --flag - no value-taking option, registry or hand-read, ever eats one (F7/F9).

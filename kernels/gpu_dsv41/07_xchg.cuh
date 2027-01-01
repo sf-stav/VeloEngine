@@ -83,14 +83,14 @@ static __device__ __forceinline__ float d41x_xc_ldcv1(const float* p) {
 }
 // Slow-path abort + lazy deadline check for collect/gather spin loops: fires only every D41X_XC_POLL_ABORT
 // polls, arms %globaltimer lazily on the first trigger (0 hot-path cost on <1024-poll exchanges), and publishes
-// cooperative device status 11 (I9) past K1_GATE_WAIT_NS so a width/tail mismatch cannot wedge the GPU.
+// cooperative device status 11 (I9) past TP_PEER_WAIT_NS so a width/tail mismatch cannot wedge the GPU.
 static __device__ __forceinline__ int d41x_xc_poll_abort(tp_dev_ctx* c, const unsigned long long* ab,
                                                          unsigned& polls, unsigned long long& t0) {
     if ((++polls & (D41X_XC_POLL_ABORT - 1)) != 0) return 0;
     if (d41x_xc_ld(ab)) return 1;
     const unsigned long long now = d41x_xc_now();
     if (t0 == 0ull) { t0 = now; return 0; }
-    if (now - t0 >= K1_GATE_WAIT_NS) {
+    if (now - t0 >= TP_PEER_WAIT_NS) {
         d41x_xc_st_rel(d41x_xc_flag(c, TP_F_ABORT), 11ull);
         return 1;
     }

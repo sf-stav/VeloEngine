@@ -630,11 +630,11 @@ static void net_proxy_loop_world2(NetCtx* c, int core) {
             : (next_release > rx_done ? next_release : rx_done);
         if ((c->released_epochs > 0 || rx_done > 0) && next_to_post > matched) {
             if (wdog_since == 0) { wdog_since = now_ns(); wdog_ticks = 0; }
-            else if (((wdog_ticks++) & 0x3FF) == 0 && now_ns() - wdog_since > TP_WDOG_NS) {
+            else if (((wdog_ticks++) & 0x3FF) == 0 && now_ns() - wdog_since > g_tp_wdog_ns) {
                 LOGE("WATCHDOG: peer has not matched posted epoch %llu for %llums (awaiting %llu)"
                      " — declaring peer dead; aborting",
                      (unsigned long long)(next_to_post - 1),
-                     (unsigned long long)(TP_WDOG_NS / 1000000ull),
+                     (unsigned long long)(g_tp_wdog_ns / 1000000ull),
                      (unsigned long long)matched);
                 tp_set_abort(c, 6);
                 break;
@@ -914,11 +914,11 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
             : (next_release > rx_done ? next_release : rx_done);
         if ((c->released_epochs > 0 || rx_done > 0) && next_to_post > matched) {
             if (wdog_since == 0) { wdog_since = now_ns(); wdog_ticks = 0; }
-            else if (((wdog_ticks++) & 0x3FF) == 0 && now_ns() - wdog_since > TP_WDOG_NS) {
+            else if (((wdog_ticks++) & 0x3FF) == 0 && now_ns() - wdog_since > g_tp_wdog_ns) {
                 LOGE("WATCHDOG: peer has not matched posted epoch %llu for %llums (awaiting %llu)"
                      " — declaring peer dead; aborting",
                      (unsigned long long)(next_to_post - 1),
-                     (unsigned long long)(TP_WDOG_NS / 1000000ull),
+                     (unsigned long long)(g_tp_wdog_ns / 1000000ull),
                      (unsigned long long)matched);
                 tp_set_abort(c, 6);
                 break;

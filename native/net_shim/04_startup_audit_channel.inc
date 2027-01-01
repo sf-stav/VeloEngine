@@ -198,7 +198,7 @@ uint64_t net_agree_dl(NetCtx* c, uint64_t val, uint64_t step_mask, uint64_t step
 // The per-step agree: the 10 s TP_WDOG_NS deadline (a mid-run hang must tear the link down
 // fast; legitimate mid-run unmatched skew is ms-scale — see the comment above).
 uint64_t net_agree(NetCtx* c, uint64_t val, uint64_t step_mask, uint64_t step_val) {
-    return net_agree_dl(c, val, step_mask, step_val, TP_WDOG_NS);
+    return net_agree_dl(c, val, step_mask, step_val, g_tp_wdog_ns);
 }
 
 // P5: one world>2 control-plane rendezvous with a SPECIFIC peer (head<->node), over the dedicated
