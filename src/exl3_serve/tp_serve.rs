@@ -527,10 +527,17 @@ impl TpSync {
         }
     }
 
-    /// World 2 keeps today's rank-local decision (NO exchange, no behaviour change: the gap stays open there, see
-    /// PLAN/TP-4D_REPORT.md); world > 2 runs `alloc_outcome` over the hub's control slots.
+    /// `alloc_outcome` on the served link: over the hub's control slots at world > 2; at world 2 the same outcome from one
+    /// bit each over the control stream (`spill_agree`; no stream = the harness: the local result). Runs only when a new
+    /// buffer is allocated, so at most cap times per boot.
     pub(super) fn wp16_alloc<B>(&mut self, n_before: usize, r: Result<B>, hub_err: &mut Option<anyhow::Error>) -> Result<B> {
-        if self.world <= 2 { return r; }
+        if self.world <= 2 {
+            return match self.spill_agree(r.is_ok()) {
+                Ok(true) => r,
+                Ok(false) => r.and_then(|_dropped| Err(anyhow::anyhow!("checkpoint allocation failed on the other box (agreed across ranks)"))),
+                Err(e) => { let m = format!("{e:#}"); *hub_err = Some(e); Err(anyhow::anyhow!(m)) }
+            };
+        }
         match crate::net::link_hub(self.deadline_ms) {
             Ok(mut x) => self.alloc_outcome(&mut x, n_before, r, hub_err),
             Err(e) => { let m = format!("{e:#}"); *hub_err = Some(e); Err(anyhow::anyhow!(m)) }

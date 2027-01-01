@@ -351,18 +351,29 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
                 lane.wp23.target = t;
                 t
             };
+            // At world 2 the depth is fixed before the draft, from the request's agreed acceptance: a stop on the local
+            // confidence gives the two ranks different widths as soon as one of them draws another draft token (or a
+            // confidence one f16 step off crosses a calibrator bin), and a different width cannot be repaired below.
+            let fixed = self.tp.as_ref().map_or(false, |t| t.world == 2);
+            let k_round = if fixed {
+                let rate = self.lanes[s].as_ref().unwrap().wp23.accept.rate(self.cal.mean());
+                agreed_depth(rate, target, k_eff)
+            } else { k_eff };
             let cal = &self.cal;
             let mut reach = 1.0f64;
-            let mut keep = |i: usize, c: f32| { reach *= cal.estimate_at(i, c); reach >= target };
-            // TP-D: agree the verify width + drafts before the verify launches (None at TP=1)
+            let mut keep = |i: usize, c: f32| { if fixed { return true; } reach *= cal.estimate_at(i, c); reach >= target };
+            // TP-D: agree the verify width + drafts before the verify launches (None at TP=1). A draft or a
+            // confidence that came out different on the two ranks is replaced by the head's here, so the round
+            // below, the calibrator's labels and the round's agree all work on one draft.
             let tp_on = self.tp.is_some();
             let tp = &mut self.tp;
-            let mut pv = |w: usize, d: &[i32], n: usize| -> Result<()> {
-                match tp.as_mut() { Some(t) => t.pre_verify(w, d, n), None => Ok(()) }
+            let mut pv = |w: usize, d: &[i32], c: &[f32], n: usize, rq: &mut dyn FnMut() -> Result<Vec<u32>>|
+                          -> Result<Option<crate::exl3_forward::HeadDraft>> {
+                match tp.as_mut() { Some(t) => t.pre_verify_drafted(s, p, w, d, c, n, rq), None => Ok(None) }
             };
-            let pre: Option<&mut dyn FnMut(usize, &[i32], usize) -> Result<()>> =
+            let pre: Option<&mut crate::exl3_forward::PreVerifyHook<'_>> =
                 if tp_on && tp_preverify_on() { Some(&mut pv) } else { None };
-            let (o, confs) = self.model.mtp_round_adaptive(&mut self.sc, head, s, k_eff, b, p, tap_row, &mut keep, pre)?;
+            let (o, confs) = self.model.mtp_round_adaptive(&mut self.sc, head, s, k_round, b, p, tap_row, &mut keep, pre)?;
             for (i, &c) in confs.iter().enumerate() {
                 if i < o.a { self.cal.add_label(i, c, true); } else { self.cal.add_label(i, c, false); break; }
             }
@@ -609,6 +620,11 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             lane.st_drafted += out.drafts.len();
             lane.st_accepted += out.a;
             lane.st_ms += ms;
+            if !captured {
+                lane.ema_share_ms = if lane.ema_share_ms <= 0.0 { ms } else {
+                    WALL_EMA_W * lane.ema_share_ms + (1.0 - WALL_EMA_W) * ms
+                };
+            }
             // The first `warmup` rounds of a slot can include graph capture; keep them
             // out of the cost. --mtp-reprobe=off keeps the exact legacy estimator
             // (one-round seed + 1/16 EMA, hardcoded 4-round guard: bit-for-bit the
@@ -688,6 +704,7 @@ ms/tok vs plain {:.2}; backoff reset to {}", cfg.probe_window, cost, plain_ref, 
             if let Some(lane) = self.lanes[s].as_mut() {
                 let w = out.drafts.len();
                 if let Some(c) = lane.wp23.widths.get_mut(w) { *c += 1; }
+                lane.wp23.accept.note(out.a, w);
                 if dds && lane.mtp_rounds > 4 && !captured && (lane.ema_ms <= 0.0 || ms <= 3.0 * lane.ema_ms) {
                     lane.wp23.fit.add(w as f64, ms);
                 }

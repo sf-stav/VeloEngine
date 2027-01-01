@@ -8,7 +8,7 @@ use super::*;
 /// scheduler + HTTP state. At TP the head and the node run this with the SAME args (the head ships
 /// its argv in TpConfig.exl3_mode), so both resolve every knob identically; `tp_boot_agree` then
 /// proves the resolved scheduler config equal across ranks before a request is served.
-pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::exl3_forward::xtp::TpAttach>) -> Result<ServeParts> {
+pub(super) fn build_serve(args: &[String], model_dir: &str, mut tp: Option<crate::exl3_forward::xtp::TpAttach>) -> Result<ServeParts> {
     let tp_rank: Option<i32> = tp.as_ref().map(|a| a.rank);
     let tp_world: u32 = tp.as_ref().map_or(1, |a| a.world as u32);
     let who = match tp_rank { Some(r) => format!("TP={tp_world} rank {r}"), None => "TP=1".to_string() };
@@ -246,6 +246,31 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
                     }
                 }
             }
+        }
+    }
+    // Two boxes, ONE lane count. The fit above reads THIS box's free memory at this second (and the head also
+    // carries the image tower), so the two ranks could settle on different lane counts: the boot then loaded the
+    // whole model and died at `tp_boot_agree` ("the ranks resolved different serve configs"), lanes and with them
+    // the graph precapture cap being different. Every rank tells the other its count over the link `tp_attach` just
+    // proved, and both take the smaller one: a count that fits both. Before the tune table and the load, which are
+    // keyed by it. The frame's last 8 bytes are the transport's tail tag.
+    if let Some(a) = tp.as_mut().filter(|a| a.world == 2) {
+        const LANES_MAGIC: u32 = 0xB007_1A4E;
+        {
+            let f = a.link.send_host_mut::<u32>(6);
+            f.fill(0);
+            f[0] = LANES_MAGIC;
+            f[1] = width as u32;
+        }
+        a.link.exchange(6 * 4).context("TP boot: lane count exchange")?;
+        let (magic, peer) = { let f = a.link.recv_host::<u32>(6); (f[0], f[1] as usize) };
+        anyhow::ensure!(magic == LANES_MAGIC && peer >= 1,
+                        "TP boot: the other box answered {magic:#010x} / {peer} where its lane count belongs — different binaries?");
+        if peer < width {
+            crate::boot_report::notice(&format!(
+                "[exl3-serve] --max-batch {raw_width}: this box has room for {width} lanes, the other box for {peer}; both boot with \
+                 {peer} (the context length is kept); further requests wait in the queue"));
+            width = peer;
         }
     }
     // TUNE T0 (PLAN/AUTOTUNE_DESIGN.md §7): resolve + freeze the tune table BEFORE the load (Load-scope

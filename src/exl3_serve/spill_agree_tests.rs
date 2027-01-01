@@ -125,3 +125,57 @@
             assert!(net.clobbers().is_empty(), "{name}: {:?}", net.clobbers());
         }
     }
+
+    /// World 2 agrees a checkpoint allocation over the control stream: when one box is out of memory, both stop at the
+    /// same number of buffers and evict the same checkpoints from then on.
+    #[test]
+    fn two_boxes_keep_the_same_checkpoints_when_one_allocation_fails() {
+        use crate::exl3_forward::CkptStore;
+        use std::net::{TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let node = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (head, _) = l.accept().unwrap();
+        for s in [&head, &node] { s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap(); }
+        let run = |rank: i32, stream: TcpStream| {
+            let mut t = TpSync::new(rank, 2);
+            t.ctl = vec![stream];
+            let mut st: CkptStore<usize> = CkptStore::new(1, 8);
+            st.begin_aligned(0, 0, 2048);
+            let mut err: Option<anyhow::Error> = None;
+            for i in 0..5usize {
+                let n = st.n_alloc;
+                let got = st.acquire(|| {
+                    // the node's third buffer does not fit
+                    let r: Result<usize> = if rank == 1 && n == 2 { Err(anyhow::anyhow!("out of memory")) } else { Ok(n) };
+                    t.wp16_alloc(n, r, &mut err)
+                });
+                assert!(err.is_none(), "rank {rank}: a healthy stream");
+                if let Some(b) = got { st.insert(0, 2048 * (i + 1), b); }
+            }
+            (st.n_alloc, st.live(), st.positions(0))
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let h = s.spawn(|| run(0, head));
+            let b = run(1, node);
+            (h.join().unwrap(), b)
+        });
+        assert_eq!(a, b, "the two stores are identical");
+        assert_eq!(a.0, 2, "both stopped at the two buffers each of them could allocate");
+    }
+
+    /// A control stream that breaks during that agree ends the prefill with its own error; `acquire` alone would take it
+    /// for a full memory and go on with an eviction on this rank only.
+    #[test]
+    fn a_broken_stream_in_the_allocation_agree_is_not_an_allocation_failure() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let node = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        drop(l.accept().unwrap()); // the head is gone
+        let mut t = TpSync::new(1, 2);
+        t.ctl = vec![node];
+        let mut err: Option<anyhow::Error> = None;
+        assert!(t.wp16_alloc(0, Ok(1u32), &mut err).is_err() && err.is_some());
+        // no control stream (the harness): the local result, no exchange
+        let (mut h, mut err) = (TpSync::new(0, 2), None);
+        assert_eq!(h.wp16_alloc(0, Ok(7u32), &mut err).unwrap(), 7);
+        assert!(h.wp16_alloc(1, Err::<u32, _>(anyhow::anyhow!("out of memory")), &mut err).is_err() && err.is_none());
+    }

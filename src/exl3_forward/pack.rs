@@ -708,6 +708,28 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         }).collect())
     }
 
+    /// `adopt_head_draft` for a pack: the head's tokens, lane after lane, into the drafts the packed verify stages
+    /// from (it uploads its tokens, positions and `d_dev` from them), and the proposal rows of the packed scratch.
+    pub(crate) fn adopt_pack_drafts(&self, scp: &mut Scratch, ds: &mut [PackDraft], nq: usize, h: &HeadDraft) -> Result<()> {
+        let total: usize = ds.iter().map(|d| d.drafts.len()).sum();
+        anyhow::ensure!(h.drafts.len() == total && h.rq.len() == nq && nq <= scp.rq_list.len(),
+                        "the head's packed drafts do not fit this round: {} drafts, {} proposal words; this rank has {total} drafts and \
+                         {nq} proposal words", h.drafts.len(), h.rq.len());
+        let mut at = 0usize;
+        for d in ds.iter_mut() {
+            let k = d.drafts.len();
+            d.drafts.copy_from_slice(&h.drafts[at..at + k]);
+            at += k;
+        }
+        if nq > 0 {
+            self.dsync()?;
+            let mut rows = h.rq.clone();
+            rows.resize(scp.rq_list.len(), u32::MAX);
+            self.dev.htod_copy_into(rows, &mut scp.rq_list)?;
+        }
+        Ok(())
+    }
+
     /// ONE packed verify for 2..=3 drafted requests (pairs or triples, pure or mixed dense+sparse):
     /// dense segments MUST precede sparse segments (enforced by `lane_pack::plan`).
     pub fn pack_verify_group(&self, sc: &mut Scratch, scp: &mut Scratch, ds: &[PackDraft]) -> Result<(Vec<MtpRoundOut>, PackVerifyMs)> {

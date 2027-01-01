@@ -75,6 +75,41 @@ impl DraftCal {
         }
         match below.or(lowest) { Some((t, a)) => a / t, None => 1.0 }
     }
+
+    /// The share of all judged drafts that was accepted lately, whatever their score: what a request whose own rate is
+    /// not known yet starts from. 3 in 4 while nothing is learned.
+    pub(super) fn mean(&self) -> f64 {
+        let accepted: f64 = self.bins.values().map(|b| b.1).sum();
+        (accepted + 12.0) / (self.total + 16.0)
+    }
+}
+
+impl AcceptRate {
+    const DECAY: f64 = 0.95;  // per round: ~20 rounds of memory, so the depth follows prose -> code within a reply
+
+    const PRIOR_W: f64 = 8.0; // `prior` counts as this many judged drafts
+
+    /// A verified round of `w` drafts with the first `a` accepted.
+    pub(super) fn note(&mut self, a: usize, w: usize) {
+        self.judged = Self::DECAY * self.judged + (a + usize::from(a < w)) as f64;
+        self.accepted = Self::DECAY * self.accepted + a as f64;
+    }
+
+    pub(super) fn rate(&self, prior: f64) -> f64 {
+        (self.accepted + Self::PRIOR_W * prior) / (self.judged + Self::PRIOR_W)
+    }
+}
+
+/// Drafts for a round that fixes its depth before it drafts: the confidence stop's own rule (draft on while the chance
+/// that every draft so far is accepted stays at or above `target`) with one acceptance `rate` for every draft in place
+/// of a per-token estimate. 1..=kmax.
+pub(super) fn agreed_depth(rate: f64, target: f64, kmax: usize) -> usize {
+    let (mut k, mut reach) = (1, rate);
+    while k < kmax && reach >= target {
+        k += 1;
+        reach *= rate;
+    }
+    k
 }
 
 // ---- WP23 (PLAN/SURPASS_PLAN_2026-09-26.md): draft depth 6/7 — DDS depth bins + cost guard ----

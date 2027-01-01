@@ -236,6 +236,16 @@ pub fn list_row(list: &[u32], i: usize) -> (Vec<i32>, Vec<f32>, Vec<f32>) {
     )
 }
 
+/// What the real-q verify reads of some list rows, for comparing two ranks' lists: the id and q' of every candidate
+/// that can be drawn (q' > 0), a fixed pair in place of one that cannot. The logits stay out: the verify never reads
+/// them, so a low-bit difference that did not reach q' is no difference.
+pub(crate) fn judged_words(rows: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    rows.chunks_exact(RQ_ROW).flat_map(|r| (0..RQ_K).flat_map(move |j| {
+        let q = r[2 * RQ_K + j];
+        if f32::from_bits(q) > 0.0 { [r[j], q] } else { [u32::MAX, 0] }
+    }))
+}
+
 /// One sampler row (sc.samp [8] u32: flag, T, top_p, top_k, seed_lo, seed_hi, ctr, min_p).
 #[derive(Clone, Copy, Debug)]
 pub struct RowParams {
@@ -805,6 +815,30 @@ mod tests {
             if i > 0 { assert!(skey(b) >= last); }
             last = skey(b);
         }
+    }
+
+    /// Two lists compare equal exactly when the verify judges with the same numbers.
+    #[test]
+    fn judged_words_hold_ids_and_q_of_the_drawable_candidates() {
+        let mut rows = vec![u32::MAX; 2 * RQ_ROW];
+        for i in 0..2 {
+            for j in 0..RQ_K {
+                rows[i * RQ_ROW + j] = (100 * i + j) as u32;
+                rows[i * RQ_ROW + RQ_K + j] = (20.0 - j as f32).to_bits();
+                rows[i * RQ_ROW + 2 * RQ_K + j] = if j < 5 { 0.2f32.to_bits() } else { 0 };
+            }
+        }
+        let words = |r: &[u32]| judged_words(r).collect::<Vec<u32>>();
+        let base = words(&rows);
+        assert_eq!(base.len(), 2 * 2 * RQ_K);
+        assert_eq!(&base[..4], &[0, 0.2f32.to_bits(), 1, 0.2f32.to_bits()]);
+        assert_eq!(&base[10..12], &[u32::MAX, 0], "a candidate outside top-k / top-p");
+        let with = |at: usize, v: u32| { let mut r = rows.clone(); r[at] = v; words(&r) };
+        assert_eq!(with(RQ_K, 19.5f32.to_bits()), base, "a logit");
+        assert_eq!(with(7, 9_999), base, "the id of a candidate that cannot be drawn");
+        assert_ne!(with(3, 9_999), base, "the id of one that can");
+        assert_ne!(with(RQ_ROW + 2 * RQ_K + 4, 0.2f32.to_bits() + 1), base, "one bit of one q' in the second row");
+        assert!(words(&[]).is_empty());
     }
 
     #[test]

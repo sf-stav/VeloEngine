@@ -566,6 +566,7 @@ this line prints once per boot)"));
             ema_tok: 0.0,
             ema_n: 0,
             ema_wall_ms: 0.0,
+            ema_share_ms: 0.0,
             last_wall: None,
             mtp_rounds: 0,
             // TP-I #7: a TP lane's cost prior is the TP=2 one (dds_prior; TP=1 = 6.0 unchanged)

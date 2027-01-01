@@ -134,6 +134,32 @@
         }
     }
 
+    /// World 2 prices the serial arm from the lanes' agreed shares instead of their wall cycles: the same rate for the
+    /// same rounds, whatever the mix of packed and lone ones.
+    #[test]
+    fn shares_and_cycles_price_the_serial_arm_alike() {
+        // five lanes, 3.1 tokens a round: two packed pairs of 34 ms and a lone round of 27 ms = one cycle of 95 ms
+        let shares = [17.0f64, 17.0, 17.0, 17.0, 27.0];
+        let (cycle, tok) = (shares.iter().sum::<f64>(), 5.0 * 3.1);
+        let by_share = super::serial_arm_rate(5, tok, cycle, true);
+        let by_wall = super::serial_arm_rate(5, tok, 5.0 * super::serial_cycle_ms(17.0, cycle), false);
+        assert!((by_share - tok / 95.0).abs() < 1e-12 && (by_share - by_wall).abs() < 1e-12, "{by_share} {by_wall}");
+        // the old sum (shares with the factor n) would read five times too fast
+        assert!((super::serial_arm_rate(5, tok, cycle, false) / by_share - 5.0).abs() < 1e-9);
+    }
+
+    /// The choice between the shared step and speculation never reads a rank's own clock at world 2.
+    #[test]
+    fn the_arm_choice_reads_agreed_times_at_world_2() {
+        let src = src_text!("exl3_serve");
+        let f = &src[src.find("fn use_shared_plain(&mut self").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(f.contains("let shares = self.tp.as_ref().map_or(false, |t| t.world == 2);"));
+        assert!(f.contains("ms += if !shares { serial_cycle_ms(l.ema_ms, l.ema_wall_ms) }"));
+        assert_eq!(f.matches("ema_wall_ms").count(), 1, "the wall clock is read in the world 1 / > 2 arm only");
+        assert!(f.contains("serial_arm_rate(n, tok, ms, shares)"));
+    }
+
     /// F4: the shared-cost probe fires EARLY while the scale has never been learned (the wrong
     /// arm must not own a quarter of a ~250-round request) and at the 1-in-128 cadence afterwards,
     /// mirroring the shared arm's own stale-estimate refresh.

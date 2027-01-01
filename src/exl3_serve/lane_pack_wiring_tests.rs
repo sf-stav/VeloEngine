@@ -98,12 +98,15 @@
         let at = |pat: &str| sp.find(pat).unwrap_or_else(|| panic!("missing in step_group: {pat}"));
         let drafts_done = at("ds.push(d);");
         let drain = at("self.model.pack_drain_wasted(&drafts)?;");
-        let pre = at("t.pre_verify_pack(r, segs[0].drafts.len() + 1, &words, launched)?;");
+        let pre = at("t.pre_verify_pack(r, segs[0].drafts.len() + 1, &words, rows_hash, launched)?;");
         let verify = at("self.model.pack_verify_group(&mut self.sc, scp, &drafts)?");
         let fin = at("self.model.pack_finish_batch(&mut self.sc, head, &drafts, &outs)?;");
         let post = at("self.tp_round(\"pack-round\", total_acc, total_rows, &w, ms_local, 0.0, captured_local, true)?");
         let acct = at("self.round_account(s, &outs[j], ms_lane, 0.0, captured,");
         assert!(drafts_done < drain && drain < pre && pre < verify, "drafts, then the drain, the pre-verify, then the verify");
+        let rows = at("self.model.rq_rows(scp, r * crate::wp24::RQ_ROW)?");
+        let repair = at("if differ { Self::pack_repair(t, &self.model, scp, &mut drafts, r, &rows)?; }");
+        assert!(drain < rows && rows < pre && pre < repair && repair < verify, "the proposal rows are read before the compare");
         assert!(verify < fin && fin < post && post < acct, "verify, finishes, post-verify agree, then the bookkeeping");
         assert!(sp.contains("let ms_lane = lane_share_ms(ms_round, n);"), "the lane's share of the AGREED (head) round time");
         assert!(sp.contains("if self.tp.is_some() && tp_preverify_on() {"), "the pre-verify honours --exl3-tp-preverify=0 like the lone round");

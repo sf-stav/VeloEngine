@@ -236,11 +236,11 @@ counted in velogb10_prefill_pack_skipped_total", if why == "model" { format!(": 
                         st.extend(slot, &self.pf_jobs[ji].key[pos..end]);
                         if crate::exl3_forward::wp16_due(end, n_end, c) || tail == Some(end) {
                             let model = &self.model;
-                            // veloGB10 #44 (latent note): the same world > 2 allocation agreement as prefill_range
+                            // veloGB10 #44 (latent note): the same allocation agreement as prefill_range
                             // (TP-4D, audit C2), so a rank-local failure can never desynchronise the checkpoint stores
                             // if packing is ever enabled under TP (pf_skip_reason refuses packing under TP today).
                             let n_before = st.n_alloc;
-                            let mut tp_alloc = self.tp.as_mut().filter(|t| t.world > 2);
+                            let mut tp_alloc = self.tp.as_mut();
                             let mut hub_err: Option<anyhow::Error> = None;
                             let got = st.acquire(|| {
                                 let r = model.ckpt_alloc();

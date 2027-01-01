@@ -385,10 +385,20 @@ impl Exl3Scheduler {
             return Ok(Some(PoolHit::Full(r.at, adopted)));
         }
         // a carried checkpoint at q: a WP16 buffer for the lane (agreed: an allocation that fails on any rank skips the
-        // resume everywhere), rows 0..q, then the checkpoint installed as the lane's own
+        // resume everywhere), rows 0..q, then the checkpoint installed as the lane's own.
+        // World 2 also agrees on the allocation itself, as prefill_range does: a rank whose own fails evicts a checkpoint
+        // the other one keeps, and then has a buffer all the same.
         let q = r.at;
         let model = self.model.clone();
-        let got = self.wp16.as_mut().unwrap().acquire(|| model.ckpt_alloc());
+        let st = self.wp16.as_mut().unwrap();
+        let n_before = st.n_alloc;
+        let mut tp_alloc = self.tp.as_mut().filter(|t| t.world == 2);
+        let mut hub_err: Option<anyhow::Error> = None;
+        let got = st.acquire(|| {
+            let r = model.ckpt_alloc();
+            match tp_alloc.as_mut() { Some(t) => t.wp16_alloc(n_before, r, &mut hub_err), None => r }
+        });
+        if let Some(e) = hub_err { return Err(e); }
         if !self.pool_agree(got.is_some())? {
             if let Some(b) = got { self.wp16.as_mut().unwrap().release(b); }
             crate::metrics::pfx_pool_miss();

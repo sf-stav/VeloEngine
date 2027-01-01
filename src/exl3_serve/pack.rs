@@ -325,6 +325,23 @@ every busy lane of this step fails with it, and every later round runs the seria
 /metrics velogb10_lane_pack_disabled 1). Restart the server to re-enable packing");
     }
 
+    /// The two boxes drew different drafts for one pack (same rows, same passes), or the same drafts with different
+    /// probabilities: both verify the head's. The node takes the head's tokens and the proposal rows they were drawn
+    /// from; then both agree on the pack words built from the one set of drafts, which still fails on any difference the
+    /// repair did not cover. `rows` = this rank's proposal rows (empty = no real-q lane).
+    fn pack_repair(t: &mut TpSync, model: &FwdModel, scp: &mut Scratch, drafts: &mut [crate::exl3_forward::PackDraft],
+                   r: usize, rows: &[u32]) -> Result<()> {
+        let flat: Vec<i32> = drafts.iter().flat_map(|d| d.drafts.iter().copied()).collect();
+        let from_head = t.head_draft(drafts[0].slot, drafts[0].p, &flat, &[], rows)?;
+        if let Some(h) = from_head.as_ref() { model.adopt_pack_drafts(scp, drafts, rows.len(), h)?; }
+        let rows_hash = pack_rows_hash(drafts.iter().map(|d| (d.drafts.len(), d.samp.ratio)),
+                                       from_head.as_ref().map_or(rows, |h| &h.rq[..]));
+        let segs: Vec<crate::lane_pack::PreSeg> = drafts.iter()
+            .map(|d| crate::lane_pack::PreSeg::of(d.slot, d.p, d.b, &d.drafts, &d.samp, d.launched, d.wasted))
+            .collect();
+        t.pack_agree(r, drafts[0].drafts.len() + 1, &crate::lane_pack::pre_words(&segs), rows_hash)
+    }
+
     fn step_group(&mut self, group: &[usize]) -> Result<()> {
         use crate::lane_pack::{ctrl_period, group_owes_control, lane_share_ms, pack_depth_cap, PostLane, PreSeg, SegSamp, Skip};
         let n = group.len();
@@ -356,7 +373,7 @@ every busy lane of this step fails with it, and every later round runs the seria
         let g0 = self.model.graph_count(); // a round that captures a graph is not cost-fit
         let batched = crate::lane_pack::draft_batched();
         let dds = self.draft_conf > 0.0 && !batched;
-        let drafts: Vec<crate::exl3_forward::PackDraft> = if batched {
+        let mut drafts: Vec<crate::exl3_forward::PackDraft> = if batched {
             // Batched CUDA-graphed MTP drafting across all n lanes (greedy AND real-q T>0).
             // Adaptive pair depth from replicated ema_tok: high-acc structured/tool-call pairs (>=3.6 tok/round)
             // draft 5 (R=12), lower-acc prose/reasoning pairs draft 4 (R=10, saves 2 draft passes + 4 verify rows).
@@ -423,7 +440,14 @@ every busy lane of this step fails with it, and every later round runs the seria
             let r = crate::lane_pack::pack_rows_total(&segs);
             let launched: usize = drafts.iter().map(|d| d.launched).sum();
             let t = self.tp.as_mut().context("lane-pack: TP state missing")?;
-            t.pre_verify_pack(r, segs[0].drafts.len() + 1, &words, launched)?;
+            let scp = self.scp.as_mut().context("lane-pack: the packed scratch is missing")?;
+            // the verify judges a real-q draft by the probability it was proposed with: the rows are compared too
+            let rows = if t.repairs_packs() && drafts.iter().any(|d| d.samp.ratio) {
+                self.model.rq_rows(scp, r * crate::wp24::RQ_ROW)?
+            } else { Vec::new() };
+            let rows_hash = pack_rows_hash(drafts.iter().map(|d| (d.drafts.len(), d.samp.ratio)), &rows);
+            let differ = t.pre_verify_pack(r, segs[0].drafts.len() + 1, &words, rows_hash, launched)?;
+            if differ { Self::pack_repair(t, &self.model, scp, &mut drafts, r, &rows)?; }
             self.pack_stats.ms_pre += tpre0.elapsed().as_secs_f64() * 1e3;
         }
         {
@@ -611,6 +635,9 @@ lane rounds outside a pack: {}", self.tp.as_ref().map_or(String::new(), |t| form
                     self.shared_last = pick;
                     return pick;
                 }
+                // At world 2 the lanes are priced by the head's agreed round times only: the ranks' own clocks differ, and
+                // one rank taking the shared step while its peer drafts ends the engine.
+                let shares = self.tp.as_ref().map_or(false, |t| t.world == 2);
                 let (mut tok, mut ms, mut capable, mut known) = (0.0f64, 0.0f64, 0usize, 0usize);
                 for &s in slots {
                     let l = self.lanes[s].as_ref().unwrap();
@@ -621,7 +648,8 @@ lane rounds outside a pack: {}", self.tp.as_ref().map_or(String::new(), |t| form
                             // (serial_cycle_ms) instead of the ms of its own round, which for a packed
                             // lane is one SHARE of the verify. Both arms are then read, below, as the
                             // aggregate tokens per second that the n clients see.
-                            ms += serial_cycle_ms(l.ema_ms, l.ema_wall_ms);
+                            ms += if !shares { serial_cycle_ms(l.ema_ms, l.ema_wall_ms) }
+                                  else if l.ema_share_ms > 0.0 { l.ema_share_ms } else { l.ema_ms };
                             known += 1;
                         }
                     }
@@ -636,14 +664,14 @@ lane rounds outside a pack: {}", self.tp.as_ref().map_or(String::new(), |t| form
                 }
                 // P18 SPEC8K: both sides are the AGGREGATE tokens per second that the n clients
                 // see (n times a per-lane rate), which is the quantity the arm choice is about.
-                let (serial_rate, shared_rate) = (n as f64 * tok / ms, n as f64 / shared_ms);
+                let (serial_rate, shared_rate) = (serial_arm_rate(n, tok, ms, shares), n as f64 / shared_ms);
                 let pick = if shared_rate > serial_rate * 1.04 { true } else if serial_rate > shared_rate * 1.04 { false } else { self.shared_last };
                 if pick != self.shared_last && self.policy_logs < 64 {
                     self.policy_logs += 1;
                     crate::dreprintln!("[exl3-serve] spec-lanes auto: {} with {n} busy lanes (serial speculation {:.0} tok/s est, \
                                one shared step {:.0} tok/s est, scale {:.2}, serial cycle {:.1} ms/lane)",
                               if pick { "SHARED plain step" } else { "serial speculation" },
-                              serial_rate * 1e3, shared_rate * 1e3, self.shared_scale, ms / n as f64);
+                              serial_rate * 1e3, shared_rate * 1e3, self.shared_scale, if shares { ms } else { ms / n as f64 });
                 }
                 // S-C4XOVER: the decision on /metrics (est gauges + flip counters; no behavior change).
                 self.spec_est_pick = Some(pick);

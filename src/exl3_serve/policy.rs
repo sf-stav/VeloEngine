@@ -246,6 +246,14 @@ pub(crate) fn serial_cycle_ms(ema_ms: f64, ema_wall_ms: f64) -> f64 {
     if ema_wall_ms > 0.0 { ema_wall_ms } else { ema_ms }
 } // (was the note on the SHARED_PROBE_EVERY line)
 
+/// The serial arm's aggregate tokens per ms, from the sums over the `n` busy lanes of their tokens per round (`tok`)
+/// and of their ms (`ms`). `shares` = the ms are each lane's share of the round it ran in (world 2, agreed times): every
+/// lane runs once per cycle, so the shares add up to the cycle. Else each is that lane's whole cycle (serial_cycle_ms):
+/// the mean of them is.
+pub(super) fn serial_arm_rate(n: usize, tok: f64, ms: f64, shares: bool) -> f64 {
+    if shares { tok / ms } else { n as f64 * tok / ms }
+}
+
 pub(super) fn shared_probe_due(ctr: u32, scale_unlearned: bool) -> bool {
     ctr >= if scale_unlearned { SHARED_PROBE_FIRST } else { SHARED_PROBE_EVERY }
 }

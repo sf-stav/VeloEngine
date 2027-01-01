@@ -282,7 +282,7 @@
         let local = |r: usize, n_before: usize| -> Result<u32> {
             if r == 2 && n_before >= 2 { anyhow::bail!("CUDA_ERROR_OUT_OF_MEMORY (model)") } else { Ok(n_before as u32 + 1) }
         };
-        // WITHOUT the agree (today's world-2 behaviour): the stores diverge — the C2 bug, reproduced
+        // WITHOUT the agree: the stores diverge — the C2 bug, reproduced
         let plain: Vec<(usize, usize)> = (0..W).map(|r| {
             let mut st: CkptStore<u32> = CkptStore::new(1, 8);
             st.begin_aligned(0, 0, 2048);

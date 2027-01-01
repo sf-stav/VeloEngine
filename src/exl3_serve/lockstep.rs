@@ -19,6 +19,10 @@ const WP_SITES: [&str; 8] = ["fenceA", "xchg", "fenceB", "pv_xchg", "pv_agree", 
 
 const WP_EDGES_US: [u64; 5] = [20, 50, 200, 1000, 2000];
 
+/// Rounds of this boot whose MTP drafts, confidences or proposal probabilities came out different on the two ranks and
+/// were repaired (`head_draft`).
+static MTP_DRAFT_REPAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl WaitProf {
     #[inline]
     pub(super) fn rec(&mut self, site: usize, t0: std::time::Instant, s0: u64) {
@@ -146,6 +150,113 @@ impl TpSync {
         }
     }
 
+    /// `pre_verify` for a round whose draft came from the MTP head, with a repair instead of a stop.
+    ///
+    /// Every rank drafts on its own, and the two drafts are NOT bound to be equal: a sampled draft is drawn
+    /// from a proposal each rank computed itself, and the residuals it is computed from can differ across
+    /// ranks in the low bits (the reason `df2_draft` exists). One f16 step in one draft logit then gives
+    /// another drawn token, or another confidence, and the lockstep compare ended the engine over it. Neither
+    /// is an error: WHICH drafts are proposed never changes what the verify may emit, as long as both ranks
+    /// verify the same ones.
+    ///
+    /// So: same lockstep step, same width and same number of head passes, but different drafts or confidences
+    /// = the head ships its draft over the control stream and the node verifies that one (Some). The node then
+    /// holds the head's confidences too, so the draft calibrator (and with it the next round's draft depth)
+    /// stays replicated, and the round's agree after the verify still compares every word of both ranks. A
+    /// different width or pass count stays fatal: the passes hold collectives, that cannot be repaired.
+    ///
+    /// A real-q verify also judges every draft by the probability it was proposed with, so the proposal rows are
+    /// compared and repaired like the drafts: equal tokens with a q' one bit apart can be accepted on one rank only.
+    /// Costs an equal round nothing but that one row readback (same exchange, same agree as `pre_verify`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pre_verify_drafted(&mut self, lane: usize, p: usize, w: usize, drafts: &[i32], confs: &[f32], launched: usize,
+                                     rq: &mut dyn FnMut() -> Result<Vec<u32>>) -> Result<Option<crate::exl3_forward::HeadDraft>> {
+        // world > 2 keeps the hub compare; no control stream (the harness) or the slot-race probe = the strict form
+        if self.world > 2 || self.ctl.is_empty() || crate::net::race_probe_hold_ms() > 0 {
+            self.pre_verify(w, drafts, launched)?;
+            return Ok(None);
+        }
+        let rows = rq()?;
+        let digest = |d: &[i32], c: &[f32], r: &[u32]|
+            fnv32(0x5EED, d.iter().map(|&x| x as u32).chain(c.iter().map(|x| x.to_bits())).chain(crate::wp24::judged_words(r)));
+        let step = agree_field(self.step + 1, AGREE_PV);
+        let h = digest(drafts, confs, &rows);
+        // a tag of its own (0x9C..): a rank in another kind of round is caught by the exchange word itself
+        let tag = 0x9C00_0000u32 | (step as u32 & 0xFFFF);
+        let mine = [tag, w as u32, h, launched as u32];
+        let (t0, s0) = (std::time::Instant::now(), crate::net::wait_sleeps());
+        let peer = crate::net::exchange_u32s(&mine, 4 + 4)?; // + the 16-byte tail guard (as pre_verify)
+        self.wp.rec(3, t0, s0);
+        if peer[0] != tag || peer[1] != mine[1] || peer[3] != mine[3] {
+            crate::net::abort_link();
+            anyhow::bail!("TP pre-verify FAILED (round {}): this rank width {w} drafts {h:08x} head passes launched {launched}, \
+                           peer {peer:?} [tag, width, drafts + confidences + proposals, launched] — ranks chose different verify widths or \
+                           speculative head-pass launches; link aborted before the verify", self.step + 1);
+        }
+        let head = if peer[2] == h { None } else { self.head_draft(lane, p, drafts, confs, &rows)? };
+        let agreed = head.as_ref().map_or(h, |d| digest(&d.drafts, &d.confs, &d.rq));
+        let (t0, s0) = (std::time::Instant::now(), crate::net::wait_sleeps());
+        let r = tp_agree_eq(step, w, w + 1, agreed);
+        self.wp.rec(4, t0, s0);
+        if let Err(why) = r {
+            crate::net::abort_link();
+            anyhow::bail!("TP pre-verify agree FAILED (round {}, draft width {w}, drafts + confidences + proposals {agreed:08x}: {why}) — ranks \
+                           hold different drafts; link aborted before the verify", self.step + 1);
+        }
+        self.pre_agrees += 1;
+        Ok(head)
+    }
+
+    /// The repair of `pre_verify_drafted` and of a packed round: the head ships its draft and keeps it (None), the node
+    /// receives it (Some). Both ranks are here, or neither: each has just read the other's words in the same exchange.
+    /// A failure aborts the link, so the peer is not left waiting. `rows` = this rank's proposal rows (empty = no real-q
+    /// draft). A packed round passes the drafts of all its lanes end to end, with the first lane's slot and position.
+    pub(super) fn head_draft(&mut self, lane: usize, p: usize, drafts: &[i32], confs: &[f32], rows: &[u32])
+                             -> Result<Option<crate::exl3_forward::HeadDraft>> {
+        let round = self.step + 1;
+        self.head_draft_ship(lane, p, drafts, confs, rows).map_err(|e| {
+            crate::net::abort_link();
+            e.context(format!("TP pre-verify repair FAILED (round {round}, lane {lane}, p {p})"))
+        })
+    }
+
+    fn head_draft_ship(&mut self, lane: usize, p: usize, drafts: &[i32], confs: &[f32], rows: &[u32])
+                       -> Result<Option<crate::exl3_forward::HeadDraft>> {
+        use crate::tp_serve::ServingMsg;
+        let w = drafts.len();
+        let n = MTP_DRAFT_REPAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let say = n <= 8 || n.is_power_of_two(); // a line each at first, then ever fewer
+        if self.rank == 0 {
+            let msg = ServingMsg::MtpDraft { lane: lane as u32, p: p as u64, tokens: drafts.to_vec(),
+                                             confs: confs.iter().map(|c| c.to_bits()).collect(), rq: rows.to_vec() };
+            for s in self.ctl.iter_mut() { crate::tp_serve::send_serving(s, &msg)?; }
+            if say {
+                // the head sees two unequal hashes, not which part differs (the node's line says that)
+                crate::reprintln!("[tp] the other box holds different drafts, confidences or proposal probabilities (lane {lane}, p {p}, \
+                                   {w} drafts): it verifies this head's draft ({n} so far this boot)");
+            }
+            return Ok(None);
+        }
+        match crate::tp_serve::recv_serving(&mut self.ctl[0])? {
+            ServingMsg::MtpDraft { lane: l, p: pp, tokens, confs: c, rq } => {
+                anyhow::ensure!(l as usize == lane && pp as usize == p && tokens.len() == w && c.len() == confs.len(),
+                    "TP control plane out of step: the head's MTP draft is for lane {l} at p {pp} ({} drafts); this rank is at lane {lane} p {p} \
+                     ({w} drafts)", tokens.len());
+                let c: Vec<f32> = c.into_iter().map(f32::from_bits).collect();
+                if say && tokens == drafts && c == confs {
+                    crate::reprintln!("[tp] this box drew the same {w} drafts with other proposal probabilities (lane {lane}, p {p}): the \
+                                       head's are used ({n} so far this boot)");
+                } else if say {
+                    let other = tokens.iter().zip(drafts).filter(|(a, b)| a != b).count();
+                    crate::reprintln!("[tp] this box drafted differently (lane {lane}, p {p}): {other} of {w} draft tokens differ (0 = only \
+                                       confidences); the head's draft is verified ({n} so far this boot)");
+                }
+                Ok(Some(crate::exl3_forward::HeadDraft { drafts: tokens, confs: c, rq }))
+            }
+            other => anyhow::bail!("TP control plane out of step: expected MtpDraft, got {other:?}"),
+        }
+    }
+
     /// Whether this rank sits on a serve control plane (false in the harness / at TP=1).
     pub(crate) fn has_ctl(&self) -> bool { !self.ctl.is_empty() }
 
@@ -264,17 +375,24 @@ impl TpSync {
     /// the exchange and the agree carry is R (<= 16; AGREE16 made the token's 5-bit field exact
     /// up to 31), the accept byte carries m0; `--tp-width-drill N` lies about a pack of R = N rows
     /// HERE (before the verify), so the drill proves the guard fires before the verify.
-    pub(super) fn pre_verify_pack(&mut self, r: usize, m0: usize, words: &[i32], launched: usize) -> Result<()> {
+    ///
+    /// Returns true when the ranks agree on the lockstep step, R and the head passes but hold different pack words.
+    /// With batched drafting (fixed depth, no confidences) that is what two boxes drawing different tokens look like
+    /// (see `pre_verify_drafted`); the caller then takes the head's drafts (`Exl3Scheduler::pack_repair`), which ends
+    /// in the `pack_agree` skipped here: any OTHER difference in the words still fails there, before the verify.
+    /// `rows_hash` = `pack_rows_hash` of the proposal rows, part of the same hash and repaired the same way; 0 where they
+    /// are not compared (`repairs_packs` false: a difference in them alone must not end a round that may still agree).
+    pub(super) fn pre_verify_pack(&mut self, r: usize, m0: usize, words: &[i32], rows_hash: u32, launched: usize) -> Result<bool> {
         let r_said = self.width_said(r);
         if self.world > 2 {
             let mut x = crate::net::link_hub(self.deadline_ms)?;
-            return self.pre_verify_hub(&mut x, r_said, words, launched);
+            return self.pre_verify_hub(&mut x, r_said, words, launched).map(|()| false);
         }
         let step = agree_field(self.step + 1, AGREE_PV);
         // a domain of its own (tag 0x9F.., seed 0x9AC5_0001): a rank that planned a PACK where its peer ran
         // a lone round (whose pre-verify uses 0x9E.. / 0x5EED) is caught by the exchange word itself,
         // exactly, not by two hashes over different word lists happening to differ
-        let h = fnv32(0x9AC5_0001, words.iter().map(|&d| d as u32));
+        let h = fnv32(0x9AC5_0001, words.iter().map(|&d| d as u32).chain([rows_hash]));
         let tag = 0x9F00_0000u32 | (step as u32 & 0xFFFF);
         let mine = [tag, r_said as u32, h, launched as u32];
         // the race probe's deterministic alignment, exactly as `pre_verify` applies it (the pack's
@@ -291,14 +409,32 @@ impl TpSync {
         let (t0, s0) = (std::time::Instant::now(), crate::net::wait_sleeps());
         let peer = crate::net::exchange_u32s(&mine, 4 + 4)?; // + the 16-byte tail guard
         self.wp.rec(3, t0, s0);
+        if peer[0] == tag && peer[1] == mine[1] && peer[2] != h && peer[3] == mine[3] && self.repairs_packs() {
+            return Ok(true);
+        }
         if peer != mine {
             crate::net::abort_link();
             anyhow::bail!("TP pack pre-verify FAILED (round {}): this rank R = {r_said} rows, pack hash {h:08x} (combined over every \
-                           segment's rows, slot, position, bonus, sampler and drafts), head passes launched {launched}; peer {:?} \
+                           segment's rows, slot, position, bonus, sampler, drafts and proposals), head passes launched {launched}; peer {:?} \
                            [tag, R, hash, launched] — device_epoch&7 = {}, xchg gen&7 = {} — ranks chose different packs (row total, \
                            slots, drafts or speculative head-pass launches); this rank's pack: {}; link aborted before the packed verify",
                           self.step + 1, peer, e_last & 7, g & 7, crate::lane_pack::describe_pre_words(words));
         }
+        self.pack_agree(r_said, m0, words, rows_hash)?;
+        Ok(false)
+    }
+
+    /// Whether a packed round whose two drafts differ is repaired here instead of ended: world 2 with a control stream
+    /// to ship the head's draft on, and batched drafting. The same on both ranks.
+    pub(super) fn repairs_packs(&self) -> bool {
+        self.world <= 2 && !self.ctl.is_empty() && crate::lane_pack::draft_batched()
+    }
+
+    /// The fence of `pre_verify_pack` (its agree token: R, the first segment's rows, the pack hash), on its own because
+    /// a repaired pack agrees on the words and the proposal rows it was repaired to.
+    pub(super) fn pack_agree(&mut self, r_said: usize, m0: usize, words: &[i32], rows_hash: u32) -> Result<()> {
+        let step = agree_field(self.step + 1, AGREE_PV);
+        let h = fnv32(0x9AC5_0001, words.iter().map(|&d| d as u32).chain([rows_hash]));
         let (t0, s0) = (std::time::Instant::now(), crate::net::wait_sleeps());
         let rr = tp_agree_eq(step, m0, r_said, h);
         self.wp.rec(4, t0, s0);
@@ -613,6 +749,20 @@ pub(super) fn fnv32(h: u32, words: impl Iterator<Item = u32>) -> u32 {
             h ^= b as u32;
             h = h.wrapping_mul(0x0100_0193);
         }
+    }
+    h
+}
+
+/// The proposal rows a packed verify judges with, as one word of its pre-verify compare. `segs` = (drafts, real-q) of
+/// each segment, `rows` = the packed scratch's list from row 0; no rows = 0. Only the drafted rows of real-q segments
+/// count: a segment's last row and a greedy segment's rows are never written and hold whatever was there before.
+pub(super) fn pack_rows_hash(segs: impl Iterator<Item = (usize, bool)>, rows: &[u32]) -> u32 {
+    use crate::wp24::{judged_words, RQ_ROW};
+    if rows.is_empty() { return 0; }
+    let (mut h, mut row0) = (0u32, 0usize);
+    for (k, ratio) in segs {
+        if ratio { h = fnv32(h, judged_words(&rows[row0 * RQ_ROW..(row0 + k) * RQ_ROW])); }
+        row0 += k + 1;
     }
     h
 }

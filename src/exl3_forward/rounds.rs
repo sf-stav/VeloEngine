@@ -104,11 +104,11 @@ step (no draft fits before the sparse switch)"));
     pub fn mtp_round_adaptive(&self, sc: &mut Scratch, head: &DraftHead, slot: usize, kmax: usize,
                               b: i32, p: usize, tap_row: usize,
                               keep: &mut dyn FnMut(usize, f32) -> bool,
-                              pre_verify: Option<&mut dyn FnMut(usize, &[i32], usize) -> Result<()>>)
+                              pre_verify: Option<&mut PreVerifyHook<'_>>)
                               -> Result<(MtpRoundOut, Vec<f32>)> {
         // S-B9-CF-PACK4: the draft half is `mtp_draft_adaptive` (its statements moved there
         // unchanged, in order) so the packed arm drafts each request with this very code.
-        let DraftHalf { drafts, confs, w, launched, wasted, spec, tp0, tp1 } =
+        let DraftHalf { mut drafts, mut confs, w, launched, wasted, spec, tp0, tp1 } =
             self.mtp_draft_adaptive(sc, head, slot, kmax, b, p, tap_row, keep)?;
         let tp2 = tp1;
         // TP-I (latent TP-H defect, found while collecting routing histograms): with the sharded
@@ -135,7 +135,20 @@ step (no draft fits before the sparse switch)"));
         }
         // TP-D: the caller's pre-verify hook (the TP width/drafts agree) — after every draft pass,
         // before the verify graph (whose width selects the barrier sequence) launches
-        if let Some(f) = pre_verify { f(w, &drafts, launched)?; }
+        if let Some(f) = pre_verify {
+            // a real-q verify judges each draft with the proposal row it was drawn from: draft and rows travel together
+            let nq = if sc.rq_live && sc.rq_mode == 2 { w * crate::wp24::RQ_ROW } else { 0 };
+            let head_draft = {
+                let sc = &*sc;
+                let mut rq = || self.rq_rows(sc, nq);
+                f(w, &drafts, &confs, launched, &mut rq)?
+            };
+            if let Some(h) = head_draft {
+                self.adopt_head_draft(sc, w, nq, &h)?;
+                drafts = h.drafts;
+                confs = h.confs;
+            }
+        }
         let out = self.mtp_verify(sc, slot, w, b, p, drafts, [tp0, tp1, tp2])?;
         if spec {
             // HOST: where this lane's next round starts (a round elsewhere = a new request)
@@ -145,6 +158,36 @@ step (no draft fits before the sparse switch)"));
         }
         self.head_reprime(sc, head, slot, p, &out.drafts[..out.a])?;
         Ok((out, confs))
+    }
+
+    /// The first `nq` words of a scratch's real-q proposal rows, for the ranks to compare and the head to ship with its
+    /// drafts (0 = none).
+    pub(crate) fn rq_rows(&self, sc: &Scratch, nq: usize) -> Result<Vec<u32>> {
+        if nq == 0 { return Ok(Vec::new()); }
+        anyhow::ensure!(sc.rq_list.len() >= nq, "pre-verify: the scratch holds {} proposal words, {nq} needed", sc.rq_list.len());
+        let mut rows = vec![0u32; nq];
+        self.dtoh_into(&sc.rq_list.slice(0..nq), &mut rows)?;
+        Ok(rows)
+    }
+
+    /// Put the head's draft where the verify reads this rank's own: `d_dev` (the accept rows compare against
+    /// it) and the proposal rows. Nothing else of the draft half survives into the round: the verify re-uploads
+    /// its tokens from the host list, reuses a prebuilt n-gram row only where its token is the same
+    /// (`wp05_verify_stage`), and `head_reprime` rewrites the head's rows of the accepted drafts.
+    fn adopt_head_draft(&self, sc: &mut Scratch, w: usize, nq: usize, h: &HeadDraft) -> Result<()> {
+        anyhow::ensure!(h.drafts.len() == w && h.confs.len() == w && h.rq.len() == nq && w <= sc.d_dev.len() && nq <= sc.rq_list.len(),
+                        "the head's draft does not fit this round: {} drafts, {} confidences, {} proposal words; this rank has width {w} \
+                         and {nq} proposal words", h.drafts.len(), h.confs.len(), h.rq.len());
+        self.dsync()?; // every draft pass (a wasted speculative one too) has written d_dev / rq_list
+        let mut d = h.drafts.clone();
+        d.resize(sc.d_dev.len(), 0);
+        self.dev.htod_copy_into(d, &mut sc.d_dev)?;
+        if nq > 0 {
+            let mut rows = h.rq.clone();
+            rows.resize(sc.rq_list.len(), u32::MAX);
+            self.dev.htod_copy_into(rows, &mut sc.rq_list)?;
+        }
+        Ok(())
     }
 
     /// The verify half of an MTP round (shared by `mtp_round` and `mtp_round_adaptive`):

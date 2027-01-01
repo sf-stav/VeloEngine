@@ -195,6 +195,13 @@ pub enum ServingMsg {
     /// lockstep agree); with ONE draft and ONE proposal law on every rank the real-q verify is
     /// rank-identical. `lane`/`p` are the tripwire: a node at another lane or position is out of step.
     Df2Draft { lane: u32, p: u64, tokens: Vec<u32>, q_rows: Vec<u32>, cand_tok: Vec<u32>, cand_q: Vec<u32> },
+    /// The HEAD's MTP draft of one round, sent ONLY when the pre-verify exchange showed that the two
+    /// ranks drafted the same NUMBER of tokens but not the same tokens, confidences or proposal
+    /// probabilities: the draft ids, their confidences (f32 as bits) and, on a real-q round, the
+    /// top-32 proposal rows the verify judges them with (`wp24::RQ_ROW` words per draft; empty
+    /// otherwise). The node verifies the head's draft instead of its own. `lane`/`p` are the
+    /// out-of-step tripwire, as on `Df2Draft`.
+    MtpDraft { lane: u32, p: u64, tokens: Vec<i32>, confs: Vec<u32>, rq: Vec<u32> },
     /// Worker node → head: boot/setup error payload matching `cluster::Msg::Error` on the
     /// retained control stream after `watch.disarm(&streams)`.
     Error { msg: String },
@@ -343,6 +350,22 @@ mod tests {
                 assert_eq!((lane, p, tokens, cand_tok), (3, 811, vec![13, 4844, 6088], vec![1, 2, 3, 4]));
                 assert_eq!(q_rows.iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>(), q);
                 assert_eq!(cand_q.iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>(), q);
+            }
+            other => panic!("decoded {other:?}"),
+        }
+    }
+    /// The head's MTP draft (pre-verify repair) round-trips exactly: a confidence one f16 step apart
+    /// (19.109375 against 19.125) must arrive as the bits the head sent, and the u32::MAX pads survive.
+    #[test]
+    fn mtp_draft_frame_serde_round_trips_exactly() {
+        let confs = [19.109375f32, 18.125];
+        let m = ServingMsg::MtpDraft { lane: 2, p: 20_481, tokens: vec![13, 0], confs: confs.iter().map(|c| c.to_bits()).collect(),
+                                       rq: vec![7, u32::MAX, 0.25f32.to_bits()] };
+        match serde_json::from_str::<ServingMsg>(&serde_json::to_string(&m).unwrap()).unwrap() {
+            ServingMsg::MtpDraft { lane, p, tokens, confs: c, rq } => {
+                assert_eq!((lane, p, tokens), (2, 20_481, vec![13, 0]));
+                assert_eq!(c.iter().map(|&b| f32::from_bits(b)).collect::<Vec<_>>(), confs);
+                assert_eq!(rq, vec![7, u32::MAX, 0.25f32.to_bits()]);
             }
             other => panic!("decoded {other:?}"),
         }

@@ -16,11 +16,13 @@
         }
     }
 
-    /// veloGB10 #44 (latent note): the packed-prefill WP16 checkpoint allocation carries the same world > 2 agreement as
+    /// veloGB10 #44 (latent note): the packed-prefill WP16 checkpoint allocation carries the same agreement as
     /// prefill_range (TP-4D, audit C2), so enabling packing under TP later cannot desynchronise the checkpoint stores.
+    /// The pool's restore allocates from the same stores and agrees too (world 2).
     #[test]
     fn the_packed_prefill_checkpoint_alloc_is_agreed_like_prefill_range() {
         let src = src_text!("exl3_serve");
         let n = src.matches("t.wp16_alloc(n_before, r, &mut hub_err)").count();
-        assert!(n >= 2, "prefill_range and the packed pass both agree the WP16 allocation (found {n})");
+        assert!(n >= 3, "prefill_range, the packed pass and the pool restore all agree the WP16 allocation (found {n})");
+        assert!(!src.contains("acquire(|| model.ckpt_alloc())"), "no serving allocation is decided by one rank alone");
     }

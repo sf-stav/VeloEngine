@@ -1294,6 +1294,21 @@ pub struct PackDraft {
     pub wasted: bool,
 }
 
+/// The head's draft of a round, as a TP node adopts it when its own came out different (see
+/// `TpSync::pre_verify_drafted`): the w drafts, their confidences and, on a real-q round, the w
+/// proposal rows of `Scratch::rq_list` the drafts were drawn from (empty otherwise).
+pub struct HeadDraft {
+    pub drafts: Vec<i32>,
+    pub confs: Vec<f32>,
+    pub rq: Vec<u32>,
+}
+
+/// The pre-verify hook of `mtp_round_adaptive`: (verify width w, the w drafts, their confidences, head
+/// passes launched, a reader of this rank's proposal rows). Some = verify THIS draft, not the one passed in.
+/// The reader costs a device read, so the hook calls it only where the ranks compare the rows (world 2).
+pub type PreVerifyHook<'a> =
+    dyn FnMut(usize, &[i32], &[f32], usize, &mut dyn FnMut() -> Result<Vec<u32>>) -> Result<Option<HeadDraft>> + 'a;
+
 /// S-B9-CF-PACK4: what the draft half of an adaptive round hands to its verify.
 struct DraftHalf {
     /// the w verified drafts, clamped to the vocabulary

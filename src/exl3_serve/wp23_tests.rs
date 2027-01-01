@@ -117,3 +117,63 @@
         assert_eq!(b, vec![0, 1, 1, 2, 2, 3, 3, 3, 3, 3]); // MTP26/DEPTH: k window 7 -> 10 (buckets unchanged, coarse bins)
         assert!(b.iter().all(|&x| x < WP23_DEPTH_BUCKETS));
     }
+
+    /// World 2: `agreed_depth` is the confidence stop's own width when every draft scores the same rate.
+    #[test]
+    fn agreed_depth_is_the_stop_rule_on_one_rate() {
+        for kmax in 1..=10usize {
+            for q in 0..=100 {
+                let (rate, target) = (q as f64 / 100.0, 0.4);
+                // the loop of `mtp_draft_adaptive` with the scheduler's `keep`
+                let (mut reach, mut w) = (1.0f64, kmax);
+                for i in 0..kmax {
+                    if i + 1 < kmax {
+                        reach *= rate;
+                        if reach < target { w = i + 1; break; }
+                    }
+                }
+                assert_eq!(agreed_depth(rate, target, kmax), w, "rate {rate} kmax {kmax}");
+            }
+        }
+        assert_eq!([0.5, 0.6, 0.7, 0.8, 0.9, 1.0].map(|p| agreed_depth(p, 0.4, 10)), [2, 2, 3, 5, 9, 10]);
+        // the cost guard's higher target drafts less
+        assert!(agreed_depth(0.8, 0.6, 10) < agreed_depth(0.8, 0.4, 10));
+    }
+
+    /// The rate behind it: 4 drafts for the first request of a boot, the server's mean for a later one, then the
+    /// request's own accept counts, which a round cut short by its depth does not pull down.
+    #[test]
+    fn accept_rate_starts_from_the_mean_and_follows_the_request() {
+        let mut c = cal(true);
+        let fresh = AcceptRate::default();
+        assert_eq!(c.mean(), 0.75);
+        assert_eq!(agreed_depth(fresh.rate(c.mean()), 0.4, 10), 4);
+        for j in 0..400 { c.add_label(j % 3, 20.5, j % 2 == 0); }
+        assert!((c.mean() - 0.5).abs() < 0.02, "{}", c.mean());
+        assert_eq!(fresh.rate(c.mean()), c.mean());
+        // every draft accepted at a depth of 2: nothing was rejected, the depth goes up
+        let mut r = fresh;
+        for _ in 0..40 { r.note(2, 2); }
+        assert!(r.rate(0.5) > 0.9 && agreed_depth(r.rate(0.5), 0.4, 10) >= 8, "{}", r.rate(0.5));
+        // 2 of 3 judged drafts accepted, whatever the width
+        let (mut a, mut b) = (fresh, fresh);
+        for _ in 0..200 { a.note(2, 3); b.note(2, 8); }
+        assert_eq!(a.rate(0.5), b.rate(0.5));
+        assert!((a.rate(0.5) - 2.0 / 3.0).abs() < 0.03, "{}", a.rate(0.5));
+        // 20 good rounds after that (prose, then code) are enough to draft deep again
+        for _ in 0..20 { a.note(5, 5); }
+        assert!(agreed_depth(a.rate(0.5), 0.4, 10) >= 7, "{}", a.rate(0.5));
+    }
+
+    /// The lone adaptive arm at world 2 takes no rank-local number into the width: the depth comes from agreed
+    /// counts and `keep` never reads the confidence. World 1 and > 2 keep the confidence stop.
+    #[test]
+    fn the_lone_round_fixes_its_depth_at_world_2() {
+        let src = src_text!("exl3_serve");
+        let f = &src[src.find("} else if self.draft_conf > 0.0 {").unwrap()..];
+        let f = &f[..f.find("self.cal.decay_step();").unwrap()];
+        assert!(f.contains("let fixed = self.tp.as_ref().map_or(false, |t| t.world == 2);"));
+        assert!(f.contains("agreed_depth(rate, target, k_eff)\n            } else { k_eff };"));
+        assert!(f.contains("{ if fixed { return true; } reach *= cal.estimate_at(i, c); reach >= target };"));
+        assert!(f.contains("mtp_round_adaptive(&mut self.sc, head, s, k_round, b, p, tap_row, &mut keep, pre)?"));
+    }

@@ -47,3 +47,40 @@
         assert!(code.contains("sampled_lone: crate::wp24::dump_on() || !self.pack_sampled,"));
         crate::opts::test_set(id, None);
     }
+
+    /// A pack's compare covers the proposal rows its verify reads and nothing else of the list: a greedy lane's rows
+    /// and each lane's last row are never written, so two boxes may hold different words there.
+    #[test]
+    fn the_rows_hash_covers_the_drafted_rows_of_real_q_lanes() {
+        use crate::wp24::{RQ_K, RQ_ROW};
+        let segs = [(2usize, true), (3, false), (1, true)]; // list rows 0..=2, 3..=6, 7..=8
+        let mut rows = vec![0u32; 9 * RQ_ROW];
+        for i in 0..9 {
+            for j in 0..RQ_K {
+                rows[i * RQ_ROW + j] = j as u32;
+                rows[i * RQ_ROW + 2 * RQ_K + j] = (1.0f32 / 32.0).to_bits();
+            }
+        }
+        let hash = |r: &[u32]| pack_rows_hash(segs.into_iter(), r);
+        let base = hash(&rows);
+        for i in 0..9usize {
+            let mut r = rows.clone();
+            r[i * RQ_ROW + 2 * RQ_K] += 1; // one bit of one q'
+            assert_eq!(hash(&r) != base, [0usize, 1, 7].contains(&i), "list row {i}");
+        }
+        assert_eq!(hash(&[]), 0, "nothing was read");
+        assert_eq!(pack_rows_hash([(2usize, false), (2, false)].into_iter(), &rows[..6 * RQ_ROW]), 0, "no real-q lane");
+    }
+
+    /// The lone round reads its rows only on the repairing path (the strict form and world > 2 return before), and
+    /// before the exchange that compares them.
+    #[test]
+    fn the_lone_compare_reads_the_rows_after_the_strict_return() {
+        let src = src_text!("exl3_serve");
+        let f = &src[src.find("pub(super) fn pre_verify_drafted(").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        let at = |pat: &str| f.find(pat).unwrap_or_else(|| panic!("missing in pre_verify_drafted: {pat}"));
+        let (strict, read, xchg) = (at("self.pre_verify(w, drafts, launched)?;"), at("let rows = rq()?;"), at("crate::net::exchange_u32s("));
+        assert!(strict < read && read < xchg);
+        assert!(at("self.head_draft(lane, p, drafts, confs, &rows)?") < at("digest(&d.drafts, &d.confs, &d.rq)"));
+    }

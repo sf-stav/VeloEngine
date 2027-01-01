@@ -215,7 +215,12 @@ struct Lane {
     /// ema_ms (the time of one round, or for the lane of a packed round one SHARE of it) does not.
     /// Read only by the Auto arm of use_shared_plain, whose job is to price one arm against the other:
     /// both sides must be the aggregate that the n clients see. 0.0 until the second round of the lane.
+    /// This rank's own clock: never read at world 2, where both ranks must make the same choice (ema_share_ms).
     ema_wall_ms: f64,
+    /// The agreed ms of this lane's speculative rounds (its share of a packed one), at the weight of ema_wall_ms: what
+    /// the choice reads at world 2. ema_ms is the same quantity with a memory of 64 rounds, too slow for it: a lane
+    /// that ran alone and now shares its rounds would be priced as alone for dozens of rounds.
+    ema_share_ms: f64,
     /// P18 SPEC8K: the instant round_account finished the previous round of this lane, the anchor for
     /// ema_wall_ms.
     last_wall: Option<std::time::Instant>,
@@ -699,12 +704,22 @@ pub(crate) struct CostFit {
     n: usize,
 }
 
-/// WP23 per-lane state: the cost fit, the last round's target, rounds by verified draft width.
+/// How often this request's drafts are accepted, as decayed counts of judged and accepted drafts (a round's drafts
+/// after its first reject were never judged). Built from agreed accept counts only, so it is equal on every TP rank.
+#[derive(Clone, Copy, Debug, Default)]
+struct AcceptRate {
+    judged: f64,
+    accepted: f64,
+}
+
+/// WP23 per-lane state: the cost fit, the last round's target, rounds by verified draft width; `accept` = the lane's
+/// draft acceptance (read by the lone round at world 2, `agreed_depth`).
 #[derive(Clone, Copy, Debug, Default)]
 struct Wp23Lane {
     fit: CostFit,
     target: f64,
     widths: [usize; crate::exl3_forward::MTP_MAX_K + 1],
+    accept: AcceptRate,
 }
 
 /// `--sched-trace` state: the `<think>` / `</think>` ids (resolved once) and per slot (admit_seq, history entries

@@ -394,10 +394,10 @@ impl Exl3Scheduler {
                     st.extend(slot, &key[pos..end]);
                     if crate::exl3_forward::wp16_due(end, n, c) || tail == Some(end) {
                         let model = &self.model;
-                        // TP-4D (audit C2): at world > 2 the allocation outcome is agreed across ranks (a rank-local
-                        // failure would desynchronise the checkpoint stores); world <= 2: the plain local alloc.
+                        // TP-4D (audit C2): the allocation outcome is agreed across ranks (a rank-local failure would
+                        // desynchronise the checkpoint stores); no TP: the plain local alloc.
                         let n_before = st.n_alloc;
-                        let mut tp_alloc = self.tp.as_mut().filter(|t| t.world > 2);
+                        let mut tp_alloc = self.tp.as_mut();
                         let mut hub_err: Option<anyhow::Error> = None;
                         let got = st.acquire(|| {
                             let r = model.ckpt_alloc();

@@ -243,6 +243,8 @@ impl Exl3Scheduler {
                     l.ema_ms = 0.0;
                     l.ema_tok = 0.0;
                     l.ema_n = 0;
+                    l.ema_share_ms = 0.0;
+                    l.wp23.accept = AcceptRate::default();
                     l.reprobe.armed_for_probe();
                     armed.push((s, steps, ev));
                 }
