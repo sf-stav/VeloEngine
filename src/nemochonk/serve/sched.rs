@@ -1620,6 +1620,7 @@ fn step_prefill_chunk(
                 ctx.k
                     .ptx
                     .dtod_async(dst, dp(&ctx.slots[slot_idx].slot_h_final), dim * 2)?;
+                ctx.k.lm_head_f32(&ctx.model.output, dp(&ctx.sc.h_final), dp(&ctx.sc.logits_f32), 1)?;
                 sample_single_logit_row(ctx, req)?
             }
         } else {

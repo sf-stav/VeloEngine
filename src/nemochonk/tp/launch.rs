@@ -1637,6 +1637,10 @@ fn node_loop(
             TpOp::CopySlotHFinalToScRow { slot_idx, sc_row } => {
                 let dst = dp(&sc.h_final) + (sc_row * model.cfg.dim * 2) as u64;
                 k.ptx.dtod_async(dst, dp(&slots[slot_idx].slot_h_final), model.cfg.dim * 2)?;
+                // The head samples from this row next: each rank needs the logits of its own half of the vocabulary.
+                if sc_row == 0 {
+                    k.lm_head_f32(&model.output, dp(&sc.h_final), dp(&sc.logits_f32), 1)?;
+                }
             }
             TpOp::BatchedPrefill {
                 lanes,
