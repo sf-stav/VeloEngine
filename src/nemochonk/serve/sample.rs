@@ -19,6 +19,13 @@ pub struct RowSampleCfg {
     pub seed_explicit: bool,
 }
 
+impl RowSampleCfg {
+    /// The same settings for rows that already carry their penalties.
+    pub fn without_penalties(&self) -> Self {
+        Self { repetition_penalty: 1.0, frequency_penalty: 0.0, presence_penalty: 0.0, ..self.clone() }
+    }
+}
+
 impl Default for RowSampleCfg {
     fn default() -> Self {
         Self {

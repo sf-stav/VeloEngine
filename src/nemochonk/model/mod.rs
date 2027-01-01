@@ -1186,7 +1186,7 @@ fn run_dsa_mixer_opt_tree(
     let pb_ptr = cache.idx_pb_ptr();
     if dsa.indexer.is_some() && pb_ptr != 0 {
         if pos_ptr != 0 {
-            k.dsa_page_bounds_build_dyn(cache.idx_k_ptr(), pb_ptr, pos_ptr, sc.idx_max_pages)?;
+            k.dsa_page_bounds_build_dyn(cache.idx_k_ptr(), pb_ptr, pos_ptr, m, sc.idx_max_pages)?;
         } else {
             let first_p = start_pos / DSA_PAGE_SIZE;
             let end_p = (start_pos + m) / DSA_PAGE_SIZE;
@@ -4823,7 +4823,7 @@ fn forward_mtp_core(
         let pb_ptr = mtp_cache.idx_pb_ptr();
         if mtp.dsa.indexer.is_some() && pb_ptr != 0 {
             if pos_ptr != 0 {
-                k.dsa_page_bounds_build_dyn(mtp_cache.idx_k_ptr(), pb_ptr, pos_ptr, sc.idx_max_pages)?;
+                k.dsa_page_bounds_build_dyn(mtp_cache.idx_k_ptr(), pb_ptr, pos_ptr, m, sc.idx_max_pages)?;
             } else {
                 let first_p = start_pos / DSA_PAGE_SIZE;
                 let end_p = (start_pos + m) / DSA_PAGE_SIZE;
@@ -6548,6 +6548,7 @@ fn run_dsa_mixer_batched(
             pb_ptrs,
             dp(&sc.batch_row_starts),
             dp(&sc.batch_row_pos),
+            m_tot,
             batch_b,
             sc.idx_max_pages,
         )?;
@@ -6689,8 +6690,8 @@ fn run_dsa_mixer_batched(
     };
 
     let max_sp_fit = (cudarc::driver::DeviceSlice::len(&sc.dsa_partial_m) / (m_tot * dsa_hn).max(1))
-        .max(1)
         .min(DSA_SPLITS_MAX);
+    ensure!(max_sp_fit >= 1, "batched pass of {m_tot} rows exceeds the DSA partial buffers");
     if !any_sparse && shared_prefix >= 256 && batch_b >= 2 && m_tot >= 2 && max_sp_fit >= 2 {
         let n_pref = dsa_dynamic_splits(m_tot, dsa_hn, shared_prefix, (max_sp_fit / 2).max(1));
         let n_suf = (max_sp_fit - n_pref).clamp(1, n_pref.max(1));
@@ -7041,7 +7042,7 @@ pub fn forward_trunk_batched_lanes_with_taps_w4c(
 
 /// Packed Multi-Prompt Batched Prefill Pass (`ST-PF-026` / `ST-PF-018`):
 /// runs ONE 40/52-block weight sweep over `m_tot` concatenated uncached prefill tokens across
-/// `1..=32` lanes (`m_tot <= sc.max_m` when dense & non-Helix, `sc.helix_m_cap` on Helix, `32`
+/// `1..=32` lanes (`m_tot <= min(sc.max_m, sc.dsa_partial_rows)` when dense & non-Helix, `sc.helix_m_cap` on Helix, `32`
 /// when any lane is in the sparse regime), optionally gathering finished lanes' tail `h_final` rows
 /// into `[0..done_lanes.len())` and running ONE batched `lm_head_f32`!
 #[allow(clippy::too_many_arguments)]
@@ -7095,7 +7096,7 @@ pub fn forward_trunk_batched_lanes_prefill(
     } else if sc.helix_world > 1 {
         sc.helix_m_cap
     } else {
-        sc.max_m
+        sc.max_m.min(sc.dsa_partial_rows)
     };
     ensure!(
         m_tot >= 1 && m_tot <= m_cap,
@@ -8064,6 +8065,7 @@ fn forward_mtp_batched_lanes_body(
                 pb_ptrs,
                 dp(&sc.batch_row_starts),
                 dp(&sc.batch_row_pos),
+                batch_b, // one row per lane
                 batch_b,
                 sc.idx_max_pages,
             )?;

@@ -3623,17 +3623,18 @@ fn step_decode_req(
         } else {
             let target_rows = topk64_vocab_parallel(ctx.k, ctx.model, ctx.xport, ctx.sc, m, 64)?;
             let raw_lp = want_lp.then(|| target_rows.clone());
-            // `vp_tops_extract` mutates `logits_f32` in-place when `has_pen` had a live `hist_ptr`: skip CPU re-apply!
-            let tc_opt = if has_pen && ctx.sc.pen_hist_ptr_opt(slot_idx) != 0 {
-                None
+            // `vp_tops_extract` mutates `logits_f32` in-place when `has_pen` had a live `hist_ptr`: the penalties
+            // are in the rows already, for the history and for the drafts before each row.
+            let (cfg, tc_opt) = if has_pen && ctx.sc.pen_hist_ptr_opt(slot_idx) != 0 {
+                (req.job.sample.without_penalties(), None)
             } else {
-                Some(&req.token_counts)
+                (req.job.sample.clone(), Some(&req.token_counts))
             };
             let out = verify_leviathan_rows(
                 target_rows,
                 &drafts,
                 &qdists,
-                &req.job.sample,
+                &cfg,
                 tc_opt,
                 &mut req.rng,
             );
@@ -4841,12 +4842,16 @@ fn step_decode_batched(
                         let slice = target_rows[r0..r0 + rlen].to_vec();
                         let has_pen = has_penalties(&req.job.sample)
                             && ctx.sc.pen_hist_ptr_opt(lanes[b].slot_idx) != 0;
-                        let tc_opt = if has_pen { None } else { Some(&req.token_counts) };
+                        let (cfg, tc_opt) = if has_pen {
+                            (req.job.sample.without_penalties(), None)
+                        } else {
+                            (req.job.sample.clone(), Some(&req.token_counts))
+                        };
                         let out = verify_leviathan_rows(
                             slice,
                             &drafts_all[b],
                             &qdists_all[b],
-                            &req.job.sample,
+                            &cfg,
                             tc_opt,
                             &mut req.rng,
                         );
@@ -5656,7 +5661,7 @@ fn try_step_packed_prefills(
 
     let dsa_topk = ctx.model.cfg.dsa.topk;
     let hw = ctx.slots[active[ready_idxs[0]].slot_idx].helix_world;
-    let dense_cap = if hw > 1 { ctx.sc.helix_m_cap } else { ctx.sc.max_m };
+    let dense_cap = if hw > 1 { ctx.sc.helix_m_cap } else { ctx.sc.max_m.min(ctx.sc.dsa_partial_rows) };
 
     let mut packed_sel: Vec<(usize, usize, usize)> = Vec::new();
     let mut tot_rows = 0usize;

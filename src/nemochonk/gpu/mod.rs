@@ -6549,7 +6549,9 @@ impl NemoChonkKernels {
                 .v(0u64)
                 .v(0u64)
                 .v(first_page as i32)
-                .v(max_pages as i32),
+                .v(max_pages as i32)
+                .v(0i32)
+                .v(0i32),
         )
     }
 
@@ -6558,6 +6560,7 @@ impl NemoChonkKernels {
         idx_k_cache: u64,
         page_bounds: u64,
         pos_ptr: u64,
+        m: usize,
         max_pages: usize,
     ) -> Result<()> {
         if page_bounds == 0 || idx_k_cache == 0 || pos_ptr == 0 {
@@ -6565,7 +6568,7 @@ impl NemoChonkKernels {
         }
         self.launch(
             "nemochonk_dsa_page_bounds_build",
-            (1, 1, 1),
+            (1, m.div_ceil(256) as u32 + 1, 1),
             (128, 1, 1),
             0,
             KArgs::new()
@@ -6577,7 +6580,9 @@ impl NemoChonkKernels {
                 .v(0u64)
                 .v(0u64)
                 .v(-1i32)
-                .v(max_pages as i32),
+                .v(max_pages as i32)
+                .v(m as i32)
+                .v(1i32),
         )
     }
 
@@ -6587,6 +6592,7 @@ impl NemoChonkKernels {
         pb_ptrs: u64,
         row_starts: u64,
         row_pos: u64,
+        m_tot: usize,
         batch_b: usize,
         max_pages: usize,
     ) -> Result<()> {
@@ -6595,7 +6601,7 @@ impl NemoChonkKernels {
         }
         self.launch(
             "nemochonk_dsa_page_bounds_build",
-            (batch_b as u32, 1, 1),
+            (batch_b as u32, m_tot.div_ceil(256) as u32 + 1, 1),
             (128, 1, 1),
             0,
             KArgs::new()
@@ -6607,7 +6613,9 @@ impl NemoChonkKernels {
                 .v(row_starts)
                 .v(row_pos)
                 .v(-1i32)
-                .v(max_pages as i32),
+                .v(max_pages as i32)
+                .v(m_tot as i32)
+                .v(batch_b as i32),
         )
     }
 
@@ -10294,6 +10302,157 @@ mod tests {
         let (bcos, bmd) = cos_and_max(&br, &bt);
         eprintln!("[gpu_test] DSA TC split batched B=4 M=12: cos={bcos:.6} md={bmd:.4}");
         assert!(bcos > 0.999, "batched TC split cos={bcos:.6}");
+    }
+
+    /// The windowed Top-K (prompts past 16,384 rows) keeps exactly the rows the one-pass Top-K keeps.
+    #[test]
+    fn nemochonk_dsa_stream_topk_matches_one_pass_gpu() {
+        let dev = CudaDevice::new(0).expect("CUDA dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
+        let mut seed = 0x57AE_A3ED_70CC_0027u64;
+        let dpf = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr();
+        let dpi = |s: &cudarc::driver::CudaSlice<i32>| *s.device_ptr();
+        let dpu = |s: &cudarc::driver::CudaSlice<u32>| *s.device_ptr();
+        let dpb = |s: &cudarc::driver::CudaSlice<u8>| *s.device_ptr();
+
+        let (win, topk, rows) = (16_384usize, 2048usize, 40_000usize);
+        // Most scores land within one octave, as on real prompts, so the cut bin is crowded.
+        let k_bf: Vec<u16> = (0..rows * 128)
+            .map(|i| {
+                let (s, d) = (i / 128, i % 128);
+                f32_to_bf16(0.30 + ((s * 7919 + d * 31) % 97) as f32 * 0.002 + det_f32(&mut seed, 0.10))
+            })
+            .collect();
+        let dk_dummy = dev.alloc_zeros::<u16>(rows * 256).unwrap();
+        let dkv_dummy = dev.alloc_zeros::<u8>(rows * 528).unwrap();
+        let didx_k = dev.alloc_zeros::<u8>(rows * 132).unwrap();
+        let dk_bf = dev.htod_sync_copy(&k_bf).unwrap();
+        k.dsa_kv_write(dp(&dk_dummy), dp(&dk_dummy), dp(&dk_bf), dpb(&dkv_dummy), dpb(&didx_k), 0, rows, 0, 0, 256, 256).unwrap();
+
+        // (start, rows): ends inside a window, starts just before a window edge, one window and a bit.
+        for &(start, m) in &[(rows - 37, 37usize), (2 * win - 10, 32), (win - 5, 21)] {
+            let slen = start + m;
+            for &n_i in &[4usize, 8, 16] {
+                let q_bf: Vec<u16> = (0..m * n_i * 128).map(|i| f32_to_bf16(0.35 + ((i % 23) as f32 - 11.0) * 0.02)).collect();
+                let w_bf: Vec<u16> = (0..m * n_i).map(|i| f32_to_bf16(0.15 + (i % 5) as f32 * 0.05)).collect();
+                let dq_bf = dev.htod_sync_copy(&q_bf).unwrap();
+                let dw_bf = dev.htod_sync_copy(&w_bf).unwrap();
+                let dq = dev.alloc_zeros::<u8>(m * n_i * 128).unwrap();
+                let dw = dev.alloc_zeros::<f32>(m * n_i).unwrap();
+                k.dsa_idx_prep_q(dp(&dq_bf), dp(&dw_bf), dpb(&dq), dpf(&dw), m, n_i, ((128 * n_i) as f32).sqrt().recip()).unwrap();
+
+                let hist = dev.alloc_zeros::<u32>(m * 256).unwrap();
+                let sc_ref = dev.alloc_zeros::<f32>(m * slen).unwrap();
+                let tk_ref = dev.alloc_zeros::<i32>(m * topk).unwrap();
+                k.dsa_idx_score(dpb(&dq), dpf(&dw), dpb(&didx_k), dpf(&sc_ref), dpu(&hist), 0, m, n_i, start, slen, slen).unwrap();
+                k.dsa_select_topk(dpf(&sc_ref), dpu(&hist), dpi(&tk_ref), 0, m, start, slen, topk).unwrap();
+
+                let sc_win = dev.alloc_zeros::<f32>(m * win).unwrap();
+                let acc_v = dev.alloc_zeros::<f32>(m * topk).unwrap();
+                let acc_i = dev.alloc_zeros::<i32>(m * topk).unwrap();
+                let tk_win = dev.alloc_zeros::<i32>(m * topk).unwrap();
+                let mut k0 = 0usize;
+                while k0 < slen {
+                    let k1 = (k0 + win).min(slen);
+                    k.dsa_idx_score_tc_wide_win(dpb(&dq), dpf(&dw), dpb(&didx_k), dpf(&sc_win), dpu(&hist), m, n_i, start, k0, k1, win).unwrap();
+                    k.dsa_idx_stream_select_merge(dpf(&sc_win), dpu(&hist), dpf(&acc_v), dpi(&acc_i), dpi(&tk_win), m, start, k0, k1, win, topk, k0 == 0, k1 >= slen).unwrap();
+                    k0 = k1;
+                }
+                k.sync().unwrap();
+
+                let a = dev.dtoh_sync_copy(&tk_ref).unwrap();
+                let b = dev.dtoh_sync_copy(&tk_win).unwrap();
+                for r in 0..m {
+                    let (a, b) = (&a[r * topk..(r + 1) * topk], &b[r * topk..(r + 1) * topk]);
+                    let missed = a.iter().filter(|&&i| b.binary_search(&i).is_err()).count();
+                    assert_eq!(missed, 0, "start={start} m={m} n_I={n_i} row {r}: windowed Top-K misses {missed} of {topk} rows");
+                    assert_eq!(a, b, "start={start} m={m} n_I={n_i} row {r}");
+                }
+            }
+        }
+    }
+
+    /// A pass builds the bounds of every page it completes, per lane, also where the slot still holds
+    /// the bounds of an earlier conversation.
+    #[test]
+    fn nemochonk_dsa_page_bounds_replace_an_earlier_conversation_gpu() {
+        let dev = CudaDevice::new(0).expect("CUDA dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
+        let mut seed = 0x0B0D_5EED_0000_0034u64;
+        let dpf = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr();
+        let dpi = |s: &cudarc::driver::CudaSlice<i32>| *s.device_ptr();
+        let dpb = |s: &cudarc::driver::CudaSlice<u8>| *s.device_ptr();
+        let dpq = |s: &cudarc::driver::CudaSlice<u64>| *s.device_ptr();
+        let (rows, pages) = (2048usize, 8usize);
+        let dummy = dev.alloc_zeros::<u16>(rows * 256).unwrap();
+        let kv = dev.alloc_zeros::<u8>(rows * 528).unwrap();
+        let mut keys = |amp: f32| {
+            let bf: Vec<u16> = (0..rows * 128).map(|_| f32_to_bf16(amp + det_f32(&mut seed, 0.1))).collect();
+            let src = dev.htod_sync_copy(&bf).unwrap();
+            let idx = dev.alloc_zeros::<u8>(rows * 132).unwrap();
+            k.dsa_kv_write(dp(&dummy), dp(&dummy), dp(&src), dpb(&kv), dpb(&idx), 0, rows, 0, 0, 256, 256).unwrap();
+            idx
+        };
+        let (old, new) = (keys(-0.5), keys(0.5));
+        let want = dev.alloc_zeros::<f32>(pages * 512).unwrap();
+        k.dsa_page_bounds_build_range(dpb(&new), dpf(&want), 0, pages, pages).unwrap();
+        let stale = || {
+            let b = dev.alloc_zeros::<f32>(pages * 512).unwrap();
+            k.dsa_page_bounds_build_range(dpb(&old), dpf(&b), 0, pages, pages).unwrap();
+            b
+        };
+        let check = |b: &cudarc::driver::CudaSlice<f32>, done: std::ops::Range<usize>, what: &str| {
+            k.sync().unwrap();
+            let (w, b) = (dev.dtoh_sync_copy(&want).unwrap(), dev.dtoh_sync_copy(b).unwrap());
+            for p in done {
+                let r = p * 512..p * 512 + 387;
+                assert!(w[r.clone()].iter().zip(&b[r]).all(|(x, y)| x.to_bits() == y.to_bits()), "{what}: page {p} is stale");
+            }
+        };
+
+        // Two lanes in one pass: rows 0..1500 and 250..1030.
+        let (a, b) = (stale(), stale());
+        let idx_ptrs = dev.htod_sync_copy(&[dpb(&new), dpb(&new)]).unwrap();
+        let pb_ptrs = dev.htod_sync_copy(&[dpf(&a), dpf(&b)]).unwrap();
+        let pos: Vec<i32> = (0..1500).chain(250..1030).collect();
+        let (d_pos, d_start) = (dev.htod_sync_copy(&pos).unwrap(), dev.htod_sync_copy(&[0i32, 1500]).unwrap());
+        k.dsa_page_bounds_build_batched(dpq(&idx_ptrs), dpq(&pb_ptrs), dpi(&d_start), dpi(&d_pos), pos.len(), 2, pages).unwrap();
+        check(&a, 0..5, "lane 0");
+        check(&b, 0..4, "lane 1");
+
+        // Graph mode: the row that completes the page, and a draft block that crosses a page edge.
+        for (sp0, m, done) in [(255i32, 1usize, 0..1usize), (510, 6, 1..2)] {
+            let c = stale();
+            let d_sp = dev.htod_sync_copy(&[sp0]).unwrap();
+            k.dsa_page_bounds_build_dyn(dpb(&new), dpf(&c), dpi(&d_sp), m, pages).unwrap();
+            check(&c, done, "graph mode");
+        }
+    }
+
+    /// What the replay ring gives back is what the pass recorded, for all heads.
+    #[test]
+    fn nemochonk_frontier_ring_round_trip_gpu() {
+        let dev = CudaDevice::new(0).expect("CUDA dev 0");
+        let k = NemoChonkKernels::load(&dev).expect("NemoChonk kernels");
+        let cap = crate::nemochonk::model::stage::FRONTIER_CAP;
+        let cols = crate::nemochonk::model::stage::FRONTIER_COLS;
+        for &(hn, m) in &[(12usize, 20usize), (24, 9)] {
+            let pos0 = 3 * cap - 7; // wraps around the ring
+            let qkvz: Vec<u16> = (0..m * hn * 768).map(|i| (i % 65_521) as u16).collect();
+            let ab: Vec<u16> = (0..m * hn * 4).map(|i| (i + 1) as u16).collect();
+            let (d_q, d_ab) = (dev.htod_sync_copy(&qkvz).unwrap(), dev.htod_sync_copy(&ab).unwrap());
+            let ring = dev.alloc_zeros::<u16>(cap * hn * cols).unwrap();
+            k.frontier_record_gdp(dp(&d_q), dp(&d_ab), dp(&ring), 0, pos0, cap, m, hn).unwrap();
+            let (o_q, o_ab) = (dev.alloc_zeros::<u16>(qkvz.len()).unwrap(), dev.alloc_zeros::<u16>(ab.len()).unwrap());
+            k.frontier_unpack_gdp(dp(&ring), dp(&o_q), dp(&o_ab), cap, pos0, m, hn).unwrap();
+            k.sync().unwrap();
+            assert_eq!(dev.dtoh_sync_copy(&o_ab).unwrap(), ab, "hn={hn}: decay and beta columns");
+            let back = dev.dtoh_sync_copy(&o_q).unwrap();
+            for t in 0..m {
+                let r = t * hn * 768..t * hn * 768 + hn * 704;
+                assert_eq!(back[r.clone()], qkvz[r], "hn={hn} row {t}: q/k/v/z columns");
+            }
+        }
     }
 
     #[test]

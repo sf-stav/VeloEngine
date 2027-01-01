@@ -193,6 +193,8 @@ pub struct NemoChonkScratch {
     pub dsa_partial_out: CudaSlice<f32>,  // [NC_MAX_VERIFY, dsa_hn, DSA_SPLITS_MAX, 256]
     pub dsa_partial_m: CudaSlice<f32>,
     pub dsa_partial_l: CudaSlice<f32>,
+    /// Rows one batched pass may have: the partial buffers hold at least one split of each.
+    pub dsa_partial_rows: usize,
 
     // ST-TP-026 Helix KV Parallelism scratch (`helix_world > 1` only)
     pub helix_world: usize,
@@ -542,6 +544,7 @@ impl NemoChonkScratch {
             dsa_partial_out: dev.alloc_zeros::<f32>(partial_cap * 256)?,
             dsa_partial_m: dev.alloc_zeros::<f32>(partial_cap)?,
             dsa_partial_l: dev.alloc_zeros::<f32>(partial_cap)?,
+            dsa_partial_rows: partial_cap / partial_heads.max(1),
 
             helix_world: hw,
             helix_m_cap,

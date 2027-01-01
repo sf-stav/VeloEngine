@@ -3277,7 +3277,10 @@ extern "C" __global__ __launch_bounds__(128, 1) void nemochonk_dsa_idx_score_tc_
 // 9c. Certified Lossless Box + Cauchy-Schwarz Ball Page Bounds Builder (`ST-ATTN-034`, E4M3 native).
 //     Builds `[k_min[128], k_max[128], center[128], radius, tag0, tag1]` in `[max_pages, 512]` F32.
 //     Supports static prefill range (`first_page >= 0`) & dynamic CUDA-graph mode (`first_page < 0`).
-//     grid = (num_pages or B, 1, 1), block = 128
+//     The dynamic mode builds every page the pass completes (the Top-K of the same pass already reads them),
+//     per lane, plus the page before it. A page the pass completes is always built: the tags in its row
+//     may belong to an earlier conversation of the slot.
+//     grid = (num_pages or B, 1 or pages per lane + 1, 1), block = 128
 extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_page_bounds_build(
         const uint8_t* __restrict__ idx_k_cache,
         float* __restrict__ page_bounds,
@@ -3286,7 +3289,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_page_bounds_buil
         const uint64_t* __restrict__ pb_ptrs,
         const int* __restrict__ row_starts,
         const int* __restrict__ row_pos,
-        int first_page, int max_pages) {
+        int first_page, int max_pages, int n_rows, int batch_b) {
     NC_PDL_ENTRY();
     const uint8_t* kc = idx_k_cache;
     float* pb = page_bounds;
@@ -3296,13 +3299,17 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_page_bounds_buil
         kc = reinterpret_cast<const uint8_t*>(idx_k_ptrs[b]);
         pb = reinterpret_cast<float*>(pb_ptrs[b]);
         if (kc == nullptr || pb == nullptr) return;
-        const int b_pos = row_pos[row_starts[b]];
-        p = (b_pos >> 8) - 1;
+        const int r0 = row_starts[b];
+        const int r1 = (b + 1 < batch_b) ? row_starts[b + 1] : n_rows;
+        if (r1 <= r0) return;
+        p = (row_pos[r0] >> 8) - 1 + (int)blockIdx.y;
+        if (p >= ((row_pos[r1 - 1] + 1) >> 8)) return;
     } else if (first_page >= 0) {
         p = first_page + (int)blockIdx.x;
     } else {
         const int sp0 = *pos_ptr;
-        p = (sp0 >> 8) - 1;
+        p = (sp0 >> 8) - 1 + (int)blockIdx.y;
+        if (p >= ((sp0 + n_rows) >> 8)) return;
     }
     if (p < 0 || p >= max_pages || kc == nullptr || pb == nullptr) return;
 
@@ -3316,7 +3323,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_page_bounds_buil
                         ^ *reinterpret_cast<const uint32_t*>(kc_first + 128)
                         ^ 0x9E3779B9u;
     float* dst = pb + (size_t)p * NC_DSA_BND_STRIDE;
-    if (first_page < 0) {
+    if (first_page < 0 && blockIdx.y == 0) {
         const uint32_t cur0 = *reinterpret_cast<const uint32_t*>(&dst[385]);
         const uint32_t cur1 = *reinterpret_cast<const uint32_t*>(&dst[386]);
         if (cur0 == tag0 && cur1 == tag1) return;
@@ -4897,7 +4904,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void nemochonk_dsa_idx_stream_s
     const int w_len = max(0, q_k_end - win_k0);
 
     __shared__ uint32_t s_rhist[256];
-    __shared__ int      s_wsum[32];
+    __shared__ int      s_wsum[33];
     __shared__ int      s_bin;
     __shared__ int      s_kp;
     __shared__ int      s_win_idx[NC_HIST_TOPK_MAX];
@@ -4985,17 +4992,18 @@ extern "C" __global__ __launch_bounds__(1024, 1) void nemochonk_dsa_idx_stream_s
         __syncthreads();
         const int bcut = s_bin;
         int kp = s_kp;
-        uint32_t prefix = ((uint32_t)bcut) << 24;
-        uint32_t mask = 0xFF000000u;
+        // `nc_ord_bin` bins are not the top byte of `ord`: refine over all 32 bits inside the cut bin.
+        uint32_t prefix = 0u;
+        uint32_t mask = 0u;
         #pragma unroll
-        for (int shift = 16; shift >= 0; shift -= 8) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
             if (tid < 256) s_rhist[tid] = 0u;
             __syncthreads();
             for (int base = 0; base < w_len; base += 1024) {
                 const int j = base + tid;
                 if (j < w_len) {
                     const uint32_t ord = nc_float_to_ord(__ldg(sc_row + j));
-                    if ((ord & mask) == prefix) atomicAdd(&s_rhist[(ord >> shift) & 0xFFu], 1u);
+                    if (nc_ord_bin(ord) == bcut && (ord & mask) == prefix) atomicAdd(&s_rhist[(ord >> shift) & 0xFFu], 1u);
                 }
             }
             __syncthreads();
@@ -5094,10 +5102,10 @@ extern "C" __global__ __launch_bounds__(1024, 1) void nemochonk_dsa_idx_stream_s
     __syncthreads();
     const int bcut2 = s_bin;
     int kp2 = s_kp;
-    uint32_t prefix2 = ((uint32_t)bcut2) << 24;
-    uint32_t mask2 = 0xFF000000u;
+    uint32_t prefix2 = 0u;
+    uint32_t mask2 = 0u;
     #pragma unroll
-    for (int shift = 16; shift >= 0; shift -= 8) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
         if (tid < 256) s_rhist[tid] = 0u;
         __syncthreads();
         for (int idx = tid; idx < n_tot; idx += 1024) {
@@ -5105,7 +5113,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void nemochonk_dsa_idx_stream_s
             if (kid < 0x7FFFFFFF) {
                 const float v = (idx < topk) ? s_acc_val[idx] : s_win_val[idx - topk];
                 const uint32_t ord = nc_float_to_ord(v);
-                if ((ord & mask2) == prefix2) atomicAdd(&s_rhist[(ord >> shift) & 0xFFu], 1u);
+                if (nc_ord_bin(ord) == bcut2 && (ord & mask2) == prefix2) atomicAdd(&s_rhist[(ord >> shift) & 0xFFu], 1u);
             }
         }
         __syncthreads();

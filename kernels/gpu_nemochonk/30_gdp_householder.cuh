@@ -3523,7 +3523,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void nemochonk_gdp_ut_out_gate_n
 extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_record_gdp(
         const __nv_bfloat16* __restrict__ qkvz,   // [M, hn * 768]
         const __nv_bfloat16* __restrict__ ab,     // [M, hn * 4]
-        __nv_bfloat16* __restrict__ ring,         // [cap, hn * 706]
+        __nv_bfloat16* __restrict__ ring,         // [cap, hn * 708]
         const int* __restrict__ pos_ptr,          // nullable device start pos
         int pos_imm,
         int ring_cap,
@@ -3534,7 +3534,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_record_gdp(
     const int n_live = M - t_skip;
     const int pos0 = (pos_ptr != nullptr) ? *pos_ptr : pos_imm;
     const int qkv_cols = hn * 704;
-    const int ab_cols = hn * 2;
+    const int ab_cols = hn * 4;   // hn decay + 3 * hn beta
     const int tot_cols = qkv_cols + ab_cols;
     const int tid = threadIdx.x;
     const bool align16 = ((hn & 3) == 0);
@@ -3574,7 +3574,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_record_gdp_
         int hn) {
     NC_PDL_ENTRY();
     const int qkv_cols = hn * 704;
-    const int ab_cols = hn * 2;
+    const int ab_cols = hn * 4;   // hn decay + 3 * hn beta
     const int tot_cols = qkv_cols + ab_cols;
     const int tid = threadIdx.x;
     const bool align16 = ((hn & 3) == 0);
@@ -3605,7 +3605,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_record_gdp_
 }
 
 extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_unpack_gdp(
-        const __nv_bfloat16* __restrict__ ring,   // [cap, hn * 706]
+        const __nv_bfloat16* __restrict__ ring,   // [cap, hn * 708]
         __nv_bfloat16* __restrict__ qkvz_out,     // [M, hn * 768]
         __nv_bfloat16* __restrict__ ab_out,       // [M, hn * 4]
         int ring_cap,
@@ -3614,7 +3614,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_frontier_unpack_gdp(
         int hn) {
     NC_PDL_ENTRY();
     const int qkv_cols = hn * 704;
-    const int ab_cols = hn * 2;
+    const int ab_cols = hn * 4;   // hn decay + 3 * hn beta
     const int tot_cols = qkv_cols + ab_cols;
     const int tid = threadIdx.x;
     const bool align16 = ((hn & 3) == 0);

@@ -21,6 +21,8 @@ use std::sync::{Arc, OnceLock};
 
 /// Circular pre-conv GDP recording capacity (tokens per slot, power of 2).
 pub const FRONTIER_CAP: usize = 512;
+/// u16 columns one GDP head records per token: 704 of q/k/v/z, its decay and its 3 Householder betas.
+pub const FRONTIER_COLS: usize = 708;
 /// Rolling grid checkpoint interval inside `FrontierReplaySlot` (every 256 tokens -> `<= 256` tokens catch-up!).
 pub const FRONTIER_CKPT_STRIDE: usize = 256;
 
@@ -38,7 +40,7 @@ pub struct FrontierReplaySlot {
     pub cap: usize,
     pub num_gdp: usize,
     pub gdp_hn: usize,
-    /// `[num_gdp]` cyclic rings of `[cap, gdp_hn * 706] u16`.
+    /// `[num_gdp]` cyclic rings of `[cap, gdp_hn * FRONTIER_COLS] u16`.
     pub rings: Vec<CudaSlice<u16>>,
     pub valid_start: usize,
     pub valid_end: usize,
@@ -63,7 +65,7 @@ impl FrontierReplaySlot {
         let ring_bytes = (FRONTIER_CAP as u64)
             .saturating_mul(num_gdp as u64)
             .saturating_mul(gdp_hn as u64)
-            .saturating_mul(706)
+            .saturating_mul(FRONTIER_COLS as u64)
             .saturating_mul(2);
         ring_bytes.saturating_add(12u64 << 20)
     }
@@ -113,7 +115,7 @@ impl FrontierReplaySlot {
 
     pub fn alloc(dev: &Arc<CudaDevice>, num_gdp: usize, gdp_hn: usize) -> Result<Self> {
         let mut rings = Vec::with_capacity(num_gdp);
-        let elems = FRONTIER_CAP * gdp_hn * 706;
+        let elems = FRONTIER_CAP * gdp_hn * FRONTIER_COLS;
         for _ in 0..num_gdp {
             rings.push(dev.alloc_zeros::<u16>(elems)?);
         }
