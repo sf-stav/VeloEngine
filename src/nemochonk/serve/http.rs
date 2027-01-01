@@ -269,6 +269,8 @@ struct PreparedChat {
     prompt_text_for_trace: String,
     audit_snap: Option<crate::prefix_audit::AuditSnap>,
     next_turn: Option<NemoChonkNextTurn>,
+    /// Tokens appended to the prompt to force a tool call; the reply parser must see them first.
+    forced_call: Vec<u32>,
 }
 
 fn parse_content_chunks(
@@ -609,8 +611,21 @@ fn prepare_chat_request(
 
     let resolved = crate::reasoning_opts::resolve_request(v, reasoning_defaults, true)
         .map_err(ApiError::bad)?;
-    let rendered = render_chat_prompt(tok, &msgs, &tools, &resolved, rf_input.as_ref())
+    let mut rendered = render_chat_prompt(tok, &msgs, &tools, &resolved, rf_input.as_ref())
         .map_err(|e| ApiError::bad(format!("chat template render failed: {e:#}")))?;
+
+    // tool_choice "required" / named function: the reply starts inside the call, as the template
+    // would write it (`[TOOL_CALLS]`, then name and `[ARGS]` when named). It has no reasoning part.
+    let mut forced_call = Vec::new();
+    let forced = tc_act.named().is_some() || tc_act == crate::request_opts::ToolChoiceAction::Required;
+    if tools_active && forced && !rendered.starts_in_reasoning {
+        forced_call.push(tok.special_ids.tool_calls);
+        if let Some(name) = tc_act.named() {
+            forced_call.extend(tok.encode_ordinary(name));
+            forced_call.push(tok.special_ids.args);
+        }
+        rendered.tokens.extend_from_slice(&forced_call);
+    }
 
     let vl_digest = if images.is_empty() {
         0u64
@@ -654,7 +669,7 @@ fn prepare_chat_request(
         None
     };
 
-    let enable_thinking = resolved.enable_thinking;
+    let enable_thinking = resolved.enable_thinking && forced_call.is_empty();
     let think_budget = resolved.budget;
     let next_turn = (crate::turn_resume::accepting() && images.is_empty()).then(|| NemoChonkNextTurn {
         tok: Arc::clone(tok),
@@ -676,6 +691,7 @@ fn prepare_chat_request(
         prompt_text_for_trace,
         audit_snap,
         next_turn,
+        forced_call,
     })
 }
 
@@ -1013,6 +1029,7 @@ async fn chat_completions(
     let mut req_metrics = crate::metrics::Req::start(prompt_len);
     let mut audit_snap = prep.audit_snap;
     let next_turn = prep.next_turn;
+    let forced_call = prep.forced_call;
     let turn_trace = trace_ctx
         .then(|| {
             crate::tool_trace::capture(
@@ -1036,7 +1053,7 @@ async fn chat_completions(
                 .as_ref()
                 .map(|ms| crate::tool_scrub::Scrubber::new(scrub_mode, ms));
             let mut active_tool_idx: Option<usize> = None;
-            let mut raw_ids = Vec::new();
+            let mut raw_ids = forced_call.clone();
             let mut content_acc = String::new();
             let mut comp_toks = 0usize;
             let mut end_reason = EndReason::Stop;
@@ -1058,6 +1075,23 @@ async fn chat_completions(
             let _ = sse_tx.send(Ok(format!("data: {role_chunk_str}\n\n"))).await;
 
             let sp = tok.special_ids;
+            for &id in &forced_call {
+                if let NemoChonkStreamDelta::ToolCallStart { index, id, name, initial_args } =
+                    parser.push_token(&tok, id)
+                {
+                    active_tool_idx = Some(index);
+                    let ch = json!({
+                        "id": req_id, "object": "chat.completion.chunk", "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": initial_args}}]}, "finish_reason": Value::Null}]
+                    });
+                    let s = ch.to_string();
+                    if let Some(ref ot) = otel_req {
+                        ot.delta(&s);
+                    }
+                    let _ = sse_tx.send(Ok(format!("data: {s}\n\n"))).await;
+                }
+            }
             loop {
                 // A client that hangs up while nothing is being sent (prompt reading, held-back text) is seen
                 // here, not at the next chunk: dropping `rx` frees the lane on both ranks.
@@ -1378,7 +1412,7 @@ async fn chat_completions(
         let mut scrubber = scrub_msgs
             .as_ref()
             .map(|ms| crate::tool_scrub::Scrubber::new(scrub_mode, ms));
-        let mut raw_ids = Vec::new();
+        let mut raw_ids = forced_call.clone();
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut comp_toks = 0usize;
@@ -1388,6 +1422,9 @@ async fn chat_completions(
         let mut content_lps: Vec<crate::request_opts::TokenLogprob> = Vec::new();
         let mut cached_toks = 0usize;
         let sp = tok.special_ids;
+        for &id in &forced_call {
+            let _ = parser.push_token(&tok, id);
+        }
 
         while let Some(ev) = rx.recv().await {
             match ev {
